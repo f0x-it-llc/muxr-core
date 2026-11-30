@@ -363,6 +363,10 @@ impl MuxBackend for ZellijBackend {
         actions::new_pane(session, floating, name, direction)
     }
 
+    fn supports_split_direction(&self) -> bool {
+        true
+    }
+
     fn rename_pane(&self, session: &str, pane: PaneRef, name: String) -> Result<ActionAck> {
         actions::rename_pane(session, to_pane_id(pane), name)
     }

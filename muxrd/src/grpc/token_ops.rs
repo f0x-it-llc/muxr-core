@@ -481,11 +481,14 @@ mod tests {
         );
     }
 
-    /// A zellij-only server advertises exactly `mouse-input`.
+    /// A zellij-only server advertises `mouse-input` and `split-direction`.
     #[tokio::test]
-    async fn zellij_only_server_advertises_exactly_mouse_input() {
+    async fn zellij_only_server_advertises_mouse_input_and_split_direction() {
         let service = MuxrService::new().with_notify_relay_url(Some(RELAY.to_owned()));
-        assert_eq!(version(&service).await.capabilities, ["mouse-input"]);
+        assert_eq!(
+            version(&service).await.capabilities,
+            ["mouse-input", "split-direction"]
+        );
     }
 
     // ── latest_version ───────────────────────────────────────────────────────
