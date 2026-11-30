@@ -105,7 +105,7 @@ use crate::multiplexer::{
 };
 
 use super::api::{PaneInfo, PaneZoomMode};
-use super::backend::DEFAULT_SPLIT_DIRECTION;
+use super::backend::herdr_split_direction;
 use super::control::{HerdrControl, READ_TIMEOUT};
 use super::registry::{HerdrPaneRegistry, HerdrTabRegistry};
 use super::wire::{
@@ -1310,7 +1310,6 @@ impl MuxSender for HerdrMuxSender {
         name: Option<String>,
         direction: Option<crate::multiplexer::SplitDirection>,
     ) -> Result<CreateOutcome> {
-        let _ = direction; // not honoured yet
         if floating {
             log::debug!("herdr relay new_pane: ignoring floating=true (no floating layer)");
         }
@@ -1324,7 +1323,7 @@ impl MuxSender for HerdrMuxSender {
             .split_pane_created(
                 &self.workspace_id,
                 &target,
-                DEFAULT_SPLIT_DIRECTION,
+                herdr_split_direction(direction),
                 false, // never move herdr's daemon-global focus
             )
             .map_err(|e| create_call_broke_off("NewPane", "pane.split", &e))?
@@ -4076,6 +4075,70 @@ mod tests {
         for sock in socks {
             let _ = std::fs::remove_file(sock);
         }
+    }
+
+    /// Drive a routed `NewPane` with `direction` and return the `pane.split`
+    /// params herdr received. Shared by the direction cases below.
+    fn routed_split_params(
+        tag: &str,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> serde_json::Value {
+        let panes = format!(
+            "[{},{}]",
+            pane_json("w2:p1", "term-mine", "ws-b", "w2:t1", false),
+            pane_json("w2:p2", "term-desktop", "ws-b", "w2:t1", true),
+        );
+        let (mut sender, _swap_rx, api, wire, _old_peer, socks) = create_harness(
+            tag,
+            "ws-b",
+            "term-mine",
+            3,
+            vec![
+                (
+                    "pane.list",
+                    format!(r#""result":{{"type":"pane_list","panes":{panes}}}"#),
+                ),
+                (
+                    "pane.split",
+                    format!(
+                        r#""result":{{"type":"pane_info","pane":{}}}"#,
+                        pane_json("w2:p3", "term-new", "ws-b", "w2:t1", false)
+                    ),
+                ),
+                pong(),
+            ],
+        );
+
+        sender
+            .new_pane(false, None, direction)
+            .expect("new_pane must succeed");
+
+        let reqs = api.join().unwrap();
+        let _ = wire.join();
+        cleanup(&socks);
+        let split = reqs[1]["params"].clone();
+        assert_eq!(reqs[1]["method"], "pane.split");
+        assert_eq!(split["target_pane_id"], "w2:p1", "target pane unchanged");
+        assert_eq!(split["focus"], false, "herdr's focus must not move");
+        split
+    }
+
+    #[test]
+    fn routed_new_pane_without_direction_splits_right() {
+        let split = routed_split_params("npd0", None);
+        assert_eq!(split["direction"], "right");
+    }
+
+    #[test]
+    fn routed_new_pane_right_splits_right() {
+        let split = routed_split_params("npd1", Some(crate::multiplexer::SplitDirection::Right));
+        assert_eq!(split["direction"], "right");
+    }
+
+    #[test]
+    fn routed_new_pane_down_splits_down() {
+        let split = routed_split_params("npd2", Some(crate::multiplexer::SplitDirection::Down));
+        assert_eq!(split["direction"], "down");
     }
 
     /// NewPane splits the relay's OWN attached pane — not herdr's focused one —

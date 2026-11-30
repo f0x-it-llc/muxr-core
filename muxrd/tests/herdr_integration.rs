@@ -1487,6 +1487,60 @@ fn smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus() {
     assert!(ack.ok, "cleanup close_pane failed: {ack:?}");
 }
 
+/// A `Down` split through the legacy `new_pane` lands the new pane BELOW the
+/// focused pane it split: same left edge, top edge at or past the split pane's
+/// bottom edge.
+#[test]
+#[ignore = "requires a live herdr instance (set HERDR_SOCKET_PATH); creates + closes a pane"]
+fn smoke_new_pane_down_splits_below_the_focused_pane() {
+    use muxrd::multiplexer::{PaneRef, SplitDirection};
+
+    let b = backend();
+    let focused_panes = |b: &HerdrBackend| {
+        let layout = b
+            .query_layout_for_space(HERDR_SESSION, None)
+            .expect("query_layout_for_space() failed");
+        layout
+            .tabs
+            .into_iter()
+            .flat_map(|t| t.panes)
+            .collect::<Vec<_>>()
+    };
+    let before = focused_panes(&b);
+    let split = before
+        .iter()
+        .find(|p| p.is_focused && !p.is_plugin)
+        .cloned()
+        .expect("a focused terminal pane must exist");
+
+    let ack = b
+        .new_pane(HERDR_SESSION, false, None, Some(SplitDirection::Down))
+        .expect("new_pane(Down) failed");
+    assert!(ack.ok, "new_pane(Down) refused: {ack:?}");
+
+    let after = focused_panes(&b);
+    let created = after
+        .iter()
+        .find(|p| !before.iter().any(|old| old.id == p.id) && !p.is_plugin)
+        .cloned()
+        .expect("the Down split must add a pane");
+    println!("[herdr smoke] Down split of {split:?} → {created:?}");
+
+    assert_eq!(
+        created.x, split.x,
+        "a Down split keeps the split pane's left edge"
+    );
+    assert!(
+        created.y >= split.y + split.rows,
+        "the new pane must sit below the split pane: split {split:?}, new {created:?}"
+    );
+
+    let ack = b
+        .close_pane(HERDR_SESSION, PaneRef::terminal(created.id))
+        .expect("close_pane() failed");
+    assert!(ack.ok, "cleanup close_pane failed: {ack:?}");
+}
+
 /// NewTab through a relay attached in B creates the tab in B, the stream
 /// follows its root pane, and the daemon's focus stays on A.
 #[test]
