@@ -49,6 +49,7 @@
 //! | `flood_keeps_the_watcher_cheap` | `yes \| head -c 50M` in a pane: CPU (optimized builds), control client, reports after it |
 //! | `osc133_marks_drive_command_running` | tmux 3.8 only: `pane_command_running` follows OSC 133 marks |
 //! | `toggle_floating_floats_then_tiles` | tmux 3.8 only: `toggle_pane_floating` both ways |
+//! | `new_pane_honours_the_split_direction` | `new_pane` with `Right` lands beside the split pane, `Down` below it |
 //!
 //! The 3.8-only tests return early (and say so) on an older tmux. Everything
 //! is driven through tmux's own command line and a pty-attached client; tmux
@@ -68,7 +69,7 @@ use muxrd::multiplexer::tmux::commands::Tmux;
 use muxrd::multiplexer::tmux::paths::{TMUX_BIN_ENV, TMUX_SOCKET_ENV, TmuxVersion};
 use muxrd::multiplexer::{
     AgentStatus, FullscreenHint, LayoutSnapshot, MuxBackend, MuxMouseKind, MuxReceiver,
-    MuxServerMsg, PaneRef, PaneSnapshot, TmuxBackend, spawn_tmux_event_kernel,
+    MuxServerMsg, PaneRef, PaneSnapshot, SplitDirection, TmuxBackend, spawn_tmux_event_kernel,
 };
 
 // ─── constants ──────────────────────────────────────────────────────────────────
@@ -785,6 +786,52 @@ fn new_floating_pane_follows_the_version() {
         );
         assert_eq!(server.layout(&session).tabs[0].panes.len(), 1);
     }
+}
+
+#[test]
+#[ignore = "needs tmux 3.5a or newer; owns a private tmux server"]
+fn new_pane_honours_the_split_direction() {
+    let server = Server::start();
+    let session = server.session("dir");
+    let focused = |server: &Server| {
+        server
+            .layout(&session)
+            .tabs
+            .into_iter()
+            .flat_map(|t| t.panes)
+            .find(|p| p.is_focused && !p.is_floating)
+            .expect("a focused tiled pane")
+    };
+    let target = focused(&server);
+    let ack = server
+        .backend
+        .new_pane(&session, false, None, Some(SplitDirection::Right))
+        .expect("new_pane(Right)");
+    assert!(ack.ok, "new_pane(Right) failed: {ack:?}");
+    let right: u32 = ack
+        .info
+        .as_deref()
+        .and_then(|i| i.parse().ok())
+        .expect("pane id");
+    let a = server.pane(&session, target.id).expect("split pane");
+    let b = server.pane(&session, right).expect("new pane");
+    assert!(b.x >= a.x + a.cols, "Right: {b:?} is not right of {a:?}");
+    assert_eq!(b.y, a.y, "Right: tops differ: {a:?} / {b:?}");
+
+    let target = focused(&server);
+    let ack = server
+        .backend
+        .new_pane(&session, false, None, Some(SplitDirection::Down))
+        .expect("new_pane(Down)");
+    assert!(ack.ok, "new_pane(Down) failed: {ack:?}");
+    let below: u32 = ack
+        .info
+        .as_deref()
+        .and_then(|i| i.parse().ok())
+        .expect("pane id");
+    let a = server.pane(&session, target.id).expect("split pane");
+    let b = server.pane(&session, below).expect("new pane");
+    assert!(b.y >= a.y + a.rows, "Down: {b:?} is not below {a:?}");
 }
 
 #[test]

@@ -451,11 +451,10 @@ impl MuxBackend for TmuxBackend {
         name: Option<String>,
         direction: Option<crate::multiplexer::SplitDirection>,
     ) -> Result<ActionAck> {
-        let _ = direction; // not honoured yet
         let ack = if floating {
             self.tmux.new_floating_pane(session)?
         } else {
-            self.tmux.split_window(session)?
+            self.tmux.split_window(session, direction)?
         };
         let Some(name) = name.filter(|n| !n.is_empty()) else {
             return Ok(ack);
@@ -551,6 +550,10 @@ impl MuxBackend for TmuxBackend {
     }
 
     // ── Agents ──────────────────────────────────────────────────────────────
+
+    fn supports_split_direction(&self) -> bool {
+        true
+    }
 
     fn supports_agents(&self) -> bool {
         true
