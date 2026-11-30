@@ -1450,7 +1450,7 @@ fn smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus() {
     let mark = probe.frames();
 
     let view = sender
-        .new_pane(false, None)
+        .new_pane(false, None, None)
         .expect("relay new_pane() failed")
         .followed();
     println!("[herdr smoke] relay NewPane → {view:?} (daemon focus {focused:?})");
@@ -1661,7 +1661,7 @@ fn smoke_relay_pane_exit_reports_pane_exited_and_survivor_reattaches() {
     let mark = probe.frames();
     assert!(probe.frames_grow_past(mark), "stream must follow the space");
     let doomed = sender
-        .new_pane(false, None)
+        .new_pane(false, None, None)
         .expect("relay new_pane() failed")
         .followed();
     assert_ne!(doomed.pane.id, survivor.id, "a second pane must exist");

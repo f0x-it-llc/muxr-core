@@ -289,7 +289,7 @@ impl Server {
     fn split(&self, session: &str) -> u32 {
         let ack = self
             .backend
-            .new_pane(session, false, None)
+            .new_pane(session, false, None, None)
             .expect("new_pane(tiled)");
         assert!(ack.ok, "new_pane(tiled) failed: {ack:?}");
         ack.info
@@ -758,7 +758,7 @@ fn fresh_session_is_one_tab_one_pane() {
 fn new_floating_pane_follows_the_version() {
     let server = Server::start();
     let session = server.session("float");
-    let ack = server.backend.new_pane(&session, true, None).unwrap();
+    let ack = server.backend.new_pane(&session, true, None, None).unwrap();
     if server.version().at_least(3, 7) {
         assert!(
             ack.ok,

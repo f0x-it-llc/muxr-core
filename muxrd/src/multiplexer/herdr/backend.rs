@@ -586,7 +586,14 @@ impl MuxBackend for HerdrBackend {
         self.control.close_pane(pane.id)
     }
 
-    fn new_pane(&self, session: &str, floating: bool, name: Option<String>) -> Result<ActionAck> {
+    fn new_pane(
+        &self,
+        session: &str,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<ActionAck> {
+        let _ = direction; // not honoured yet
         // herdr has no floating layer → `floating` is ignored. herdr's `pane.split`
         // carries no label → `name` is not applied (documented gap).
         if floating {

@@ -353,8 +353,14 @@ impl MuxBackend for ZellijBackend {
         actions::close_pane(session, to_pane_id(pane))
     }
 
-    fn new_pane(&self, session: &str, floating: bool, name: Option<String>) -> Result<ActionAck> {
-        actions::new_pane(session, floating, name)
+    fn new_pane(
+        &self,
+        session: &str,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<ActionAck> {
+        actions::new_pane(session, floating, name, direction)
     }
 
     fn rename_pane(&self, session: &str, pane: PaneRef, name: String) -> Result<ActionAck> {

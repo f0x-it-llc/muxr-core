@@ -223,7 +223,15 @@ pub fn close_pane(session: &str, pane: PaneId) -> Result<ActionAck> {
 ///
 /// - `floating == true` → `NewFloatingPane` (a richer variant).
 /// - otherwise → `NewPane` (focused, tiled in the biggest available space).
-pub fn new_pane(session: &str, floating: bool, pane_name: Option<String>) -> Result<ActionAck> {
+///
+/// `direction` is accepted for the backend signature and ignored for now.
+pub fn new_pane(
+    session: &str,
+    floating: bool,
+    pane_name: Option<String>,
+    direction: Option<crate::multiplexer::SplitDirection>,
+) -> Result<ActionAck> {
+    let _ = direction;
     let action = if floating {
         Action::NewFloatingPane {
             command: None,

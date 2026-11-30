@@ -46,8 +46,8 @@ pub use tmux::watch::spawn_tmux_event_kernel;
 pub use types::{
     ActionAck, AgentMark, AgentSnapshot, AgentStatus, AgentSummary, FullscreenHint, LayoutSnapshot,
     MuxEvent, MuxMouseKind, MuxServerMsg, PaneFullscreenContext, PaneRef, PaneSnapshot, ResizeDir,
-    ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot, TabSnapshot, UnknownSession,
-    UnknownSpace, sort_agents,
+    ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot, SplitDirection, TabSnapshot,
+    UnknownSession, UnknownSpace, sort_agents,
 };
 pub use zellij::ZellijBackend;
 
@@ -226,6 +226,7 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
         session: &str,
         floating: bool,
         name: Option<String>,
+        direction: Option<SplitDirection>,
     ) -> anyhow::Result<ActionAck>;
     /// Assign a display name to a pane.
     fn rename_pane(&self, session: &str, pane: PaneRef, name: String) -> anyhow::Result<ActionAck>;
@@ -270,6 +271,14 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
     /// It is deliberately NOT derived from `list_spaces` — that performs IPC and
     /// an empty list is a legitimate answer for a live spaces backend.
     fn supports_spaces(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::new_pane`] honours its `direction` argument (right or
+    /// below the split pane). **Default `false`**: such a backend ignores the
+    /// direction. The `split-direction` capability is advertised only when
+    /// every enabled backend returns `true`.
+    fn supports_split_direction(&self) -> bool {
         false
     }
 
@@ -711,8 +720,13 @@ pub trait MuxSender: Send {
     /// follows the server's own focus (zellij) has no per-connection create. The
     /// gRPC handler never routes there in the first place
     /// ([`MuxBackend::supports_relay_create`]); the typed error is the backstop.
-    fn new_pane(&mut self, floating: bool, name: Option<String>) -> anyhow::Result<CreateOutcome> {
-        let _ = (floating, name);
+    fn new_pane(
+        &mut self,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<SplitDirection>,
+    ) -> anyhow::Result<CreateOutcome> {
+        let _ = (floating, name, direction);
         Err(anyhow::Error::new(CreateUnsupported { op: "NewPane" }))
     }
 

@@ -79,6 +79,17 @@ impl MuxrService {
         if self.backends.iter().any(|(_, b)| b.supports_agents()) {
             capabilities.push("agents".to_owned());
         }
+        // Additive capability flag — a NewPane direction is honoured. Only when
+        // EVERY enabled backend does: an idle multi-backend server must not
+        // promise a split that one of its backends would ignore.
+        if !self.backends.is_empty()
+            && self
+                .backends
+                .iter()
+                .all(|(_, b)| b.supports_split_direction())
+        {
+            capabilities.push("split-direction".to_owned());
+        }
         // Additive capability flag — WatchAgents delivers live changes, which
         // needs the internal event bus (an event kernel feeds it). Without
         // one the stream only sends its snapshot and ends, so clients poll.
@@ -345,6 +356,33 @@ mod tests {
 
     fn has(info: &VersionInfo, capability: &str) -> bool {
         info.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// `split-direction` is advertised only when every enabled backend honours
+    /// the direction; one backend that ignores it (or an empty set) hides it.
+    #[tokio::test]
+    async fn split_direction_is_advertised_only_when_every_backend_honours_it() {
+        use crate::grpc::helpers::create_test_support::RecordingCreates;
+
+        let honours = || Arc::new(RecordingCreates::honouring_split_direction()) as _;
+        let ignores = || Arc::new(RecordingCreates::default()) as _;
+
+        let all = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, honours()),
+            (BackendKind::Herdr, honours()),
+        ]));
+        assert!(has(&version(&all).await, "split-direction"));
+
+        let mixed = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, honours()),
+            (BackendKind::Herdr, ignores()),
+        ]));
+        let info = version(&mixed).await;
+        assert!(!has(&info, "split-direction"), "{:?}", info.capabilities);
+
+        let none =
+            MuxrService::with_backends(BackendSet::new(vec![(BackendKind::Tmux, ignores())]));
+        assert!(!has(&version(&none).await, "split-direction"));
     }
 
     /// No relay configured (the default) → neither the `"push-notifications"`

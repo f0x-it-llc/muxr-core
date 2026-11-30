@@ -444,7 +444,14 @@ impl MuxBackend for TmuxBackend {
         Ok(ack)
     }
 
-    fn new_pane(&self, session: &str, floating: bool, name: Option<String>) -> Result<ActionAck> {
+    fn new_pane(
+        &self,
+        session: &str,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<ActionAck> {
+        let _ = direction; // not honoured yet
         let ack = if floating {
             self.tmux.new_floating_pane(session)?
         } else {
@@ -1066,11 +1073,14 @@ mod tests {
     fn new_pane_reports_the_id_and_names_it() {
         let f = Fake::new("3.7c");
         f.out("split-window", "%7\n");
-        let ack = f.backend.new_pane("s", false, Some("logs".into())).unwrap();
+        let ack = f
+            .backend
+            .new_pane("s", false, Some("logs".into()), None)
+            .unwrap();
         assert!(ack.ok, "{ack:?}");
         assert_eq!(ack.info.as_deref(), Some("7"));
         f.out("new-pane", "%8\n");
-        let ack = f.backend.new_pane("s", true, None).unwrap();
+        let ack = f.backend.new_pane("s", true, None, None).unwrap();
         assert_eq!(ack.info.as_deref(), Some("8"));
         let calls = f.calls();
         assert_eq!(
@@ -1086,7 +1096,10 @@ mod tests {
     #[test]
     fn floating_new_pane_below_3_7_fails_honestly() {
         let f = Fake::new("3.5a");
-        let ack = f.backend.new_pane("s", true, Some("x".into())).unwrap();
+        let ack = f
+            .backend
+            .new_pane("s", true, Some("x".into()), None)
+            .unwrap();
         assert!(!ack.ok);
         assert!(ack.error.unwrap().contains("3.7"));
         assert!(f.calls().is_empty());
@@ -1437,7 +1450,7 @@ mod tests {
             .unwrap();
         f.backend.new_tab("s", Some("a ## b".into())).unwrap();
         f.backend
-            .new_pane("s", false, Some("#{pane_id}".into()))
+            .new_pane("s", false, Some("#{pane_id}".into()), None)
             .unwrap();
         assert_eq!(
             f.calls_of("rename-window"),
@@ -1674,7 +1687,9 @@ mod tests {
         assert_eq!(layout.tabs.len(), 1);
         assert_eq!(layout.tabs[0].panes.len(), 1);
 
-        let ack = b.new_pane("e2e", false, Some("named".into())).unwrap();
+        let ack = b
+            .new_pane("e2e", false, Some("named".into()), None)
+            .unwrap();
         assert!(ack.ok, "{ack:?}");
         let id: u32 = ack.info.as_deref().unwrap().parse().unwrap();
         let layout = b.query_layout("e2e").unwrap();
@@ -1702,7 +1717,7 @@ mod tests {
         assert!(!b.query_layout("e2e").unwrap().tabs[0].fullscreen_active);
 
         if b.version().at_least(3, 7) {
-            let ack = b.new_pane("e2e", true, None).unwrap();
+            let ack = b.new_pane("e2e", true, None, None).unwrap();
             assert!(ack.ok, "{ack:?}");
             let fid: u32 = ack.info.as_deref().unwrap().parse().unwrap();
             let layout = b.query_layout("e2e").unwrap();

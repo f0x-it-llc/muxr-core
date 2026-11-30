@@ -182,6 +182,7 @@ async fn main() -> Result<()> {
             floating: false,
             pane_name: "d1_newpane".to_owned(),
             connection_id: String::new(),
+            direction: 0,
         })
         .await
         .context("NewPane RPC failed")?
@@ -364,6 +365,7 @@ async fn main() -> Result<()> {
                 floating: false,
                 pane_name: String::new(),
                 connection_id: String::new(),
+                direction: 0,
             })
             .await
         {

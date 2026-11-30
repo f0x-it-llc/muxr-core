@@ -20,6 +20,20 @@ message NewPaneReq {
   string pane_name = 3;
   // AttachTerminal's connection id; empty = legacy routing. See proto/README.md#routed-create.
   string connection_id = 4;
+  // Where a tiled pane goes relative to the pane it splits. Ignored unless
+  // the server advertises the `split-direction` capability; a floating pane
+  // takes no direction (a floating request with a direction is refused).
+  SplitDirection direction = 5;
+}
+
+// Placement of a new tiled pane.
+enum SplitDirection {
+  // The backend's own placement (the behaviour before this field existed).
+  SPLIT_DIRECTION_UNSPECIFIED = 0;
+  // The new pane sits to the right of the pane it splits.
+  SPLIT_DIRECTION_RIGHT = 1;
+  // The new pane sits below the pane it splits.
+  SPLIT_DIRECTION_DOWN = 2;
 }
 
 message RenamePaneReq {

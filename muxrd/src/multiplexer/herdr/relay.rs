@@ -1304,7 +1304,13 @@ impl MuxSender for HerdrMuxSender {
     /// attached pane, creates nothing (`Err`); a `pane.split` call that breaks
     /// off at the transport is [`CreateOutcomeUnknown`]; a split followed by a
     /// failed re-point is [`CreateOutcome::CreatedNotAttached`].
-    fn new_pane(&mut self, floating: bool, name: Option<String>) -> Result<CreateOutcome> {
+    fn new_pane(
+        &mut self,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<CreateOutcome> {
+        let _ = direction; // not honoured yet
         if floating {
             log::debug!("herdr relay new_pane: ignoring floating=true (no floating layer)");
         }
@@ -4104,7 +4110,7 @@ mod tests {
         );
 
         let view = sender
-            .new_pane(true, Some("ignored".into()))
+            .new_pane(true, Some("ignored".into()), None)
             .expect("new_pane must succeed")
             .attached();
 
@@ -4170,7 +4176,7 @@ mod tests {
         sender.workspace_id = "ws-b".into();
         sender.current_terminal_id = "term-mine".into();
 
-        let err = sender.new_pane(false, None).expect_err("must refuse");
+        let err = sender.new_pane(false, None, None).expect_err("must refuse");
         assert!(format!("{err:#}").contains("reattach required"), "{err:#}");
         let methods: Vec<String> = api
             .join()
@@ -4383,7 +4389,7 @@ mod tests {
         );
 
         let outcome = sender
-            .new_pane(false, None)
+            .new_pane(false, None, None)
             .expect("a landed create is not an error");
 
         let view = not_attached(outcome);
