@@ -1524,15 +1524,22 @@ fn smoke_new_pane_down_splits_below_the_focused_pane() {
         .find(|p| !before.iter().any(|old| old.id == p.id) && !p.is_plugin)
         .cloned()
         .expect("the Down split must add a pane");
-    println!("[herdr smoke] Down split of {split:?} → {created:?}");
+    // A Down split halves the original pane, so assert against the split
+    // pane's geometry after the split, not the geometry read before it.
+    let split_after = after
+        .iter()
+        .find(|p| p.id == split.id)
+        .cloned()
+        .expect("the split pane must still exist after the Down split");
+    println!("[herdr smoke] Down split of {split:?} → {split_after:?} + {created:?}");
 
     assert_eq!(
-        created.x, split.x,
+        created.x, split_after.x,
         "a Down split keeps the split pane's left edge"
     );
     assert!(
-        created.y >= split.y + split.rows,
-        "the new pane must sit below the split pane: split {split:?}, new {created:?}"
+        created.y >= split_after.y + split_after.rows,
+        "the new pane must sit below the split pane: split {split_after:?}, new {created:?}"
     );
 
     let ack = b
