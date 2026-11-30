@@ -230,7 +230,7 @@ pub fn new_pane(
     session: &str,
     floating: bool,
     pane_name: Option<String>,
-    direction: Option<crate::multiplexer::SplitDirection>,
+    direction: Option<Direction>,
 ) -> Result<ActionAck> {
     send_action(session, new_pane_action(floating, pane_name, direction))
 }
@@ -239,9 +239,8 @@ pub fn new_pane(
 fn new_pane_action(
     floating: bool,
     pane_name: Option<String>,
-    direction: Option<crate::multiplexer::SplitDirection>,
+    direction: Option<Direction>,
 ) -> Action {
-    use crate::multiplexer::SplitDirection;
     if floating {
         Action::NewFloatingPane {
             command: None,
@@ -253,10 +252,7 @@ fn new_pane_action(
         }
     } else {
         Action::NewPane {
-            direction: direction.map(|d| match d {
-                SplitDirection::Right => Direction::Right,
-                SplitDirection::Down => Direction::Down,
-            }),
+            direction,
             pane_name,
             start_suppressed: false,
         }
@@ -751,13 +747,8 @@ mod tests {
 
     #[test]
     fn new_pane_action_maps_the_split_direction() {
-        use crate::multiplexer::SplitDirection;
-        for (dir, want) in [
-            (None, None),
-            (Some(SplitDirection::Right), Some(Direction::Right)),
-            (Some(SplitDirection::Down), Some(Direction::Down)),
-        ] {
-            match new_pane_action(false, Some("p".to_owned()), dir) {
+        for want in [None, Some(Direction::Right), Some(Direction::Down)] {
+            match new_pane_action(false, Some("p".to_owned()), want) {
                 Action::NewPane {
                     direction,
                     pane_name,
@@ -774,9 +765,8 @@ mod tests {
 
     #[test]
     fn floating_new_pane_ignores_the_direction() {
-        use crate::multiplexer::SplitDirection;
         assert!(matches!(
-            new_pane_action(true, None, Some(SplitDirection::Right)),
+            new_pane_action(true, None, Some(Direction::Right)),
             Action::NewFloatingPane { .. }
         ));
     }

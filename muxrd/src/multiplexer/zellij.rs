@@ -32,6 +32,29 @@ use super::{DualHandle, MuxBackend, MuxReceiver, MuxSender};
 
 // ─── Neutral ↔ zellij helpers ───────────────────────────────────────────────────
 
+/// Neutral [`SplitDirection`](super::SplitDirection) → zellij `Direction`.
+fn to_split_direction(dir: super::SplitDirection) -> Direction {
+    match dir {
+        super::SplitDirection::Right => Direction::Right,
+        super::SplitDirection::Down => Direction::Down,
+    }
+}
+
+/// zellij cannot split a tiled pane while the active tab shows floating panes
+/// (0.46 errors, 0.45 silently drops the action). Returns the refusal ack when
+/// the active tab's floating panes are visible, `None` when the split may go on.
+fn refuse_directed_split(tabs: &[zellij_utils::data::TabInfo]) -> Option<ActionAck> {
+    let visible = tabs
+        .iter()
+        .find(|t| t.active)
+        .is_some_and(|t| t.are_floating_panes_visible);
+    visible.then(|| ActionAck {
+        ok: false,
+        error: Some("Cannot split a pane while floating panes are visible".to_owned()),
+        info: None,
+    })
+}
+
 /// `PaneRef` → zellij `PaneId`.
 fn to_pane_id(pane: PaneRef) -> PaneId {
     actions::pane_id_from_target(pane.id, pane.is_plugin)
@@ -360,6 +383,14 @@ impl MuxBackend for ZellijBackend {
         name: Option<String>,
         direction: Option<crate::multiplexer::SplitDirection>,
     ) -> Result<ActionAck> {
+        let direction = direction.map(to_split_direction);
+        if !floating && direction.is_some() {
+            let tabs_json = query::query_list_tabs_json(session)?;
+            let tabs = query::parse_list_tabs_json(&tabs_json)?;
+            if let Some(refusal) = refuse_directed_split(&tabs) {
+                return Ok(refusal);
+            }
+        }
         actions::new_pane(session, floating, name, direction)
     }
 
@@ -655,6 +686,35 @@ impl MuxReceiver for ZellijMuxReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tab(active: bool, floats: bool) -> zellij_utils::data::TabInfo {
+        zellij_utils::data::TabInfo {
+            active,
+            are_floating_panes_visible: floats,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn directed_split_is_refused_only_for_visible_floats_on_the_active_tab() {
+        let refusal = refuse_directed_split(&[tab(false, false), tab(true, true)])
+            .expect("visible floats must refuse");
+        assert!(!refusal.ok);
+        assert_eq!(
+            refusal.error.as_deref(),
+            Some("Cannot split a pane while floating panes are visible")
+        );
+        assert!(refuse_directed_split(&[tab(true, false), tab(false, true)]).is_none());
+        assert!(refuse_directed_split(&[tab(false, true)]).is_none());
+        assert!(refuse_directed_split(&[]).is_none());
+    }
+
+    #[test]
+    fn split_direction_maps_to_the_zellij_direction() {
+        use super::super::SplitDirection;
+        assert_eq!(to_split_direction(SplitDirection::Right), Direction::Right);
+        assert_eq!(to_split_direction(SplitDirection::Down), Direction::Down);
+    }
 
     #[test]
     fn backend_version_is_non_empty() {
