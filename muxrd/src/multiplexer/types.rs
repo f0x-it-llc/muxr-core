@@ -77,6 +77,17 @@ pub enum ResizeDir {
     Down,
 }
 
+/// Neutral split direction for a new tiled pane (mirrors the proto
+/// `SplitDirection` enum). The proto's `UNSPECIFIED` (the backend's own
+/// placement) is represented by `Option::None` at the call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDirection {
+    /// The new pane sits to the right of the pane it splits.
+    Right,
+    /// The new pane sits below the pane it splits.
+    Down,
+}
+
 // ─── Fullscreen hint ────────────────────────────────────────────────────────────
 
 /// Resolved floating-pane context for a fullscreen toggle, passed to

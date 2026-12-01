@@ -1250,7 +1250,13 @@ mod tests {
         fn close_pane(&self, _: &str, _: PaneRef) -> anyhow::Result<ActionAck> {
             unimplemented!()
         }
-        fn new_pane(&self, _: &str, _: bool, _: Option<String>) -> anyhow::Result<ActionAck> {
+        fn new_pane(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<String>,
+            _: Option<crate::multiplexer::SplitDirection>,
+        ) -> anyhow::Result<ActionAck> {
             unimplemented!()
         }
         fn rename_pane(&self, _: &str, _: PaneRef, _: String) -> anyhow::Result<ActionAck> {

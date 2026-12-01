@@ -57,6 +57,9 @@ enum muxr.v1.SeriesKind.SERIES_KIND_MEMORY_USED_FRACTION = 3
 enum muxr.v1.SeriesKind.SERIES_KIND_NET_RX_BPS = 4
 enum muxr.v1.SeriesKind.SERIES_KIND_NET_TX_BPS = 5
 enum muxr.v1.SeriesKind.SERIES_KIND_UNSPECIFIED = 0
+enum muxr.v1.SplitDirection.SPLIT_DIRECTION_DOWN = 2
+enum muxr.v1.SplitDirection.SPLIT_DIRECTION_RIGHT = 1
+enum muxr.v1.SplitDirection.SPLIT_DIRECTION_UNSPECIFIED = 0
 enum muxr.v1.VitalsDetail.VITALS_DETAIL_FULL = 2
 enum muxr.v1.VitalsDetail.VITALS_DETAIL_SUMMARY = 1
 enum muxr.v1.VitalsDetail.VITALS_DETAIL_UNSPECIFIED = 0
@@ -163,6 +166,7 @@ field muxr.v1.NetInterface.rx_total_bytes = 5 optional uint64
 field muxr.v1.NetInterface.tx_bps = 4 optional uint64 oneof=_tx_bps proto3_optional
 field muxr.v1.NetInterface.tx_total_bytes = 6 optional uint64
 field muxr.v1.NewPaneReq.connection_id = 4 optional string
+field muxr.v1.NewPaneReq.direction = 5 optional enum muxr.v1.SplitDirection
 field muxr.v1.NewPaneReq.floating = 2 optional bool
 field muxr.v1.NewPaneReq.pane_name = 3 optional string
 field muxr.v1.NewPaneReq.session = 1 optional string

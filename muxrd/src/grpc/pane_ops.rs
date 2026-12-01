@@ -3,7 +3,7 @@
 
 use tonic::{Request, Response, Status};
 
-use crate::multiplexer::{ResizeDir, ResizeKind as NeutralResizeKind, ScrollDir};
+use crate::multiplexer::{ResizeDir, ResizeKind as NeutralResizeKind, ScrollDir, SplitDirection};
 use crate::proto::{
     ActionAck as ProtoAck, NewPaneReq, PaneTarget, RenamePaneReq, ResizeKind, ResizePaneReq,
     ScrollDirection, ScrollReq, ToggleFullscreenReq, WriteToPaneReq,
@@ -163,6 +163,20 @@ impl MuxrService {
         let req = request.into_inner();
         let (backend, session) = self.resolve_session(&req.session)?;
         let floating = req.floating;
+        // SplitDirection: 0 = UNSPECIFIED (and any unknown value) → None (the
+        // backend's own placement).
+        let direction: Option<SplitDirection> = match req.direction {
+            1 => Some(SplitDirection::Right),
+            2 => Some(SplitDirection::Down),
+            _ => None,
+        };
+        if floating && direction.is_some() {
+            return Ok(Response::new(ProtoAck {
+                ok: false,
+                error: "NewPane: a floating pane takes no split direction".to_owned(),
+                info: String::new(),
+            }));
+        }
         let pane_name = if req.pane_name.is_empty() {
             None
         } else {
@@ -172,7 +186,7 @@ impl MuxrService {
         // FS3: full connection_id must not appear in info/warn logs.
         log::info!(
             "NewPane: session='{session}' floating={floating} name={pane_name:?} \
-             connection_id={}…",
+             direction={direction:?} connection_id={}…",
             short_conn(&req.connection_id)
         );
         let routed_name = pane_name.clone();
@@ -185,6 +199,7 @@ impl MuxrService {
             move |reply| crate::relay::RelayControl::NewPane {
                 floating,
                 name: routed_name,
+                direction,
                 reply,
             },
             |view| format!("terminal_{}", view.pane.id),
@@ -199,7 +214,7 @@ impl MuxrService {
             return Ok(Response::new(ack));
         }
         run_action("NewPane", move || {
-            backend.new_pane(&session, floating, pane_name)
+            backend.new_pane(&session, floating, pane_name, direction)
         })
         .await
     }
@@ -489,6 +504,7 @@ mod tests {
             floating: false,
             pane_name: String::new(),
             connection_id: String::new(),
+            direction: 0,
         });
         req.extensions_mut().insert(SessionReadOnly(read_only));
         req
@@ -848,11 +864,22 @@ mod tests {
     use crate::multiplexer::CreateOutcomeUnknown;
 
     fn new_pane_on(session: &str, connection_id: &str, read_only: bool) -> Request<NewPaneReq> {
+        new_pane_directed(session, connection_id, read_only, false, 0)
+    }
+
+    fn new_pane_directed(
+        session: &str,
+        connection_id: &str,
+        read_only: bool,
+        floating: bool,
+        direction: i32,
+    ) -> Request<NewPaneReq> {
         let mut req = Request::new(NewPaneReq {
             session: session.to_owned(),
-            floating: false,
+            floating,
             pane_name: "build".to_owned(),
             connection_id: connection_id.to_owned(),
+            direction,
         });
         req.extensions_mut().insert(SessionReadOnly(read_only));
         req
@@ -893,6 +920,84 @@ mod tests {
             desktop_side.try_recv().is_err(),
             "a co-attached relay must never receive another connection's create"
         );
+    }
+
+    /// RIGHT and DOWN reach the legacy backend call with the matching direction.
+    #[tokio::test]
+    async fn new_pane_direction_reaches_the_legacy_backend_call() {
+        for (wire, expected) in [(1, "Right"), (2, "Down")] {
+            let backend = Arc::new(RecordingCreates::default());
+            let service =
+                crate::grpc::helpers::create_test_support::service(BackendKind::Herdr, &backend);
+            let ack = service
+                .new_pane_impl(new_pane_directed(HERDR, "", false, false, wire))
+                .await
+                .expect("the backend path answers an ack")
+                .into_inner();
+            assert!(ack.ok);
+            assert_eq!(
+                backend.calls(),
+                vec![format!(
+                    "new_pane herdr floating=false name=Some(\"build\") direction={expected}"
+                )]
+            );
+        }
+    }
+
+    /// RIGHT and DOWN reach the routed RelayControl with the matching direction.
+    #[tokio::test]
+    async fn new_pane_direction_reaches_the_routed_relay_control() {
+        for (wire, expected) in [(1, "Right"), (2, "Down")] {
+            let backend = Arc::new(RecordingCreates::default());
+            let service =
+                crate::grpc::helpers::create_test_support::service(BackendKind::Herdr, &backend);
+            let caller = answer_create(
+                relay(&service, "conn-b", HERDR, false),
+                Some(Ok(created("ws-b", 7, 42))),
+            );
+            let ack = service
+                .new_pane_impl(new_pane_directed(HERDR, "conn-b", false, false, wire))
+                .await
+                .expect("a routed create is an ack")
+                .into_inner();
+            assert!(ack.ok, "{}", ack.error);
+            assert_eq!(
+                caller.await.unwrap(),
+                format!("NewPane floating=false name=Some(\"build\") direction={expected}")
+            );
+            assert!(backend.calls().is_empty());
+        }
+    }
+
+    /// A floating pane with a direction is refused before any backend call.
+    #[tokio::test]
+    async fn new_pane_floating_with_a_direction_is_refused_without_a_backend_call() {
+        let backend = Arc::new(RecordingCreates::default());
+        let service =
+            crate::grpc::helpers::create_test_support::service(BackendKind::Herdr, &backend);
+        let _attached = relay(&service, "conn-b", HERDR, false);
+        let ack = service
+            .new_pane_impl(new_pane_directed(HERDR, "conn-b", false, true, 1))
+            .await
+            .expect("a refusal is an ack")
+            .into_inner();
+        assert!(!ack.ok);
+        assert!(ack.error.contains("floating"), "{}", ack.error);
+        assert!(backend.calls().is_empty());
+    }
+
+    /// A read-only caller is rejected before the direction is even looked at.
+    #[tokio::test]
+    async fn new_pane_read_only_with_a_direction_is_still_rejected_first() {
+        let backend = Arc::new(RecordingCreates::default());
+        let service =
+            crate::grpc::helpers::create_test_support::service(BackendKind::Herdr, &backend);
+        let err = service
+            .new_pane_impl(new_pane_directed(HERDR, "", true, true, 1))
+            .await
+            .expect_err("read-only must be rejected");
+        assert_eq!(err.code(), Code::PermissionDenied);
+        assert!(backend.calls().is_empty());
     }
 
     /// An empty connection_id is today's request: the backend path, unchanged,

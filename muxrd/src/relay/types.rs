@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use crate::multiplexer::{CreateOutcome, LayoutSnapshot, PaneRef};
+use crate::multiplexer::{CreateOutcome, LayoutSnapshot, PaneRef, SplitDirection};
 use crate::proto::ServerFrame;
 
 // ─── RelayControl ─────────────────────────────────────────────────────────────
@@ -145,6 +145,8 @@ pub enum RelayControl {
     NewPane {
         floating: bool,
         name: Option<String>,
+        /// `None` = the backend's own placement.
+        direction: Option<SplitDirection>,
         reply: CreateReply,
     },
     /// Open a new tab in THIS connection's space without moving herdr's focus,

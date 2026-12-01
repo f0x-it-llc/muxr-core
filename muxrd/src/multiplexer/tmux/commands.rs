@@ -599,10 +599,22 @@ impl Tmux {
     }
 
     /// Split the active pane of the session's active window; `info` carries the
-    /// new pane id number.
-    pub fn split_window(&self, session: &str) -> Result<ActionAck> {
+    /// new pane id number. `Right` adds `-h` (side by side), `Down` adds `-v`
+    /// (below), and `None` leaves both off so tmux's own default applies.
+    pub fn split_window(
+        &self,
+        session: &str,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<ActionAck> {
         let scope = session_scope(session);
-        let ack = self.ack(&["split-window", "-t", &scope, "-P", "-F", "#{pane_id}"])?;
+        let mut args = vec!["split-window"];
+        match direction {
+            Some(crate::multiplexer::SplitDirection::Right) => args.push("-h"),
+            Some(crate::multiplexer::SplitDirection::Down) => args.push("-v"),
+            None => {}
+        }
+        args.extend(["-t", &scope, "-P", "-F", "#{pane_id}"]);
+        let ack = self.ack(&args)?;
         Ok(strip_id(ack))
     }
 
@@ -973,7 +985,7 @@ mod tests {
         f.tmux.kill_session("s").unwrap();
         f.tmux.rename_session("s", "t").unwrap();
         f.tmux.new_window("s", Some("w")).unwrap();
-        f.tmux.split_window("s").unwrap();
+        f.tmux.split_window("s", None).unwrap();
         f.tmux.new_floating_pane("s").unwrap();
         f.tmux.list_windows("s").unwrap();
         f.tmux.list_panes("s").unwrap();
@@ -994,6 +1006,53 @@ mod tests {
     }
 
     #[test]
+    fn split_window_direction_flags() {
+        use crate::multiplexer::SplitDirection;
+        let f = Fake::new("3.8");
+        let split = |d| {
+            f.set("out", "%5\n");
+            f.tmux.split_window("main", d).unwrap();
+        };
+        split(None);
+        split(Some(SplitDirection::Right));
+        split(Some(SplitDirection::Down));
+        let calls = f.calls();
+        assert_eq!(
+            calls[0],
+            v(&["split-window", "-t", "=main:", "-P", "-F", "#{pane_id}"])
+        );
+        assert_eq!(
+            calls[1],
+            v(&[
+                "split-window",
+                "-h",
+                "-t",
+                "=main:",
+                "-P",
+                "-F",
+                "#{pane_id}"
+            ])
+        );
+        assert_eq!(
+            calls[2],
+            v(&[
+                "split-window",
+                "-v",
+                "-t",
+                "=main:",
+                "-P",
+                "-F",
+                "#{pane_id}"
+            ])
+        );
+        for (i, call) in calls.iter().enumerate() {
+            assert!(!call.contains(&"-b".to_string()), "{i}: {call:?}");
+        }
+        assert!(!calls[1].contains(&"-v".to_string()), "{:?}", calls[1]);
+        assert!(!calls[2].contains(&"-h".to_string()), "{:?}", calls[2]);
+    }
+
+    #[test]
     fn new_session_form_and_ids_in_info() {
         let f = Fake::new("3.8");
         f.tmux.new_session("main").unwrap();
@@ -1001,7 +1060,7 @@ mod tests {
         let w = f.tmux.new_window("main", None).unwrap();
         assert_eq!(w.info.as_deref(), Some("12"));
         f.set("out", "%34\n");
-        let p = f.tmux.split_window("main").unwrap();
+        let p = f.tmux.split_window("main", None).unwrap();
         assert_eq!(p.info.as_deref(), Some("34"));
         let calls = f.calls();
         assert_eq!(

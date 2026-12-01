@@ -35,7 +35,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use zellij_utils::data::PaneId;
+use zellij_utils::data::{Direction, PaneId};
 use zellij_utils::input::actions::Action;
 use zellij_utils::ipc::{ClientToServerMsg, IpcSenderWithContext, ServerToClientMsg};
 
@@ -223,8 +223,25 @@ pub fn close_pane(session: &str, pane: PaneId) -> Result<ActionAck> {
 ///
 /// - `floating == true` → `NewFloatingPane` (a richer variant).
 /// - otherwise → `NewPane` (focused, tiled in the biggest available space).
-pub fn new_pane(session: &str, floating: bool, pane_name: Option<String>) -> Result<ActionAck> {
-    let action = if floating {
+///
+/// `direction` splits the focused pane to the right or downward for a tiled
+/// pane; `None` keeps zellij's automatic placement. The floating path ignores it.
+pub fn new_pane(
+    session: &str,
+    floating: bool,
+    pane_name: Option<String>,
+    direction: Option<Direction>,
+) -> Result<ActionAck> {
+    send_action(session, new_pane_action(floating, pane_name, direction))
+}
+
+/// Build the `NewPane` / `NewFloatingPane` action for [`new_pane`].
+fn new_pane_action(
+    floating: bool,
+    pane_name: Option<String>,
+    direction: Option<Direction>,
+) -> Action {
+    if floating {
         Action::NewFloatingPane {
             command: None,
             pane_name,
@@ -235,12 +252,11 @@ pub fn new_pane(session: &str, floating: bool, pane_name: Option<String>) -> Res
         }
     } else {
         Action::NewPane {
-            direction: None,
+            direction,
             pane_name,
             start_suppressed: false,
         }
-    };
-    send_action(session, action)
+    }
 }
 
 /// Rename a pane.  Terminal panes → `RenameTerminalPane`, plugin panes →
@@ -727,6 +743,32 @@ mod tests {
             error: None,
             info: Some(info.to_owned()),
         }
+    }
+
+    #[test]
+    fn new_pane_action_maps_the_split_direction() {
+        for want in [None, Some(Direction::Right), Some(Direction::Down)] {
+            match new_pane_action(false, Some("p".to_owned()), want) {
+                Action::NewPane {
+                    direction,
+                    pane_name,
+                    start_suppressed,
+                } => {
+                    assert_eq!(direction, want);
+                    assert_eq!(pane_name.as_deref(), Some("p"));
+                    assert!(!start_suppressed);
+                }
+                other => panic!("expected NewPane, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn floating_new_pane_ignores_the_direction() {
+        assert!(matches!(
+            new_pane_action(true, None, Some(Direction::Right)),
+            Action::NewFloatingPane { .. }
+        ));
     }
 
     #[test]

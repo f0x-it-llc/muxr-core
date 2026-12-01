@@ -1482,6 +1482,7 @@ pub(super) mod create_test_support {
     pub(crate) struct RecordingCreates {
         calls: Mutex<Vec<String>>,
         zellij_like: bool,
+        split_direction: bool,
     }
 
     impl RecordingCreates {
@@ -1489,6 +1490,14 @@ pub(super) mod create_test_support {
         pub(crate) fn zellij() -> Self {
             Self {
                 zellij_like: true,
+                ..Self::default()
+            }
+        }
+
+        /// A backend that reports `supports_split_direction()`.
+        pub(crate) fn honouring_split_direction() -> Self {
+            Self {
+                split_direction: true,
                 ..Self::default()
             }
         }
@@ -1513,14 +1522,19 @@ pub(super) mod create_test_support {
         fn supports_spaces(&self) -> bool {
             !self.zellij_like
         }
+        fn supports_split_direction(&self) -> bool {
+            self.split_direction
+        }
         fn new_pane(
             &self,
             session: &str,
             floating: bool,
             name: Option<String>,
+            direction: Option<crate::multiplexer::SplitDirection>,
         ) -> anyhow::Result<ActionAck> {
+            let direction = direction.map_or(String::new(), |d| format!(" direction={d:?}"));
             self.record(format!(
-                "new_pane {session} floating={floating} name={name:?}"
+                "new_pane {session} floating={floating} name={name:?}{direction}"
             ))
         }
         fn new_tab(&self, session: &str, name: Option<String>) -> anyhow::Result<ActionAck> {
@@ -1683,8 +1697,16 @@ pub(super) mod create_test_support {
                 Some(RelayControl::NewPane {
                     floating,
                     name,
+                    direction,
                     reply,
-                }) => (format!("NewPane floating={floating} name={name:?}"), reply),
+                }) => {
+                    let direction =
+                        direction.map_or(String::new(), |d| format!(" direction={d:?}"));
+                    (
+                        format!("NewPane floating={floating} name={name:?}{direction}"),
+                        reply,
+                    )
+                }
                 Some(RelayControl::NewTab { name, reply }) => {
                     (format!("NewTab name={name:?}"), reply)
                 }

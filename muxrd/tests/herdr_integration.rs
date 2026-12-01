@@ -1450,7 +1450,7 @@ fn smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus() {
     let mark = probe.frames();
 
     let view = sender
-        .new_pane(false, None)
+        .new_pane(false, None, None)
         .expect("relay new_pane() failed")
         .followed();
     println!("[herdr smoke] relay NewPane → {view:?} (daemon focus {focused:?})");
@@ -1483,6 +1483,67 @@ fn smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus() {
     sender.send_client_exited().ok();
     let ack = b
         .close_pane(HERDR_SESSION, view.pane)
+        .expect("close_pane() failed");
+    assert!(ack.ok, "cleanup close_pane failed: {ack:?}");
+}
+
+/// A `Down` split through the legacy `new_pane` lands the new pane BELOW the
+/// focused pane it split: same left edge, top edge at or past the split pane's
+/// bottom edge.
+#[test]
+#[ignore = "requires a live herdr instance (set HERDR_SOCKET_PATH); creates + closes a pane"]
+fn smoke_new_pane_down_splits_below_the_focused_pane() {
+    use muxrd::multiplexer::{PaneRef, SplitDirection};
+
+    let b = backend();
+    let focused_panes = |b: &HerdrBackend| {
+        let layout = b
+            .query_layout_for_space(HERDR_SESSION, None)
+            .expect("query_layout_for_space() failed");
+        layout
+            .tabs
+            .into_iter()
+            .flat_map(|t| t.panes)
+            .collect::<Vec<_>>()
+    };
+    let before = focused_panes(&b);
+    let split = before
+        .iter()
+        .find(|p| p.is_focused && !p.is_plugin)
+        .cloned()
+        .expect("a focused terminal pane must exist");
+
+    let ack = b
+        .new_pane(HERDR_SESSION, false, None, Some(SplitDirection::Down))
+        .expect("new_pane(Down) failed");
+    assert!(ack.ok, "new_pane(Down) refused: {ack:?}");
+
+    let after = focused_panes(&b);
+    let created = after
+        .iter()
+        .find(|p| !before.iter().any(|old| old.id == p.id) && !p.is_plugin)
+        .cloned()
+        .expect("the Down split must add a pane");
+    // A Down split halves the original pane, so assert against the split
+    // pane's geometry after the split, not the geometry read before it.
+    let split_after = after
+        .iter()
+        .find(|p| p.id == split.id)
+        .cloned()
+        .expect("the split pane must still exist after the Down split");
+    println!("[herdr smoke] Down split of {split:?} → {split_after:?} + {created:?}");
+
+    assert_eq!(
+        created.x, split_after.x,
+        "a Down split keeps the split pane's left edge"
+    );
+    assert!(
+        created.y >= split_after.y + split_after.rows,
+        "the new pane must sit below the split pane: split {split_after:?}, new {created:?}"
+    );
+
+    let ack = b
+        .close_pane(HERDR_SESSION, PaneRef::terminal(created.id))
         .expect("close_pane() failed");
     assert!(ack.ok, "cleanup close_pane failed: {ack:?}");
 }
@@ -1661,7 +1722,7 @@ fn smoke_relay_pane_exit_reports_pane_exited_and_survivor_reattaches() {
     let mark = probe.frames();
     assert!(probe.frames_grow_past(mark), "stream must follow the space");
     let doomed = sender
-        .new_pane(false, None)
+        .new_pane(false, None, None)
         .expect("relay new_pane() failed")
         .followed();
     assert_ne!(doomed.pane.id, survivor.id, "a second pane must exist");

@@ -386,9 +386,9 @@ pub(crate) async fn inbound_loop(
                 // does), records where it left this connection, and replies —
                 // a `CreateUnsupported` reply sends the RPC down the ephemeral
                 // backend path (zellij).
-                Some(RelayControl::NewPane { floating, name, reply }) => {
+                Some(RelayControl::NewPane { floating, name, direction, reply }) => {
                     let (returned, result) =
-                        run_sender_op(sender, move |s| s.new_pane(floating, name)).await;
+                        run_sender_op(sender, move |s| s.new_pane(floating, name, direction)).await;
                     match returned {
                         Some(s) => sender = s,
                         None => {
@@ -1551,9 +1551,11 @@ mod tests {
             &mut self,
             floating: bool,
             name: Option<String>,
+            direction: Option<crate::multiplexer::SplitDirection>,
         ) -> anyhow::Result<CreateOutcome> {
+            let direction = direction.map_or(String::new(), |d| format!(" direction={d:?}"));
             self.create(
-                format!("new_pane floating={floating} name={name:?}"),
+                format!("new_pane floating={floating} name={name:?}{direction}"),
                 "NewPane",
             )
         }
@@ -1892,6 +1894,7 @@ mod tests {
             RelayControl::NewPane {
                 floating: false,
                 name: None,
+                direction: None,
                 reply: tokio::sync::oneshot::channel().0,
             },
             RelayControl::NewTab {
@@ -2177,7 +2180,13 @@ mod tests {
         fn close_pane(&self, _: &str, _: PaneRef) -> anyhow::Result<ActionAck> {
             unimplemented!()
         }
-        fn new_pane(&self, _: &str, _: bool, _: Option<String>) -> anyhow::Result<ActionAck> {
+        fn new_pane(
+            &self,
+            _: &str,
+            _: bool,
+            _: Option<String>,
+            _: Option<crate::multiplexer::SplitDirection>,
+        ) -> anyhow::Result<ActionAck> {
             unimplemented!()
         }
         fn rename_pane(&self, _: &str, _: PaneRef, _: String) -> anyhow::Result<ActionAck> {
@@ -2524,6 +2533,7 @@ mod tests {
         tx.send(RelayControl::NewPane {
             floating: false,
             name: Some("build".into()),
+            direction: Some(crate::multiplexer::SplitDirection::Down),
             reply,
         })
         .unwrap();
@@ -2536,7 +2546,7 @@ mod tests {
         assert_eq!(answered, CreateOutcome::Attached(view));
         assert_eq!(
             *creates.lock().unwrap(),
-            vec!["new_pane floating=false name=Some(\"build\")".to_owned()]
+            vec!["new_pane floating=false name=Some(\"build\") direction=Down".to_owned()]
         );
         let state = rig.view_state.get("conn-1").unwrap().state.clone();
         assert_eq!(state.focused_pane, Some(PaneRef::terminal(42)));

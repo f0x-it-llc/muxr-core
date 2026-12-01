@@ -79,6 +79,19 @@ const DEFAULT_SESSION_SIZE: (u16, u16) = (24, 80);
 /// vertically".
 pub(super) const DEFAULT_SPLIT_DIRECTION: SplitDirection = SplitDirection::Right;
 
+/// Map the domain split direction (`crate::multiplexer::SplitDirection`) onto
+/// herdr's own mirrored `SplitDirection` for `pane.split`. `None` keeps the
+/// [`DEFAULT_SPLIT_DIRECTION`] so an unspecified split behaves as it always has.
+pub(super) fn herdr_split_direction(
+    direction: Option<crate::multiplexer::SplitDirection>,
+) -> SplitDirection {
+    match direction {
+        None => DEFAULT_SPLIT_DIRECTION,
+        Some(crate::multiplexer::SplitDirection::Right) => SplitDirection::Right,
+        Some(crate::multiplexer::SplitDirection::Down) => SplitDirection::Down,
+    }
+}
+
 /// Bare-name sentinel for herdr's single collapsed muxr session (Option A —
 /// herdr Spaces). A herdr daemon has no session container; muxrd presents the
 /// whole daemon as ONE session under this stable bare name (display name also
@@ -496,6 +509,10 @@ impl MuxBackend for HerdrBackend {
     // `workspace_id` verbatim. T03 wires the gRPC GetSpaces/CreateSpace/RenameSpace/
     // CloseSpace handlers to these. `_session` is ignored — herdr has one daemon.
 
+    fn supports_split_direction(&self) -> bool {
+        true
+    }
+
     fn supports_spaces(&self) -> bool {
         // Option A: herdr's workspaces ARE the space axis, so a request may name
         // one explicitly (see `query_layout_for_space`).
@@ -586,7 +603,13 @@ impl MuxBackend for HerdrBackend {
         self.control.close_pane(pane.id)
     }
 
-    fn new_pane(&self, session: &str, floating: bool, name: Option<String>) -> Result<ActionAck> {
+    fn new_pane(
+        &self,
+        session: &str,
+        floating: bool,
+        name: Option<String>,
+        direction: Option<crate::multiplexer::SplitDirection>,
+    ) -> Result<ActionAck> {
         // herdr has no floating layer → `floating` is ignored. herdr's `pane.split`
         // carries no label → `name` is not applied (documented gap).
         if floating {
@@ -599,7 +622,7 @@ impl MuxBackend for HerdrBackend {
         self.control.split_pane(
             Some(&workspace_id),
             None, // split the focused pane
-            DEFAULT_SPLIT_DIRECTION,
+            herdr_split_direction(direction),
             true, // focus the new pane
         )
     }
@@ -1101,6 +1124,25 @@ mod tests {
         // predicate; herdr is the one backend that answers `true` (zellij and
         // every mock keep the `false` default).
         assert!(backend().supports_spaces());
+    }
+
+    #[test]
+    fn herdr_supports_split_direction() {
+        assert!(backend().supports_split_direction());
+    }
+
+    #[test]
+    fn herdr_split_direction_maps_domain_to_herdr() {
+        use crate::multiplexer::SplitDirection as Domain;
+        assert_eq!(herdr_split_direction(None), SplitDirection::Right);
+        assert_eq!(
+            herdr_split_direction(Some(Domain::Right)),
+            SplitDirection::Right
+        );
+        assert_eq!(
+            herdr_split_direction(Some(Domain::Down)),
+            SplitDirection::Down
+        );
     }
 
     #[test]
