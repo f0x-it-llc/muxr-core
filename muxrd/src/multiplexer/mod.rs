@@ -32,6 +32,8 @@
 //! yet. P1.02 reroutes the ephemeral handlers; P1.03 drives the relay off
 //! [`MuxBackend::open_attach`].
 
+pub mod agent_state;
+pub mod agent_status;
 pub mod detect;
 pub mod events;
 pub(crate) mod herdr;
@@ -41,8 +43,8 @@ pub mod tmux;
 pub mod types;
 mod zellij;
 
+pub use agent_state::AgentState;
 pub use rex::backend::RexBackend;
-pub use tmux::agent_state::AgentState;
 pub use tmux::backend::TmuxBackend;
 pub use tmux::watch::spawn_tmux_event_kernel;
 pub use types::{

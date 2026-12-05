@@ -1,8 +1,8 @@
 //! Status parser: the per-pane agent status scanner and its state machine.
 //!
-//! The module is pure: no I/O and no threads. The watcher feeds it the
-//! octal-unescaped output bytes of a pane and cheap per-pane facts, and
-//! turns the results into agent rows.
+//! The module is pure: no I/O and no threads. The tmux watcher and the rex
+//! event kernel feed it the output bytes of a pane and cheap per-pane facts,
+//! and turn the results into agent rows.
 //!
 //! Reports follow the program-status OSC 7501 protocol (revision 0.4,
 //! 2026-10-10): `ESC ] 7501 ; pairs ST` where `ST` is `ESC \` or BEL,

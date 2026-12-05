@@ -1,4 +1,4 @@
-//! Per-pane agent state shared by the tmux watcher and the backend.
+//! Per-pane agent state shared by the tmux watcher, the rex event kernel and the backends.
 //!
 //! Rows are keyed by the neutral `u32` pane id. Every change is stamped with a
 //! monotonic sequence number so readers can order updates and tell a fresh

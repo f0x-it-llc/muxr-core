@@ -92,11 +92,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::cli::BackendKind;
+use crate::multiplexer::agent_state::{AgentRow, AgentState};
+use crate::multiplexer::agent_status::{BlockKind, PaneStatus, Report, ReportState};
 use crate::multiplexer::events::{
     AgentStatusChanged, EventBus, EventScope, LayoutChanged, MuxEvent, PaneClosed,
 };
-use crate::multiplexer::tmux::agent_state::{AgentRow, AgentState};
-use crate::multiplexer::tmux::status::{BlockKind, PaneStatus, Report, ReportState};
 use crate::multiplexer::types::{AgentStatus, LayoutSnapshot};
 
 use super::api::{
