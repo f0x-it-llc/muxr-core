@@ -512,10 +512,17 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 backend_entries.push((BackendKind::Tmux, b as Arc<dyn MuxBackend>));
             }
             BackendKind::Rex => {
-                let b = Arc::new(RexBackend::from_env()?);
-                log::info!("backend: rex ({})", b.backend_version());
-                rex_backend = Some(Arc::clone(&b));
-                backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
+                let built = rex_after_construct(
+                    RexBackend::from_env(),
+                    backend_override == Some(BackendKind::Rex),
+                    resolved_kinds.iter().any(|k| *k != BackendKind::Rex),
+                )?;
+                if let Some(b) = built {
+                    let b = Arc::new(b);
+                    log::info!("backend: rex ({})", b.backend_version());
+                    rex_backend = Some(Arc::clone(&b));
+                    backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
+                }
             }
         }
     }
@@ -702,6 +709,35 @@ fn cert_identity(
             Ok(Some(pair))
         }
         CertSource::H2c => Ok(None),
+    }
+}
+
+/// What becomes of rex once constructing its backend was tried (`built`).
+///
+/// Detection's probe and the construction are separate dials, so rex can
+/// pass the one and fail the other. A rex that auto-detection chose (no
+/// `--backend` / `MUXRD_BACKEND`) and that failed is left out with a warning
+/// naming the cause while `others_detected` holds, and the other backends are
+/// served; when it was the only backend detected, or when it was requested
+/// explicitly (`explicit`), the failure stays fatal.
+fn rex_after_construct<T>(
+    built: Result<T>,
+    explicit: bool,
+    others_detected: bool,
+) -> Result<Option<T>> {
+    match built {
+        Ok(backend) => Ok(Some(backend)),
+        Err(e) if explicit => Err(e.context("the requested rex backend could not be started")),
+        Err(e) if others_detected => {
+            log::warn!(
+                "backend: rex was detected but could not be started ({e:#}); \
+                 serving the other backends without it"
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            Err(e.context("rex was the only usable backend detected and it could not be started"))
+        }
     }
 }
 
@@ -1211,6 +1247,43 @@ fn probe_bind_available(addr: std::net::SocketAddr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── rex construct failure ───────────────────────────────────────────────
+
+    #[test]
+    fn a_built_rex_is_served() {
+        assert_eq!(rex_after_construct(Ok(7), false, false).unwrap(), Some(7));
+        assert_eq!(rex_after_construct(Ok(7), true, false).unwrap(), Some(7));
+    }
+
+    /// Auto-detected beside another backend: dropped, the rest still served.
+    #[test]
+    fn an_auto_detected_rex_that_fails_is_dropped_beside_another_backend() {
+        let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+        assert_eq!(rex_after_construct(built, false, true).unwrap(), None);
+    }
+
+    /// Auto-detected and alone: fatal, the cause kept.
+    #[test]
+    fn an_auto_detected_rex_that_fails_alone_is_fatal() {
+        let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+        let err = rex_after_construct(built, false, false).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("only usable backend"), "{text}");
+        assert!(text.contains("/x/server.sock: gone"), "{text}");
+    }
+
+    /// Requested explicitly: fatal even if others were detected.
+    #[test]
+    fn an_explicitly_requested_rex_that_fails_is_fatal() {
+        for others in [false, true] {
+            let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+            let err = rex_after_construct(built, true, others).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("requested rex backend"), "{text}");
+            assert!(text.contains("/x/server.sock: gone"), "{text}");
+        }
+    }
 
     // ── transport keepalive parity ──────────────────────────────────────────
 
