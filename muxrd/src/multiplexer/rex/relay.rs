@@ -18,11 +18,16 @@
 //!    to the client's size.
 //! 3. `data.connect` and the data connection, read until the snapshot is
 //!    behind (the first `resize` message).
-//! 4. Seed: `format` as VT with every extra, bounded by [`Tuning::seed_cap`]
-//!    ([`build_seed`]). The client gets [`SEED_RESET`] and the seed as
-//!    `Render`s before any forwarded byte. Stream bytes that arrived before
-//!    the `format` reply are dropped (they are in the seed); later ones are
-//!    forwarded. The residual race is accepted (plan D4/R1).
+//! 4. Seed: the terminal's `modes`, then `format` as VT with every extra,
+//!    bounded by [`Tuning::seed_cap`] ([`build_seed`]). The `format` reply is
+//!    the snapshot: the moment it is in, and before any `blob_read`, the
+//!    stream bytes the data connection has already received are read off
+//!    without waiting and dropped (they are in the seed). Everything received
+//!    after that is forwarded. The client gets [`SEED_RESET`] and the seed as
+//!    `Render`s before any forwarded byte. The residual race is accepted
+//!    (plan D4/R1) and is only the snapshot instant's: output written after
+//!    the snapshot but received before its reply is missed, output written
+//!    before it but not yet received is repeated. No time window is involved.
 //!
 //! ## The bounded seed
 //! Measured on Rex 1.0.1: `format` VT puts the mode extras (`ESC [ ? n h`)
@@ -131,11 +136,6 @@ const POLL: Duration = Duration::from_millis(50);
 const TEARDOWN_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 /// How long a re-point waits for the receiver to close the old stream.
 const REPOINT_CLOSE_WAIT: Duration = Duration::from_secs(2);
-/// How long stream bytes that arrived before the `format` reply are read
-/// off and dropped, at most.
-const DRAIN_WINDOW: Duration = Duration::from_millis(25);
-/// The read timeout of one drain read: only what is already buffered.
-const DRAIN_READ: Duration = Duration::from_millis(1);
 /// How often a refused-input warning may repeat.
 const WARN_EVERY: Duration = Duration::from_secs(30);
 /// Longest parameter string kept for one `ESC [ ? ... h|l` sequence.
@@ -204,9 +204,10 @@ impl RateLimit {
 
 // ─── Terminal modes ──────────────────────────────────────────────────────────
 
-/// The DEC private modes the program switched on, as `modes` reported at
-/// seed time and as later seen in its output. Written by the receiver (and a
-/// seed), read by the sender.
+/// The DEC private modes the program switched on, as `modes` reported just
+/// before the seed's snapshot, then as the seed and the program's later
+/// output set them. Written by the receiver (and a seed), read by the
+/// sender.
 #[derive(Debug, Default)]
 struct ModeState {
     mouse_normal: AtomicBool,
@@ -494,12 +495,16 @@ trait BlockCalls {
 }
 
 /// Read `block`'s seed: the `format` output within `cap` (see the module
-/// docs). Pages through `blob_read`.
-fn build_seed(calls: &dyn BlockCalls, cap: usize) -> Result<Vec<u8>> {
-    let first: FormatResult = decode(
-        calls.block_call(method::TERMINAL_FORMAT, format_args(MAX_PAGE_BYTES))?,
-        method::TERMINAL_FORMAT,
-    )?;
+/// docs). Pages through `blob_read`. `at_snapshot` runs once, as soon as the
+/// `format` reply is in and before any page is read.
+fn build_seed(
+    calls: &dyn BlockCalls,
+    cap: usize,
+    at_snapshot: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let first = calls.block_call(method::TERMINAL_FORMAT, format_args(MAX_PAGE_BYTES))?;
+    at_snapshot()?;
+    let first: FormatResult = decode(first, method::TERMINAL_FORMAT)?;
     let content = first.content.into_bytes();
     let Some(id) = first.id else {
         return Ok(bound_in_memory(&content, cap));
@@ -906,11 +911,11 @@ impl Core {
         }
     }
 
-    /// The seed modes: reset, then what the seed sets, then what `modes`
-    /// reports.
-    fn seed_modes(&self, calls: &dyn BlockCalls, seed: &[u8]) {
+    /// The modes before a seed: reset, then what `modes` reports. Read
+    /// before the snapshot, so it adds no round trip after it; the seed's own
+    /// mode settings are applied over these once it is read.
+    fn modes_before_seed(&self, calls: &dyn BlockCalls) {
         self.modes.reset();
-        DecModeScanner::default().feed(seed, &self.modes);
         match calls
             .block_call(method::TERMINAL_MODES, json!({}))
             .map_err(anyhow::Error::new)
@@ -923,7 +928,8 @@ impl Core {
 
     /// Attach steps 2-4 for `block` (see the module docs): own and size it
     /// when `take` on a read-write attach, open its stream past the
-    /// snapshot, seed, and drop what arrived before the seed.
+    /// snapshot, seed, and drop what the stream had received by the `format`
+    /// reply.
     fn open_stream(&self, block: &str, take: bool) -> Result<(LiveStream, Vec<u8>)> {
         let client = self.client()?;
         if take && !self.read_only {
@@ -965,22 +971,26 @@ impl Core {
             client: &client,
             block,
         };
-        let seed = build_seed(&calls, self.tuning.seed_cap)?;
-        self.seed_modes(&calls, &seed);
-        // What is already buffered arrived before the seed: drop it.
-        let drain_end = Instant::now() + DRAIN_WINDOW;
+        self.modes_before_seed(&calls);
         let mut dropped = 0usize;
-        while Instant::now() < drain_end {
-            match conn.recv(DRAIN_READ)? {
-                Chunk::Bytes(b) => dropped += b.len(),
-                Chunk::Message(RexStreamMsg::Resize(r)) => self.set_size(&r),
-                Chunk::Message(other) => events.push_back(other),
-                Chunk::Idle | Chunk::Closed(_) => break,
+        // The `format` reply is in: what the stream has received by now came
+        // before it and is in the seed. Take only that, never wait for more;
+        // what arrives later stays on the connection and is forwarded.
+        let mut drop_received = || -> Result<()> {
+            loop {
+                match conn.recv_buffered()? {
+                    Chunk::Bytes(b) => dropped += b.len(),
+                    Chunk::Message(RexStreamMsg::Resize(r)) => self.set_size(&r),
+                    Chunk::Message(other) => events.push_back(other),
+                    Chunk::Idle | Chunk::Closed(_) => return Ok(()),
+                }
             }
-        }
+        };
+        let seed = build_seed(&calls, self.tuning.seed_cap, &mut drop_received)?;
+        DecModeScanner::default().feed(&seed, &self.modes);
         log::debug!(
             "rex attach [{}]: seeded {} bytes (snapshot {:?} bytes skipped, {dropped} bytes \
-             before the seed dropped, stream kept {} ms)",
+             received before the format reply dropped, stream kept {} ms)",
             self.bare,
             seed.len(),
             conn.snapshot_discarded(),
@@ -1986,7 +1996,14 @@ mod tests {
         };
         let total = calls.output.len() as u64;
         let cap = 64 * 1024;
-        let seed = build_seed(&calls, cap).unwrap();
+        // The snapshot hook runs once, right after `format`, before a page.
+        let mut seen = Vec::new();
+        let seed = build_seed(&calls, cap, &mut || {
+            seen.push(lock(&calls.reads).len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, [1]);
         assert!(seed.len() <= cap, "{} > {cap}", seed.len());
         assert!(seed.starts_with(PREFIX.as_bytes()));
         let body = &seed[PREFIX.len()..];
@@ -2009,7 +2026,7 @@ mod tests {
             output: deep_output(120_000),
             reads: Mutex::default(),
         };
-        let seed = build_seed(&calls, SEED_CAP).unwrap();
+        let seed = build_seed(&calls, SEED_CAP, &mut || Ok(())).unwrap();
         assert_eq!(seed, calls.output);
         assert!(lock(&calls.reads).len() >= 2);
 
@@ -2018,7 +2035,7 @@ mod tests {
             output: deep_output(5_000),
             reads: Mutex::default(),
         };
-        let seed = build_seed(&calls, 4096).unwrap();
+        let seed = build_seed(&calls, 4096, &mut || Ok(())).unwrap();
         assert!(seed.len() <= 4096);
         assert!(seed.starts_with(format!("{PREFIX}line-").as_bytes()));
         assert!(seed.ends_with(SUFFIX.as_bytes()));
@@ -2655,6 +2672,47 @@ mod tests {
             !chunks.iter().any(|c| contains(c, b"PRE-REPLY")),
             "{chunks:?}"
         );
+    }
+
+    #[test]
+    fn output_after_the_format_reply_is_forwarded_and_before_it_dropped() {
+        // X reaches the stream before the `format` reply. Y is written while
+        // the seed's next page is served, which muxrd asks for only once the
+        // reply is in: it follows the reply as closely as the fake can make
+        // it, and no time passes between the two that a drain could rely on.
+        const HEAD: &str = "SEED-HEAD";
+        const TAIL: &str = "-TAIL";
+        let fake = Fake::start(|shared, method, payload| match method {
+            "com.superlogical.terminal.format" => {
+                push_data(shared, None, b"BEFORE-X");
+                Answer::Ok(json!({"content": HEAD, "id": 5,
+                    "total": HEAD.len() + TAIL.len(), "eof": false}))
+            }
+            "com.superlogical.terminal.blob_read" => {
+                push_data(shared, None, b"AFTER-Y");
+                Answer::Ok(json!({"id": 5, "data": TAIL, "eof": true}))
+            }
+            _ => standard(shared, method, payload),
+        });
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        let first = pump.first_render();
+        assert!(first.starts_with(SEED_RESET), "{first:?}");
+        assert!(contains(&first, b"SEED-HEAD-TAIL"), "{first:?}");
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"AFTER-Y"));
+        assert!(found && exits.is_empty(), "Y was not forwarded: {chunks:?}");
+        assert!(
+            !chunks.iter().any(|c| contains(c, b"BEFORE-X")),
+            "X is in the seed and must not be forwarded: {chunks:?}"
+        );
+        // `modes` is read before the snapshot, the page after it.
+        let m = fake.methods_on(0);
+        let modes = position(&m, "com.superlogical.terminal.modes");
+        let format = position(&m, "com.superlogical.terminal.format");
+        let page = position(&m, "com.superlogical.terminal.blob_read");
+        assert!(modes < format && format < page, "{m:?}");
     }
 
     #[test]
@@ -3510,5 +3568,98 @@ mod tests {
             deep.send_client_exited().unwrap();
         }
         println!("(g) ok");
+
+        // (h) output written right after the snapshot is forwarded: the drop
+        // ends at the `format` reply, not after a window.
+        let ack = backend.new_tab(&bare, Some("ticks".into())).unwrap();
+        let tick_tab: u64 = ack.info.as_deref().unwrap().parse().unwrap();
+        let snap = backend.query_layout(&bare).unwrap();
+        let tick_pane = snap
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == tick_tab)
+            .unwrap()
+            .panes[0]
+            .id;
+        let tick_block = probe
+            .blocks()
+            .into_iter()
+            .find(|b| *b != block1 && *b != block2 && *b != block3)
+            .unwrap();
+        backend
+            .write_to_pane(
+                &bare,
+                PaneRef::terminal(tick_pane),
+                b"i=0; while :; do echo tick-$((i++)); sleep 0.01; done\n".to_vec(),
+            )
+            .unwrap();
+        probe.wait_text(&tick_block, "tick-30");
+        let resume = ResumeTarget {
+            space_id: None,
+            tab_id: Some(tick_tab),
+            pane_id: Some(tick_pane),
+        };
+        let (mut ticks_tx, ticks_rx) = backend
+            .open_attach_with_resume(&bare, 30, 100, true, &resume)
+            .unwrap()
+            .split();
+        let ticks_pump = pump(ticks_rx);
+        let (chunks, exits, _) = ticks_pump.renders_until(Duration::from_secs(1), |_| false);
+        backend
+            .write_to_pane(&bare, PaneRef::terminal(tick_pane), b"\x03".to_vec())
+            .unwrap();
+        ticks_tx.send_client_exited().unwrap();
+        assert!(exits.is_empty(), "{exits:?}");
+        let all = chunks.concat();
+        assert!(all.starts_with(SEED_RESET));
+        // The seed ends with its escape-sequence extras (cursor, style); the
+        // loop's own output holds no escape, so every tick after the last
+        // ESC was forwarded.
+        let last_esc = all.iter().rposition(|&b| b == 0x1b).unwrap();
+        let mut seeded = Vec::new();
+        let mut forwarded = Vec::new();
+        let mut at = 0;
+        while let Some(found) = all[at..].windows(5).position(|w| w == b"tick-") {
+            let start = at + found + 5;
+            let digits = all[start..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            at = start + digits;
+            let Ok(n) = std::str::from_utf8(&all[start..at]).unwrap().parse::<u64>() else {
+                continue;
+            };
+            if start < last_esc {
+                seeded.push(n);
+            } else {
+                forwarded.push(n);
+            }
+        }
+        let seed_last = *seeded.last().expect("ticks in the seed");
+        println!(
+            "(h) seed ticks ..{:?}, forwarded {:?}..{:?} ({} ticks)",
+            &seeded[seeded.len().saturating_sub(3)..],
+            &forwarded[..forwarded.len().min(3)],
+            forwarded.last(),
+            forwarded.len()
+        );
+        assert!(
+            forwarded.len() >= 20,
+            "too few forwarded ticks: {forwarded:?}"
+        );
+        for w in forwarded.windows(2) {
+            assert_eq!(w[1], w[0] + 1, "a gap inside the forwarded stream");
+        }
+        let first = forwarded[0];
+        let missed = first.saturating_sub(seed_last + 1);
+        let repeated = (seed_last + 1).saturating_sub(first);
+        println!(
+            "(h) seam: seed ends at tick-{seed_last}, stream resumes at tick-{first}: {missed} missed, {repeated} repeated"
+        );
+        assert!(
+            missed <= 2 && repeated <= 2,
+            "the seam is wider than the snapshot-instant race"
+        );
+        println!("(h) ok");
     }
 }

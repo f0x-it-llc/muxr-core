@@ -891,21 +891,42 @@ impl DataConnection {
     /// The next chunk, waiting up to `timeout`; pings are answered while it
     /// waits. A failed parse (the snapshot cap) ends the stream.
     pub fn recv(&mut self, timeout: Duration) -> Result<Chunk, StreamError> {
+        self.next_chunk(Some(Instant::now() + timeout))
+    }
+
+    /// The next chunk this end has already received, without waiting:
+    /// [`Chunk::Idle`] as soon as nothing more is buffered, however soon more
+    /// would arrive.
+    pub fn recv_buffered(&mut self) -> Result<Chunk, StreamError> {
+        if let Some(conn) = self.conn.as_ref() {
+            conn.set_nonblocking(true).map_err(StreamError::Ws)?;
+        }
+        let chunk = self.next_chunk(None);
+        if let Some(conn) = self.conn.as_ref() {
+            conn.set_nonblocking(false).map_err(StreamError::Ws)?;
+        }
+        chunk
+    }
+
+    /// [`Self::recv`] until `deadline`, or of what is buffered when `None`
+    /// (the socket is then non-blocking).
+    fn next_chunk(&mut self, deadline: Option<Instant>) -> Result<Chunk, StreamError> {
         if let Some(item) = self.pending.pop_front() {
             return Ok(item.into());
         }
         if let Some(reason) = &self.closed {
             return Ok(Chunk::Closed(reason.clone()));
         }
-        let deadline = Instant::now() + timeout;
         loop {
             let Some(conn) = self.conn.as_mut() else {
                 return Ok(self.end(CloseReason::Dropped("connection closed".to_owned())));
             };
-            let Some(wait) = remaining(deadline) else {
-                return Ok(Chunk::Idle);
-            };
-            conn.set_read_timeout(Some(wait)).map_err(StreamError::Ws)?;
+            if let Some(deadline) = deadline {
+                let Some(wait) = remaining(deadline) else {
+                    return Ok(Chunk::Idle);
+                };
+                conn.set_read_timeout(Some(wait)).map_err(StreamError::Ws)?;
+            }
             match conn.recv() {
                 Ok(WsMessage::Binary(bytes)) => match self.parser.feed(&bytes) {
                     Ok(items) => {
@@ -1678,6 +1699,47 @@ mod tests {
         let err = conn.resume(&fake.path, T).unwrap_err();
         assert!(matches!(err, StreamError::Protocol(_)), "{err}");
         drop(conn);
+        fake.join();
+    }
+
+    #[test]
+    fn recv_buffered_takes_only_what_has_arrived_and_never_waits() {
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let (sent, arrived) = std::sync::mpsc::channel::<()>();
+        let script: Script = Box::new(move |ws| {
+            let _hello = read_binary(ws);
+            send_bin(ws, &welcome_bytes([1; 16], 60_000, NONCE));
+            let mut first = snapshot();
+            first.extend(apc(NONCE, &resize_json(80, 24)));
+            first.extend_from_slice(b"early");
+            send_bin(ws, &first);
+            sent.send(()).unwrap();
+            gone.recv().unwrap();
+            send_bin(ws, b"late");
+            while ws.read().is_ok() {}
+        });
+        let fake = FakeData::start(vec![script]);
+        let ticket = Ticket::parse(TICKET).unwrap();
+        let mut conn = DataConnection::open(&fake.path, &ticket, T).unwrap();
+        arrived.recv_timeout(T).unwrap();
+        // The message is on the socket: wait until the reader can see it.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            conn.recv_buffered().unwrap(),
+            Chunk::Message(resize(80, 24))
+        );
+        assert_eq!(
+            conn.recv_buffered().unwrap(),
+            Chunk::Bytes(b"early".to_vec())
+        );
+        let started = Instant::now();
+        assert_eq!(conn.recv_buffered().unwrap(), Chunk::Idle);
+        // Blocking, it would sit out the handshake's 5 s read timeout.
+        assert!(started.elapsed() < Duration::from_millis(250));
+        go.send(()).unwrap();
+        // Blocking reads work as before.
+        assert_eq!(conn.recv(T).unwrap(), Chunk::Bytes(b"late".to_vec()));
+        conn.close();
         fake.join();
     }
 

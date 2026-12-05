@@ -384,6 +384,15 @@ impl WsConn {
             .map_err(|e| WsError::Broken(format!("set read timeout: {e}")))
     }
 
+    /// Make reads return at once: with `true`, a [`Self::recv`] that finds no
+    /// whole message already received is [`WsError::Timeout`] without
+    /// waiting, and a message cut short keeps its bytes for the next read.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), WsError> {
+        self.sock
+            .set_nonblocking(nonblocking)
+            .map_err(|e| WsError::Broken(format!("set non-blocking: {e}")))
+    }
+
     /// Bound each write; `None` blocks until the peer takes the bytes.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
         self.sock
