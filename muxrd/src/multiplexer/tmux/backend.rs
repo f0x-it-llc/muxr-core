@@ -36,11 +36,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, anyhow, bail};
 
-use super::agent_state::AgentState;
 use super::attach::{self, AttachControl};
 use super::commands::{PaneRow, Tmux, WindowRow};
 use super::layout::{self, PaneIn, WindowIn};
 use super::paths::{TmuxSocket, TmuxVersion, tmux_bin, tmux_version};
+use crate::multiplexer::agent_state::AgentState;
 use crate::multiplexer::types::{
     ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir,
     ResizeKind, ScrollDir, UnknownSession, sort_agents,
@@ -710,7 +710,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::multiplexer::tmux::agent_state::AgentRow;
+    use crate::multiplexer::agent_state::AgentRow;
     use crate::multiplexer::tmux::paths::{TMUX_BIN_ENV, TMUX_SOCKET_ENV};
     use crate::multiplexer::types::{AgentMark, AgentStatus};
 

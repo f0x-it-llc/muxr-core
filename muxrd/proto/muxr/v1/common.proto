@@ -12,6 +12,7 @@ enum Backend {
   BACKEND_ZELLIJ = 1;
   BACKEND_HERDR = 2;
   BACKEND_TMUX = 3;
+  BACKEND_REX = 4;
 }
 
 // Answer of every action RPC.

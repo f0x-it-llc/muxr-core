@@ -1,6 +1,6 @@
 # Muxr server (muxr-core)
 
-Muxr puts your zellij, herdr and tmux terminal sessions, including the ones your coding agents run in, on your iPhone, iPad or Android device. This repository is the server side: `muxrd`, a daemon you run next to zellij, herdr or tmux, and `muxrctl`, a terminal UI that sets it up and pairs your phone with a QR code.
+Muxr puts your zellij, herdr, tmux and rex terminal sessions, including the ones your coding agents run in, on your iPhone, iPad or Android device. This repository is the server side: `muxrd`, a daemon you run next to zellij, herdr, tmux or rex, and `muxrctl`, a terminal UI that sets it up and pairs your phone with a QR code.
 
 <a href="https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967"><img src="website/assets/img/badges/app-store.svg" alt="Download on the App Store" height="44"></a>
 <a href="https://play.google.com/store/apps/details?id=com.it.f0x.muxr"><img src="website/assets/img/badges/google-play.png" alt="Get it on Google Play" height="65"></a>
@@ -9,9 +9,9 @@ Muxr puts your zellij, herdr and tmux terminal sessions, including the ones your
 
 ## What you get
 
-- Works with [zellij](https://zellij.dev/), [herdr](https://herdr.dev/) and [tmux](https://github.com/tmux/tmux); `muxrd` auto-detects whichever is installed. Muxr works with the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.
+- Works with [zellij](https://zellij.dev/), [herdr](https://herdr.dev/), [tmux](https://github.com/tmux/tmux) and [rex](https://www.superlogical.com/rex/docs/linux/installation); `muxrd` auto-detects whichever is installed. Muxr works with the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.
 - Browse, open, create, rename and close sessions, tabs and panes from the app.
-- On herdr and tmux, an agents list shows the coding agents running in a session, most urgent first.
+- On herdr, tmux and rex, an agents list shows the coding agents running in a session, most urgent first.
 - Host monitoring, off by default: CPU, memory, disk, network and process vitals for the machine `muxrd` runs on, streamed to clients that ask for them.
 - Pair by scanning a QR code. With a self-signed server the code also pins the server's certificate, so the phone trusts only your server.
 - Per-device tokens, including read-only tokens for a view-only phone.
@@ -34,7 +34,7 @@ The server is free to use under PolyForm Shield 1.0.0 (source available: free fo
 
 ## Status
 
-Works with zellij, herdr and tmux today. Push notifications, voice input and desktop apps are coming soon; see the [roadmap](https://muxr.app/roadmap.html).
+Works with zellij, herdr, tmux and rex today. Push notifications, voice input and desktop apps are coming soon; see the [roadmap](https://muxr.app/roadmap.html).
 
 ## Not the npm package
 
@@ -46,7 +46,7 @@ Two distributed binaries, plus a third workspace crate distributed separately:
 
 | Crate | Binary | What it does |
 |-------|--------|--------------|
-| [`muxrd`](muxrd/) | `muxrd` | gRPC server (protobuf package `muxr.v1`) that relays over a terminal multiplexer — zellij (Unix-domain IPC), herdr (JSON-API + binary wire sockets) or tmux (the `tmux` CLI plus control mode). TLS (self-signed, an external CA cert, or plaintext h2c behind a proxy) + per-token auth, read-only tokens, daemonize. |
+| [`muxrd`](muxrd/) | `muxrd` | gRPC server (protobuf package `muxr.v1`) that relays over a terminal multiplexer — zellij (Unix-domain IPC), herdr (JSON-API + binary wire sockets), tmux (the `tmux` CLI plus control mode) or rex (its Unix control socket). TLS (self-signed, an external CA cert, or plaintext h2c behind a proxy) + per-token auth, read-only tokens, daemonize. |
 | [`muxrctl`](muxrctl/) | `muxrctl` | Terminal UI to install, configure, and pair the server: one live dashboard (daemon, network, certificate, tokens, devices), every action a dialog, a first-run setup wizard (network → certificate → token → start → pair), QR-code device pairing (fingerprint-pinned or system-CA). Links `muxrd` as a library for its pure ops. |
 | [`muxr-notify`](muxr-notify/) | `muxr-notify` | A small, self-hostable push-notification relay (mints device push-handles, forwards `muxrd`'s notify requests to FCM). **Not** part of the release suite above — it ships only as its own Docker image (see [`muxr-notify/README.md`](muxr-notify/README.md)), since a self-hosted relay only delivers push to apps you build yourself (FCM tokens are project-scoped). The dev rig runs an in-container instance (`FCM_MODE=log`) for e2e testing. |
 
@@ -124,6 +124,15 @@ not listed. Three things a tmux user will notice:
   in `tmux list-clients` and counts toward `session_attached`.
 - A read-only token attaches with `-r`, so it cannot change the session's shared
   focus.
+
+For the **rex** backend, requires a running Rex server 1.0.1 or newer (control API
+revision 31 or newer), a separate user-installed program; see the
+[Rex installation guide](https://www.superlogical.com/rex/docs/linux/installation).
+muxrd auto-detects rex when the Rex server socket is present, and `--backend rex`
+forces it. muxrd never starts a Rex server, and it drives Rex only over its socket,
+never through the `rex` CLI. Set `MUXRD_REX_SOCKET` to an absolute socket path when
+the socket is not at Rex's default location. Attaching on rex shows one pane at a
+time, like herdr. Rex has no spaces, and muxrd cannot scroll a rex pane over RPC.
 
 ## Keys and copying
 

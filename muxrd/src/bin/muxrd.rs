@@ -35,7 +35,9 @@ use muxrd::config::{self, CertSource, check_h2c_bind_safety};
 use muxrd::control::{self, ControlRequest, ControlResponse};
 use muxrd::grpc::MuxrService;
 use muxrd::multiplexer::detect;
-use muxrd::multiplexer::{BackendSet, HerdrBackend, MuxBackend, TmuxBackend, ZellijBackend};
+use muxrd::multiplexer::{
+    BackendSet, HerdrBackend, MuxBackend, RexBackend, TmuxBackend, ZellijBackend,
+};
 use muxrd::proto::muxr_server::MuxrServer;
 use muxrd::ratelimit::RateLimitLayer;
 use muxrd::tls::SanEntry;
@@ -419,7 +421,7 @@ fn cmd_config(bind_override: Option<&str>, args: muxrd::cli::ConfigArgs) -> Resu
 
 // ── start ─────────────────────────────────────────────────────────────────────
 
-/// `start [--daemonize] [--san <san>...] [--backend <zellij|herdr>]`.
+/// `start [--daemonize] [--san <san>...] [--backend <zellij|herdr|tmux|rex>]`.
 ///
 /// In foreground mode this constructs a tokio runtime and serves directly.  In
 /// daemon mode it forks FIRST (via `daemonize`, while still single-threaded),
@@ -437,12 +439,13 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 "zellij" => Some(BackendKind::Zellij),
                 "herdr" => Some(BackendKind::Herdr),
                 "tmux" => Some(BackendKind::Tmux),
+                "rex" => Some(BackendKind::Rex),
                 "" => None,
                 other => {
                     log::warn!(
                         "MUXRD_BACKEND={other:?} is not a recognized backend; \
                          ignoring (serving all detected backends). \
-                         Valid values: zellij, herdr, tmux."
+                         Valid values: zellij, herdr, tmux, rex."
                     );
                     None
                 }
@@ -464,8 +467,8 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     // decode failures at runtime. `detect_backends` already probed the version
     // (and, when zellij was requested explicitly, failed with this same
     // reason); the explicit assert stays as a second line of defence and
-    // resolves the binary's path. The herdr-only
-    // path skips it: herdr has no zellij dependency.
+    // resolves the binary's path. A server without zellij (herdr, tmux
+    // and/or rex) skips it: none of them depends on zellij.
     if resolved_kinds.contains(&BackendKind::Zellij) {
         let _zellij_bin = check_zellij_version()?;
         // Note: _zellij_bin is currently unused here because create_session
@@ -475,19 +478,21 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     } else {
         log::info!(
             "backend: zellij not in served set — skipping zellij version check \
-             (herdr has no zellij dependency)"
+             (no other backend depends on zellij)"
         );
     }
 
     // ── Construct each detected backend into the ordered BackendSet ──────────
-    // The concrete `Arc<HerdrBackend>` and `Arc<TmuxBackend>` are retained (when
-    // present) so `serve()` can start their event kernels: herdr's shares the
-    // backend's id registries, tmux's writes the backend's own agent state. The
-    // same `Arc`s are also stored in the set as `Arc<dyn MuxBackend>`.
+    // The concrete `Arc<HerdrBackend>`, `Arc<TmuxBackend>` and `Arc<RexBackend>`
+    // are retained (when present) so `serve()` can start their event kernels:
+    // herdr's shares the backend's id registries, tmux's writes the backend's
+    // own agent state, rex's both. The same `Arc`s are also stored in the set as
+    // `Arc<dyn MuxBackend>`.
     let mut backend_entries: Vec<(BackendKind, Arc<dyn MuxBackend>)> =
         Vec::with_capacity(resolved_kinds.len());
     let mut herdr_backend: Option<Arc<HerdrBackend>> = None;
     let mut tmux_backend: Option<Arc<TmuxBackend>> = None;
+    let mut rex_backend: Option<Arc<RexBackend>> = None;
     for kind in &resolved_kinds {
         match kind {
             BackendKind::Zellij => {
@@ -505,6 +510,19 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 log::info!("backend: tmux ({})", b.backend_version());
                 tmux_backend = Some(Arc::clone(&b));
                 backend_entries.push((BackendKind::Tmux, b as Arc<dyn MuxBackend>));
+            }
+            BackendKind::Rex => {
+                let built = rex_after_construct(
+                    RexBackend::from_env(),
+                    backend_override == Some(BackendKind::Rex),
+                    resolved_kinds.iter().any(|k| *k != BackendKind::Rex),
+                )?;
+                if let Some(b) = built {
+                    let b = Arc::new(b);
+                    log::info!("backend: rex ({})", b.backend_version());
+                    rex_backend = Some(Arc::clone(&b));
+                    backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
+                }
             }
         }
     }
@@ -643,6 +661,7 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
         backends,
         herdr_backend,
         tmux_backend,
+        rex_backend,
         cfg.notify_relay_url.clone(),
         cfg.notify_verbosity.clone(),
         cfg.update_check,
@@ -693,6 +712,35 @@ fn cert_identity(
     }
 }
 
+/// What becomes of rex once constructing its backend was tried (`built`).
+///
+/// Detection's probe and the construction are separate dials, so rex can
+/// pass the one and fail the other. A rex that auto-detection chose (no
+/// `--backend` / `MUXRD_BACKEND`) and that failed is left out with a warning
+/// naming the cause while `others_detected` holds, and the other backends are
+/// served; when it was the only backend detected, or when it was requested
+/// explicitly (`explicit`), the failure stays fatal.
+fn rex_after_construct<T>(
+    built: Result<T>,
+    explicit: bool,
+    others_detected: bool,
+) -> Result<Option<T>> {
+    match built {
+        Ok(backend) => Ok(Some(backend)),
+        Err(e) if explicit => Err(e.context("the requested rex backend could not be started")),
+        Err(e) if others_detected => {
+            log::warn!(
+                "backend: rex was detected but could not be started ({e:#}); \
+                 serving the other backends without it"
+            );
+            Ok(None)
+        }
+        Err(e) => {
+            Err(e.context("rex was the only usable backend detected and it could not be started"))
+        }
+    }
+}
+
 /// Build the gRPC server, wire up the control socket + graceful shutdown,
 /// and serve until shutdown is requested.
 ///
@@ -701,12 +749,13 @@ fn cert_identity(
 /// - `External`   → load the caller-supplied cert+key; serve over TLS.
 /// - `H2c`        → serve plaintext HTTP/2; **MUST** sit behind a trusted TLS proxy.
 ///
-/// `backends` is the resolved [`BackendSet`] (every detected backend: zellij,
-/// herdr and/or tmux), constructed and logged by [`cmd_start`] before the
-/// runtime is entered. `herdr_backend` and `tmux_backend` are the concrete
-/// backends when they are in the set (else `None`); they are used only to start
-/// their event kernels, herdr's sharing the backend's id registries and tmux's
-/// writing the backend's agent state.
+/// `backends` is the resolved [`BackendSet`] (every detected backend that
+/// could be started: zellij, herdr, tmux and/or rex), constructed and logged
+/// by [`cmd_start`] before the runtime is entered. `herdr_backend`,
+/// `tmux_backend` and `rex_backend` are the concrete backends when they are
+/// in the set (else `None`); they are used only to start their event kernels,
+/// herdr's sharing the backend's id registries, tmux's writing the backend's
+/// agent state, and rex's doing both.
 ///
 /// `notify_relay_url` is the resolved push-notification relay URL (or `None`
 /// when disabled); it is advertised via `GetVersion`
@@ -727,6 +776,7 @@ async fn serve(
     backends: BackendSet,
     herdr_backend: Option<Arc<HerdrBackend>>,
     tmux_backend: Option<Arc<TmuxBackend>>,
+    rex_backend: Option<Arc<RexBackend>>,
     notify_relay_url: Option<String>,
     notify_verbosity: String,
     update_check: bool,
@@ -775,11 +825,11 @@ async fn serve(
     let push_devices = muxrd::notify::devices::PushDeviceStore::new();
 
     // The internal agent-event bus exists only when an event kernel will feed
-    // it: herdr is present, or tmux is present with its watcher enabled
+    // it: herdr or rex is present, or tmux is present with its watcher enabled
     // (`MUXRD_TMUX_WATCH_MAX` above 0). A tmux backend whose watcher is off
     // has no kernel, so its handle is dropped here (it stays served through
     // `backends`) and it creates no bus. The bus is built
-    // once and shared by both kernels; created BEFORE the service so
+    // once and shared by every kernel; created BEFORE the service so
     // `WatchAgents` subscribes to the very bus the kernels and the notifier use
     // below. A zellij-only server creates none, and WatchAgents then answers
     // its empty snapshot and ends. The initial receiver is dropped at once —
@@ -792,7 +842,8 @@ async fn serve(
         enabled
     });
     let event_bus: Option<muxrd::multiplexer::events::EventBus> = (herdr_backend.is_some()
-        || tmux_backend.is_some())
+        || tmux_backend.is_some()
+        || rex_backend.is_some())
     .then(|| tokio::sync::broadcast::channel(muxrd::multiplexer::events::EVENT_BUS_CAPACITY).0);
 
     // One update state, shared by GetVersion, the control socket and the
@@ -876,9 +927,10 @@ async fn serve(
     // ── Event kernels ────────────────────────────────────────────────────────
     // Each kernel publishes agent-status transitions onto the one bus created
     // above: herdr's consumes its `events.subscribe` stream, tmux's runs one
-    // control-mode watcher per session. Their consumers are the outbound
+    // control-mode watcher per session, rex's follows every session on one
+    // control connection (a thread of its own). Their consumers are the outbound
     // notifier (below) and every live `WatchAgents` stream (through the
-    // service). A server without a bus spawns neither.
+    // service). A server without a bus spawns none.
     if let Some(bus) = &event_bus {
         if let Some(backend) = &herdr_backend {
             muxrd::multiplexer::spawn_event_kernel(
@@ -894,6 +946,11 @@ async fn serve(
                 bus.clone(),
                 kernel_shutdown_tx.subscribe(),
             );
+        }
+        if let Some(backend) = &rex_backend
+            && let Err(e) = backend.spawn_event_kernel(bus.clone(), kernel_shutdown_tx.subscribe())
+        {
+            log::warn!("rex event kernel: failed to start: {e}; no live agent status");
         }
 
         // ── Outbound push notifier ──────────────────────────────────────
@@ -1191,6 +1248,43 @@ fn probe_bind_available(addr: std::net::SocketAddr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── rex construct failure ───────────────────────────────────────────────
+
+    #[test]
+    fn a_built_rex_is_served() {
+        assert_eq!(rex_after_construct(Ok(7), false, false).unwrap(), Some(7));
+        assert_eq!(rex_after_construct(Ok(7), true, false).unwrap(), Some(7));
+    }
+
+    /// Auto-detected beside another backend: dropped, the rest still served.
+    #[test]
+    fn an_auto_detected_rex_that_fails_is_dropped_beside_another_backend() {
+        let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+        assert_eq!(rex_after_construct(built, false, true).unwrap(), None);
+    }
+
+    /// Auto-detected and alone: fatal, the cause kept.
+    #[test]
+    fn an_auto_detected_rex_that_fails_alone_is_fatal() {
+        let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+        let err = rex_after_construct(built, false, false).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("only usable backend"), "{text}");
+        assert!(text.contains("/x/server.sock: gone"), "{text}");
+    }
+
+    /// Requested explicitly: fatal even if others were detected.
+    #[test]
+    fn an_explicitly_requested_rex_that_fails_is_fatal() {
+        for others in [false, true] {
+            let built: Result<()> = Err(anyhow::anyhow!("rex socket /x/server.sock: gone"));
+            let err = rex_after_construct(built, true, others).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("requested rex backend"), "{text}");
+            assert!(text.contains("/x/server.sock: gone"), "{text}");
+        }
+    }
 
     // ── transport keepalive parity ──────────────────────────────────────────
 

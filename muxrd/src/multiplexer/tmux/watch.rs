@@ -24,7 +24,7 @@
 //!   lost by design; pauses are counted);
 //! - re-lists panes on window and layout changes, dropping the rows of
 //!   panes that vanished;
-//! - infers a status ([`status::heuristic`]) for panes that never reported,
+//! - infers a status ([`agent_status::heuristic`]) for panes that never reported,
 //!   on every subscription change and every [`TICK`];
 //! - respawns a dead client with a 1, 2, 4 … 30 s backoff while the session
 //!   exists, and once it is gone drops its rows and exits.
@@ -71,12 +71,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 
-use super::agent_state::{AgentRow, AgentState};
 use super::backend::TmuxBackend;
 use super::commands::{PaneRow, SessionRow, Tmux, WindowRow};
 use super::control::{ClientFlag, CommandReply, ControlClient, Notification};
-use super::status::{self, Osc7501Scanner, PaneStatus, Report};
 use crate::cli::BackendKind;
+use crate::multiplexer::agent_state::{AgentRow, AgentState};
+use crate::multiplexer::agent_status::{self, Osc7501Scanner, PaneStatus, Report};
 use crate::multiplexer::events::{AgentStatusChanged, EventBus, EventScope, MuxEvent, PaneClosed};
 use crate::multiplexer::types::AgentStatus;
 
@@ -719,7 +719,7 @@ impl<S: Source> Watcher<S> {
         let age = track
             .last_output
             .map(|at| now.saturating_duration_since(at));
-        let next = status::heuristic(
+        let next = agent_status::heuristic(
             &track.command,
             &track.title,
             age,
@@ -748,7 +748,7 @@ impl<S: Source> Watcher<S> {
         let row = AgentRow {
             status,
             kind,
-            display_kind: Some(status::inferred_display_kind(&track.command)),
+            display_kind: Some(agent_status::inferred_display_kind(&track.command)),
             title: None,
             summary: None,
             tab_id: u64::from(track.window),

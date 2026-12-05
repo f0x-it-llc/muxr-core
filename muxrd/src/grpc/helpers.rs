@@ -596,6 +596,7 @@ pub(crate) fn proto_backend(kind: BackendKind) -> crate::proto::Backend {
         BackendKind::Zellij => crate::proto::Backend::Zellij,
         BackendKind::Herdr => crate::proto::Backend::Herdr,
         BackendKind::Tmux => crate::proto::Backend::Tmux,
+        BackendKind::Rex => crate::proto::Backend::Rex,
     }
 }
 
@@ -608,6 +609,7 @@ pub(crate) fn kind_from_proto(backend: crate::proto::Backend) -> Option<BackendK
         crate::proto::Backend::Zellij => Some(BackendKind::Zellij),
         crate::proto::Backend::Herdr => Some(BackendKind::Herdr),
         crate::proto::Backend::Tmux => Some(BackendKind::Tmux),
+        crate::proto::Backend::Rex => Some(BackendKind::Rex),
         crate::proto::Backend::Unspecified => None,
     }
 }
@@ -1354,8 +1356,13 @@ mod tests {
     /// Every [`BackendKind`]. The `expected_proto` match below has no wildcard
     /// arm, so adding a variant stops this test module from compiling until the
     /// variant is listed in both places.
-    fn all_kinds() -> [BackendKind; 3] {
-        [BackendKind::Zellij, BackendKind::Herdr, BackendKind::Tmux]
+    fn all_kinds() -> [BackendKind; 4] {
+        [
+            BackendKind::Zellij,
+            BackendKind::Herdr,
+            BackendKind::Tmux,
+            BackendKind::Rex,
+        ]
     }
 
     fn expected_proto(kind: BackendKind) -> crate::proto::Backend {
@@ -1363,6 +1370,7 @@ mod tests {
             BackendKind::Zellij => crate::proto::Backend::Zellij,
             BackendKind::Herdr => crate::proto::Backend::Herdr,
             BackendKind::Tmux => crate::proto::Backend::Tmux,
+            BackendKind::Rex => crate::proto::Backend::Rex,
         }
     }
 
