@@ -110,6 +110,12 @@ interprocess = "2.3"
 # bincode 2 API is bincode::serde::encode_to_vec / decode_from_slice.
 bincode = { version = "2", features = ["serde"] }
 
+# WebSocket framing for the rex control and data connections, spoken over a
+# plain Unix socket (src/multiplexer/rex/ws.rs). `handshake` only, for the
+# accept-key derivation and the test-side server handshake: no TLS feature,
+# so no second TLS stack is linked.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+
 # Outbound HTTP to the push-notification relay (task 05) — muxrd's FIRST-ever
 # outbound HTTP dependency. rustls only (no native-tls); JSON bodies only.
 # Kept strictly opt-in at runtime: no relay traffic unless a device is registered.

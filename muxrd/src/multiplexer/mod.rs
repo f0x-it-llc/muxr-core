@@ -35,6 +35,7 @@
 pub mod detect;
 pub mod events;
 pub(crate) mod herdr;
+pub(crate) mod rex;
 pub(crate) mod routing;
 pub mod tmux;
 pub mod types;
