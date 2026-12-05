@@ -74,6 +74,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -239,6 +240,10 @@ pub struct RexBackend {
     socket: PathBuf,
     /// The shared connection, once `session.attach_all` succeeded on it.
     conn: Mutex<Option<Arc<ControlClient>>>,
+    /// The process that opened [`Self::conn`]. A connection's reader and
+    /// writer threads exist only in the process that made it, so one
+    /// inherited across a `fork` is never used (see [`Self::conn`]).
+    conn_pid: AtomicU32,
     /// Shared with every attach, so a pane or tab id means the same block or
     /// window on the control surface and in a relay.
     blocks: Arc<BlockRegistry>,
@@ -262,12 +267,17 @@ impl fmt::Debug for RexBackend {
 
 impl RexBackend {
     /// Resolve the socket from the environment (refusing one another user
-    /// could reach) and connect.
+    /// could reach). It does not connect: `muxrd start` builds its backends
+    /// before `--daemonize` forks, and a control connection's reader and
+    /// writer threads would not exist in the forked child, leaving a
+    /// connection that looks alive and never answers. The first call
+    /// connects, after the fork.
     pub fn from_env() -> Result<Self> {
-        Self::connect(RexSocket::resolve_checked()?.path)
+        Ok(Self::new(RexSocket::resolve_checked()?.path))
     }
 
     /// A backend for the server at `socket`, connected now.
+    #[cfg(test)]
     pub fn connect(socket: PathBuf) -> Result<Self> {
         let backend = Self::new(socket);
         into_result(backend.conn().map(drop))?;
@@ -279,6 +289,7 @@ impl RexBackend {
         Self {
             socket,
             conn: Mutex::new(None),
+            conn_pid: AtomicU32::new(0),
             blocks: Arc::new(BlockRegistry::new()),
             windows: Arc::new(WindowRegistry::new()),
             labels: Mutex::new(HashMap::new()),
@@ -328,8 +339,17 @@ impl RexBackend {
     /// The live connection, reconnecting when the last one dropped. A new
     /// connection is not handed out before its `session.attach_all` succeeds
     /// (see the module docs).
+    ///
+    /// A connection opened by another process, which is what a `fork` leaves
+    /// behind, is replaced too: its threads are not in this process, so it
+    /// would look alive and never answer. It is forgotten, not dropped,
+    /// because dropping it would join threads that do not exist here.
     fn conn(&self) -> Op<Arc<ControlClient>> {
         let mut slot = lock(&self.conn);
+        let pid = std::process::id();
+        if slot.is_some() && self.conn_pid.load(Ordering::Relaxed) != pid {
+            std::mem::forget(slot.take());
+        }
         if let Some(conn) = slot.as_ref()
             && conn.is_alive()
         {
@@ -353,6 +373,7 @@ impl RexBackend {
         self.store_labels(&list.sessions);
         let conn = Arc::new(client);
         *slot = Some(Arc::clone(&conn));
+        self.conn_pid.store(pid, Ordering::Relaxed);
         Ok(conn)
     }
 
@@ -1658,6 +1679,71 @@ mod tests {
         );
         drop(backend);
         fake.join();
+    }
+
+    #[test]
+    fn building_a_backend_opens_no_connection() {
+        // `muxrd start` builds its backends before `--daemonize` forks: a
+        // backend that dialled here would carry a connection whose threads
+        // the forked child does not have.
+        let scratch = Scratch::new("lazy");
+        let listener = scratch.listen();
+        listener.set_nonblocking(true).unwrap();
+        let backend = RexBackend::new(scratch.sock());
+        assert_eq!(backend.socket(), scratch.sock());
+        let pending = listener.accept();
+        assert!(
+            matches!(&pending, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "no connection may be waiting: {pending:?}"
+        );
+        assert!(lock(&backend.conn).is_none());
+    }
+
+    #[test]
+    fn a_connection_inherited_from_another_process_is_replaced_not_used() {
+        // Both connections stay open at once (the inherited one is never
+        // closed), so each is served on a thread of its own.
+        let scratch = Scratch::new("forked");
+        let listener = scratch.listen();
+        let log: Log = Arc::default();
+        let server_log = Arc::clone(&log);
+        let server = thread::spawn(move || {
+            let mut serving = Vec::new();
+            for conn in 0..2 {
+                let mut ws = accept_ws(&listener, "/api/control", "rex.control.v1");
+                let log = Arc::clone(&server_log);
+                serving.push(thread::spawn(move || {
+                    let hello = next_json(&mut ws);
+                    assert_eq!(hello["type"], "hello");
+                    ws.send(Message::text(welcome_json(1 << 20, 31))).unwrap();
+                    serve(&mut ws, conn, &log, &mut |_, m, p| standard(m, p));
+                }));
+            }
+            serving
+        });
+        let backend = RexBackend::new(scratch.sock());
+        backend.list_sessions().unwrap();
+        // What a fork leaves in the child: the slot is filled, but by a
+        // process that is not this one.
+        backend
+            .conn_pid
+            .store(std::process::id().wrapping_add(1), Ordering::Relaxed);
+        backend.list_sessions().unwrap();
+        let second: Vec<_> = lock(&log)
+            .iter()
+            .filter(|c| c.conn == 1)
+            .map(|c| c.method.clone())
+            .collect();
+        assert_eq!(
+            second,
+            ["session.attach_all", "session.list"],
+            "the call went to a connection this process opened"
+        );
+        assert_eq!(backend.conn_pid.load(Ordering::Relaxed), std::process::id());
+        // The inherited connection was forgotten, never closed, so its
+        // serving thread is left to end with the test process.
+        drop(backend);
+        drop(server.join().expect("accept thread"));
     }
 
     #[test]
