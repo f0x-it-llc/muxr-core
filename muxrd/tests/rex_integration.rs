@@ -14,7 +14,7 @@
 //! # Start a server (rex 1.0.1 or newer, control API revision 31) ...
 //! rex server start
 //!
-//! # ... then run the suite against its socket, serially:
+//! # ... then run the suite against its socket:
 //! MUXRD_REX_SOCKET=<sock> cargo test -p muxrd --test rex_integration -- --ignored --test-threads=1
 //! ```
 //!
@@ -31,7 +31,9 @@
 //! destroys them in a `Drop` guard, so a failing assertion still cleans up.
 //! A session the suite did not create is never touched. The tests wait with
 //! polling deadlines, never a long fixed sleep, and print what they measured
-//! (run with `--nocapture` to see it).
+//! (run with `--nocapture` to see it). Every test holds one process-wide lock
+//! for its whole body, so the tests run one at a time by construction;
+//! `--test-threads=1` only keeps their output from interleaving.
 //!
 //! ## What each test exercises
 //!
@@ -56,7 +58,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -90,6 +92,19 @@ const SEED_CAP: usize = 2 * 1024 * 1024;
 const REX_APC: &[u8] = b"\x1b_rex1;";
 
 // ─── harness ────────────────────────────────────────────────────────────────────
+
+/// Held by every test for its whole body, so the suite runs one test at a
+/// time whatever `--test-threads` says: some tests change the process
+/// environment, which is sound only while no other thread reads it, and every
+/// test drives the one shared rex server.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Take [`SERIAL`] for the rest of the calling test. It guards no data, so a
+/// test that panicked while holding it leaves nothing broken: the poison is
+/// ignored and the next test runs.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A unique suffix for labels and directories.
 fn random_tag() -> String {
@@ -552,6 +567,7 @@ fn tiled_panes_tile(snap: &LayoutSnapshot) -> bool {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_probe_and_version() {
+    let _serial = serial();
     assert!(
         probe_rex(),
         "probe_rex: no usable rex server behind MUXRD_REX_SOCKET"
@@ -568,6 +584,7 @@ fn smoke_probe_and_version() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_create_list_rename_kill() {
+    let _serial = serial();
     let rig = Rig::new();
     let b = &rig.backend;
     let label = Rig::label();
@@ -651,6 +668,7 @@ fn smoke_create_list_rename_kill() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_layout_tabs_and_splits() {
+    let _serial = serial();
     let rig = Rig::new();
     let b = &rig.backend;
     let bare = rig.session();
@@ -772,6 +790,7 @@ fn smoke_layout_tabs_and_splits() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_attach_seed_and_live() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let at = rig.first_pane(&bare);
@@ -826,6 +845,7 @@ fn smoke_attach_seed_and_live() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_attach_quiet_terminal_is_byte_exact() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let at = rig.first_pane(&bare);
@@ -867,6 +887,7 @@ fn smoke_attach_quiet_terminal_is_byte_exact() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_attach_under_output_converges() {
+    let _serial = serial();
     // R1: attach while the pane is printing; the first attach's replayed
     // stream and a fresh attach's seed must agree on the final screen.
     let rig = Rig::new();
@@ -937,6 +958,7 @@ fn smoke_attach_under_output_converges() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_seed_is_bounded() {
+    let _serial = serial();
     // R2: a deep scrollback must not make the attach slow or the seed huge.
     let rig = Rig::new();
     let bare = rig.session();
@@ -985,6 +1007,7 @@ fn smoke_seed_is_bounded() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_resize_and_detach_releases_ownership() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let at = rig.first_pane(&bare);
@@ -1020,6 +1043,7 @@ fn smoke_resize_and_detach_releases_ownership() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_read_only_attach_changes_nothing() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let (tab, p1) = rig.first_pane(&bare);
@@ -1087,6 +1111,7 @@ fn smoke_read_only_attach_changes_nothing() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_repoint_across_panes_and_tabs() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let (tab1, p1) = rig.first_pane(&bare);
@@ -1187,6 +1212,7 @@ fn smoke_repoint_across_panes_and_tabs() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_pane_exit_is_reported() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let (_tab, _p1) = rig.first_pane(&bare);
@@ -1248,6 +1274,7 @@ fn wait_event(
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_agent_status_from_osc_7501() {
+    let _serial = serial();
     let rig = Rig::new();
     let (bus, mut rx) = broadcast::channel(EVENT_BUS_CAPACITY);
     let (stop, stop_rx) = watch::channel(false);
@@ -1342,6 +1369,7 @@ fn smoke_agent_status_from_osc_7501() {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_mouse_modes() {
+    let _serial = serial();
     let rig = Rig::new();
     let bare = rig.session();
     let at = rig.first_pane(&bare);
@@ -1457,8 +1485,11 @@ impl PrivateTmux {
             "tmux start-server: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        // SAFETY: the suite runs with `--test-threads=1`, so no other thread
-        // reads or writes the environment while it changes.
+        // SAFETY: the calling test holds `SERIAL` for its whole body, so no
+        // other test of this binary runs while the environment changes, and
+        // no thread this test started reads it: the rex backend's connection
+        // threads never touch the environment, and every tmux command is
+        // spawned from this thread.
         unsafe {
             std::env::set_var("TMUX_TMPDIR", &me.dir);
             std::env::set_var("MUXRD_TMUX_SOCKET", &me.name);
@@ -1480,7 +1511,8 @@ impl PrivateTmux {
 impl Drop for PrivateTmux {
     fn drop(&mut self) {
         let _ = self.tmux().arg("kill-server").output();
-        // SAFETY: as in `start`.
+        // SAFETY: as in `start`: `drop` runs inside the test that holds
+        // `SERIAL`, before its guard is released.
         unsafe {
             std::env::remove_var("TMUX_TMPDIR");
             std::env::remove_var("MUXRD_TMUX_SOCKET");
@@ -1492,6 +1524,7 @@ impl Drop for PrivateTmux {
 #[test]
 #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
 fn smoke_served_with_tmux() {
+    let _serial = serial();
     if Command::new("tmux")
         .arg("-V")
         .stdout(Stdio::null())
