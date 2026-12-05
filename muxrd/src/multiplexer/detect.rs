@@ -453,9 +453,12 @@ const REX_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Probe whether a usable Rex server is running.
 ///
-/// Passes when the socket resolves and passes the ownership check, a control
-/// connection opens, and `server.version` reports `api_revision` at or above
-/// the one muxrd speaks. A rex server is never started by muxrd. The whole
+/// Passes when the socket resolves and passes the ownership check (run here
+/// for a reason that names it, and again by the dial itself, as on every rex
+/// connection), a control connection opens, and `server.version` reports
+/// `api_revision` at or above the one muxrd speaks. Passing it does not
+/// guarantee the backend then starts: `bin/muxrd.rs` dials again to build it,
+/// and an auto-detected rex that fails there is left out. A rex server is never started by muxrd. The whole
 /// probe finishes within 2 s; the reason a probe failed is logged at `debug`
 /// and returned by [`rex_unavailable_reason`].
 ///
@@ -537,8 +540,9 @@ fn check_rex() -> std::result::Result<String, String> {
 /// ### Thread safety
 ///
 /// All probes are blocking and self-contained. `detect_backends` may be called
-/// from any thread; it spawns at most one short-lived helper thread (for the
-/// `zellij --version` subprocess) which terminates before returning.
+/// from any thread; the only threads it spawns are short-lived helpers (one
+/// for the `zellij --version` subprocess, the rex probe connection's reader
+/// and writer), each finished before it returns.
 pub fn detect_backends(override_kind: Option<BackendKind>) -> Result<Vec<BackendKind>> {
     match override_kind {
         Some(kind) => {

@@ -421,7 +421,7 @@ fn cmd_config(bind_override: Option<&str>, args: muxrd::cli::ConfigArgs) -> Resu
 
 // ── start ─────────────────────────────────────────────────────────────────────
 
-/// `start [--daemonize] [--san <san>...] [--backend <zellij|herdr>]`.
+/// `start [--daemonize] [--san <san>...] [--backend <zellij|herdr|tmux|rex>]`.
 ///
 /// In foreground mode this constructs a tokio runtime and serves directly.  In
 /// daemon mode it forks FIRST (via `daemonize`, while still single-threaded),
@@ -467,8 +467,8 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     // decode failures at runtime. `detect_backends` already probed the version
     // (and, when zellij was requested explicitly, failed with this same
     // reason); the explicit assert stays as a second line of defence and
-    // resolves the binary's path. The herdr-only
-    // path skips it: herdr has no zellij dependency.
+    // resolves the binary's path. A server without zellij (herdr, tmux
+    // and/or rex) skips it: none of them depends on zellij.
     if resolved_kinds.contains(&BackendKind::Zellij) {
         let _zellij_bin = check_zellij_version()?;
         // Note: _zellij_bin is currently unused here because create_session
@@ -478,7 +478,7 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     } else {
         log::info!(
             "backend: zellij not in served set — skipping zellij version check \
-             (herdr has no zellij dependency)"
+             (no other backend depends on zellij)"
         );
     }
 
@@ -749,12 +749,13 @@ fn rex_after_construct<T>(
 /// - `External`   → load the caller-supplied cert+key; serve over TLS.
 /// - `H2c`        → serve plaintext HTTP/2; **MUST** sit behind a trusted TLS proxy.
 ///
-/// `backends` is the resolved [`BackendSet`] (every detected backend: zellij,
-/// herdr and/or tmux), constructed and logged by [`cmd_start`] before the
-/// runtime is entered. `herdr_backend`, `tmux_backend` and `rex_backend` are the
-/// concrete backends when they are in the set (else `None`); they are used only
-/// to start their event kernels, herdr's sharing the backend's id registries,
-/// tmux's writing the backend's agent state, and rex's doing both.
+/// `backends` is the resolved [`BackendSet`] (every detected backend that
+/// could be started: zellij, herdr, tmux and/or rex), constructed and logged
+/// by [`cmd_start`] before the runtime is entered. `herdr_backend`,
+/// `tmux_backend` and `rex_backend` are the concrete backends when they are
+/// in the set (else `None`); they are used only to start their event kernels,
+/// herdr's sharing the backend's id registries, tmux's writing the backend's
+/// agent state, and rex's doing both.
 ///
 /// `notify_relay_url` is the resolved push-notification relay URL (or `None`
 /// when disabled); it is advertised via `GetVersion`
@@ -828,7 +829,7 @@ async fn serve(
     // (`MUXRD_TMUX_WATCH_MAX` above 0). A tmux backend whose watcher is off
     // has no kernel, so its handle is dropped here (it stays served through
     // `backends`) and it creates no bus. The bus is built
-    // once and shared by both kernels; created BEFORE the service so
+    // once and shared by every kernel; created BEFORE the service so
     // `WatchAgents` subscribes to the very bus the kernels and the notifier use
     // below. A zellij-only server creates none, and WatchAgents then answers
     // its empty snapshot and ends. The initial receiver is dropped at once —
@@ -929,7 +930,7 @@ async fn serve(
     // control-mode watcher per session, rex's follows every session on one
     // control connection (a thread of its own). Their consumers are the outbound
     // notifier (below) and every live `WatchAgents` stream (through the
-    // service). A server without a bus spawns neither.
+    // service). A server without a bus spawns none.
     if let Some(bus) = &event_bus {
         if let Some(backend) = &herdr_backend {
             muxrd::multiplexer::spawn_event_kernel(

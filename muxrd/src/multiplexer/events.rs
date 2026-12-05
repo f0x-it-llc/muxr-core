@@ -1,24 +1,35 @@
 //! Neutral multiplexer **event** types and the internal broadcast bus.
 //!
-//! The herdr event kernel ([`herdr::subscribe`](crate::multiplexer::herdr::subscribe))
-//! consumes herdr's JSON-API `events.subscribe` stream and republishes each event
-//! onto a process-local [`tokio::sync::broadcast`] channel of [`MuxEvent`]s. This
-//! is the shared foundation for the notifications notifier (task 05) and the
-//! future agents screen — both are just *consumers* of this same bus.
+//! Each backend's event kernel turns what its multiplexer reports into
+//! [`MuxEvent`]s on one process-local [`tokio::sync::broadcast`] channel: the
+//! herdr kernel ([`herdr::subscribe`](crate::multiplexer::herdr::subscribe))
+//! from herdr's JSON-API `events.subscribe` stream, the tmux kernel from its
+//! control-mode watchers, the rex kernel from Rex's session events. This is the
+//! shared foundation for the push notifier and the agents stream — both are
+//! just *consumers* of this same bus.
 //!
 //! Four event families ride it today: [`AgentStatusChanged`], which a consumer
 //! may act on directly because a status is a level, [`PaneClosed`], which tells a
 //! consumer to forget a pane, [`LayoutChanged`], which is purely a hint to
-//! re-query, and [`MuxEvent::Resynced`], which marks the end of a post-reconnect
-//! resync so a consumer mirroring state can re-read it whole. None is guaranteed
-//! delivery.
+//! re-query, and [`MuxEvent::Resynced`], which marks the end of a resync so a
+//! consumer mirroring state can re-read it whole. None is guaranteed delivery.
 //!
-//! Two kernels feed it: the herdr kernel above and, when tmux is served, the
-//! tmux kernel ([`tmux::watch`](crate::multiplexer::tmux::watch)), both onto the
-//! one bus. Their pane numbers overlap (herdr's registry counts from 1, tmux
-//! uses its raw `%N`), so every pane-naming event carries an [`EventScope`]: the
-//! backend and bare session it belongs to. A consumer keys pane state by scope
-//! and pane, never by pane alone.
+//! Three kernels feed it, all onto the one bus: the herdr kernel above, the
+//! tmux kernel ([`tmux::watch`](crate::multiplexer::tmux::watch)) when tmux is
+//! served with its watcher on, and the rex kernel (`rex::subscribe`) when rex
+//! is served. Their pane numbers overlap (herdr's and rex's registries count
+//! from 1, tmux uses its raw `%N`), so every pane-naming event carries an
+//! [`EventScope`]: the backend and bare session it belongs to. A consumer keys
+//! pane state by scope and pane, never by pane alone.
+//!
+//! Who publishes what: [`AgentStatusChanged`] and [`PaneClosed`] come from all
+//! three. [`LayoutChanged`] comes from herdr (a `layout.updated` hint) and rex
+//! (a session's `session_view_changed`, its `workspace_id` carrying the
+//! session's uuid). [`MuxEvent::Resynced`] comes from herdr after a
+//! post-reconnect resync and from rex after every inventory, the first
+//! included. On rex a [`PaneClosed`] also follows an agent record that was
+//! cleared while its pane lives on, as well as a closed block or a destroyed
+//! session.
 //!
 //! Consumers: the push notifier ([`notify::sender`](crate::notify::sender)) and
 //! the `WatchAgents` stream (`grpc::agent_ops`), each on its own receiver.
@@ -26,9 +37,10 @@
 //! ## Design notes
 //!
 //! - The types here are **neutral**: they carry muxrd's own numeric pane ids
-//!   (registry-translated from herdr's opaque `String`s) and never leak
-//!   `herdr::api` shapes above this seam — the event-bus analogue of the neutral
-//!   [`types`](crate::multiplexer::types) boundary.
+//!   (registry-translated from herdr's and rex's opaque `String`s, tmux's own
+//!   `%N`) and never leak `herdr::api` or `rex::api` shapes above this seam —
+//!   the event-bus analogue of the neutral [`types`](crate::multiplexer::types)
+//!   boundary.
 //! - The bus is **lossy by design**. Consumers that fall behind receive
 //!   [`RecvError::Lagged`](tokio::sync::broadcast::error::RecvError::Lagged) and
 //!   must tolerate it (agent status is a level, not an edge — a fresh event or a
@@ -59,11 +71,12 @@ pub use crate::multiplexer::types::AgentStatus;
 /// bare session name (as `ListSessions` reports it, without the `<backend>:`
 /// prefix) the pane belongs to.
 ///
-/// Pane numbers are only unique within one scope: herdr and tmux both number
-/// from small integers, and two tmux sessions share one server's `%N` space but
-/// own different agent rows. herdr always publishes under its single collapsed
-/// session; tmux publishes under the watcher's current session name, so a
-/// rename moves later events to the new name.
+/// Pane numbers are only unique within one scope: herdr, tmux and rex all
+/// number from small integers, and two tmux sessions share one server's `%N`
+/// space but own different agent rows. herdr always publishes under its single
+/// collapsed session; tmux publishes under the watcher's current session name,
+/// so a rename moves later events to the new name; rex publishes under the
+/// session's uuid, which a relabel does not change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventScope {
     /// Backend whose event kernel published the event.
@@ -93,22 +106,25 @@ impl Hash for EventScope {
 
 /// A pane's agent status changed (or, for a post-reconnect resync, its current
 /// status was observed). Pane ids are muxrd's neutral `u32` (registry-translated
-/// for herdr, tmux's own `%N` for tmux), unique only within [`Self::scope`]; the
-/// herdr `workspace_id` is carried raw for downstream routing/labelling.
+/// for herdr and rex, tmux's own `%N` for tmux), unique only within
+/// [`Self::scope`]; the herdr `workspace_id` is carried raw for downstream
+/// routing/labelling, and is empty on tmux and rex, which have no spaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentStatusChanged {
     /// Backend and session the pane belongs to.
     pub scope: EventScope,
-    /// Neutral pane id (registry-translated from herdr's opaque `pane_id`).
+    /// Neutral pane id (registry-translated from herdr's opaque `pane_id` or
+    /// rex's block id; tmux's own `%N`).
     pub pane: u32,
-    /// herdr workspace id (raw opaque string) the pane belongs to.
+    /// herdr workspace id (raw opaque string) the pane belongs to; empty on
+    /// tmux and rex.
     pub workspace_id: String,
     /// Human-readable workspace label, when known (populated on resync; a pushed
     /// event may omit it).
     pub workspace_name: Option<String>,
     /// The pane's agent status.
     pub status: AgentStatus,
-    /// Pane / agent title, when herdr carries one.
+    /// Pane / agent title, when the source carries one.
     pub title: Option<String>,
     /// Agent kind — herdr's canonical `agent` label, else its `display_agent` —
     /// when the source carries either. `None` means "not carried here", not "no
@@ -135,13 +151,14 @@ pub struct AgentStatusChanged {
 /// is nothing here to tempt a consumer into trusting it as state.
 ///
 /// Modelled on [`AgentStatusChanged`]: the herdr `workspace_id` is carried raw
-/// for routing/labelling, and the tab is muxrd's neutral registry-translated
-/// `u64` so no `herdr::api` shape crosses this seam. Only the herdr kernel
-/// publishes it and no consumer reads more than its arrival, so it carries no
-/// [`EventScope`].
+/// for routing/labelling (rex puts the session's uuid there), and the tab is
+/// muxrd's neutral registry-translated `u64` so no backend's api shape crosses
+/// this seam. The herdr and rex kernels publish it and no consumer reads more
+/// than its arrival, so it carries no [`EventScope`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutChanged {
-    /// herdr workspace id (raw opaque string) whose tab changed.
+    /// herdr workspace id (raw opaque string) whose tab changed; on rex, the
+    /// session's uuid.
     pub workspace_id: String,
     /// Neutral tab id (registry-translated from herdr's opaque `tab_id`).
     pub tab: u64,
@@ -151,7 +168,10 @@ pub struct LayoutChanged {
 ///
 /// Published by the herdr event kernel for a pane its registry knows (a pane
 /// muxrd never translated has no neutral id to announce and is not published),
-/// and by the tmux kernel for a pane whose agent row it had published.
+/// by the tmux kernel for a pane whose agent row it had published, and by the
+/// rex kernel once for a pane whose agent row goes away: its block closed, its
+/// session was destroyed, or its agent record was cleared while the pane
+/// lives on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PaneClosed {
     /// Backend and session the pane belonged to.
@@ -173,14 +193,15 @@ pub enum MuxEvent {
     LayoutChanged(LayoutChanged),
     /// A pane closed or exited. See [`PaneClosed`].
     PaneClosed(PaneClosed),
-    /// The herdr event kernel finished a post-reconnect resync: everything it
-    /// re-observed (closures, status changes) has been published before this.
-    /// Published once per resync, successful or not, because events pushed
-    /// while the agent-status subscription was down are lost either way. A
-    /// consumer that mirrors state re-reads it whole; one that only reacts to
-    /// transitions (the push notifier) ignores it. It names no scope: only the
-    /// herdr kernel publishes it, and a consumer of another scope that re-reads
-    /// on it merely spends one read.
+    /// An event kernel finished a resync: everything it re-observed
+    /// (closures, status changes) has been published before this. herdr
+    /// publishes it once per post-reconnect resync, successful or not, because
+    /// events pushed while the agent-status subscription was down are lost
+    /// either way; rex after every inventory, its first included. A consumer
+    /// that mirrors state re-reads it whole; one that only reacts to
+    /// transitions (the push notifier) ignores it. It names no scope: a
+    /// consumer of another backend's scope that re-reads on it merely spends
+    /// one read.
     Resynced,
 }
 
