@@ -49,8 +49,6 @@ use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, WebSocketContext}
 /// Rex's control endpoint.
 pub const CONTROL_ENDPOINT: &str = "/api/control";
 /// Rex's data endpoint.
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub const DATA_ENDPOINT: &str = "/api/data";
 
 /// Longest upgrade response head accepted.
@@ -437,8 +435,6 @@ impl WsConn {
     }
 
     /// Send one binary message.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn send_binary(&mut self, bytes: &[u8]) -> Result<(), WsError> {
         self.send(Message::binary(bytes.to_vec()))
     }
@@ -451,8 +447,6 @@ impl WsConn {
     }
 
     /// Send a normal close frame (best effort) and drop the connection.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn close(mut self) {
         let frame = CloseFrame {
             code: CloseCode::Normal,

@@ -28,6 +28,10 @@ pub const API_REVISION: u32 = 31;
 pub const CONTROL_PROTOCOL: &str = "rex.control.v1";
 /// The spec's bound on a hello, which also must not be compressed.
 pub const HELLO_MAX_BYTES: usize = 512;
+/// The subprotocol of a terminal's data connection.
+pub const DATA_TERMINAL_PROTOCOL: &str = "rex.data.terminal.v1";
+/// The `data_ref_id` of a terminal block's output.
+pub const TERMINAL_DATA_REF: &str = "terminal";
 
 /// Method names muxrd calls.
 pub mod method {
@@ -66,6 +70,7 @@ pub mod method {
     pub const SESSION_FOCUS_WINDOW: &str = "session.focus_window";
     pub const SESSION_SET_WINDOW_LABEL: &str = "session.set_window_label";
     pub const BLOCK_CLOSE: &str = "block.close";
+    pub const DATA_CONNECT: &str = "data.connect";
 }
 
 /// The flavor of a plain shell terminal block.
@@ -990,6 +995,49 @@ pub struct NewLayerResult {
     pub revision: u64,
 }
 
+/// `data.connect`'s arguments: which block's data source, for which
+/// subprotocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DataConnectRequest<'a> {
+    pub session_id: &'a str,
+    pub block_id: &'a str,
+    pub data_ref_id: &'a str,
+    /// Binds the ticket to this subprotocol; always sent.
+    pub subprotocol: &'a str,
+}
+
+impl<'a> DataConnectRequest<'a> {
+    /// The request for a terminal block's output stream.
+    pub fn terminal(session_id: &'a str, block_id: &'a str) -> Self {
+        Self {
+            session_id,
+            block_id,
+            data_ref_id: TERMINAL_DATA_REF,
+            subprotocol: DATA_TERMINAL_PROTOCOL,
+        }
+    }
+}
+
+/// `data.connect`: a single-use ticket for the data connection's HELLO. The
+/// ticket is a credential: never log it.
+#[derive(Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct DataConnectResult {
+    /// 16 bytes as 22 base64url characters, no padding.
+    #[serde(default)]
+    pub ticket: String,
+    #[serde(default)]
+    pub expires_in_ms: u64,
+}
+
+impl std::fmt::Debug for DataConnectResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DataConnectResult")
+            .field("ticket", &"<redacted>")
+            .field("expires_in_ms", &self.expires_in_ms)
+            .finish()
+    }
+}
+
 /// `com.superlogical.terminal.modes`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 // used by the rex attach/event cards (Phase 2)
@@ -1443,6 +1491,24 @@ mod tests {
             serde_json::from_value(json!({"title": "vim", "owner": {"pid": 1, "name": "vim"}}))
                 .unwrap();
         assert_eq!(t.title, "vim");
+    }
+
+    #[test]
+    fn data_connect_matches_the_spec_example_and_redacts_the_ticket() {
+        let req =
+            serde_json::to_value(DataConnectRequest::terminal("session:s", "block:b")).unwrap();
+        assert_eq!(
+            req,
+            json!({"session_id": "session:s", "block_id": "block:b",
+                   "data_ref_id": "terminal", "subprotocol": "rex.data.terminal.v1"})
+        );
+        let r: DataConnectResult = serde_json::from_value(
+            json!({"ticket": "AAECAwQFBgcICQoLDA0ODw", "expires_in_ms": 60000, "new": 1}),
+        )
+        .unwrap();
+        assert_eq!(r.ticket, "AAECAwQFBgcICQoLDA0ODw");
+        assert_eq!(r.expires_in_ms, 60_000);
+        assert!(!format!("{r:?}").contains("AAECAw"));
     }
 
     #[test]

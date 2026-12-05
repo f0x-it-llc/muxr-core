@@ -19,6 +19,9 @@
 //!   layout queries the pane operations need.
 //! - [`backend`] — [`backend::RexBackend`], the `MuxBackend` control surface
 //!   over one shared control connection (no attach, agents or events yet).
+//! - [`stream`] — a terminal block's data connection: `data.connect` ticket,
+//!   HELLO/WELCOME/RESUME handshake, and the stream parser that skips the
+//!   snapshot and lifts Rex's nonce-marked APC messages out of the VT bytes.
 //!
 //! The module sits under `multiplexer`, imports neither `relay` nor `grpc`, and
 //! is free of `zellij_utils`.
@@ -29,4 +32,7 @@ pub mod control;
 pub mod layout;
 pub mod paths;
 pub mod registry;
+// Referenced only by its tests until the attach relay card wires it in.
+#[allow(dead_code)]
+pub mod stream;
 pub mod ws;
