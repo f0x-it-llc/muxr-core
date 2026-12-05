@@ -282,6 +282,11 @@ enum ScanState {
 
 impl DecModeScanner {
     fn feed(&mut self, bytes: &[u8], modes: &ModeState) {
+        self.feed_with(bytes, &mut |mode, on| modes.apply(mode, on));
+    }
+
+    /// As [`Self::feed`], handing each switch to `apply` in stream order.
+    fn feed_with(&mut self, bytes: &[u8], apply: &mut dyn FnMut(u32, bool)) {
         for &b in bytes {
             self.state = match (self.state, b) {
                 (_, 0x1b) => ScanState::Escape,
@@ -301,13 +306,45 @@ impl DecModeScanner {
                             .ok()
                             .and_then(|s| s.parse::<u32>().ok())
                         {
-                            modes.apply(mode, b == b'h');
+                            apply(mode, b == b'h');
                         }
                     }
                     ScanState::Ground
                 }
                 _ => ScanState::Ground,
             };
+        }
+    }
+}
+
+/// The last switch the dropped stream bytes made to each tracked mode.
+///
+/// `modes` is read before the snapshot and a seed can only switch a mode on,
+/// so a mode the program switched off between the two would stay on. The
+/// switch itself is in the bytes dropped at the `format` reply: replayed over
+/// the seed, in stream order, it leaves the tracked modes as the program last
+/// set them.
+#[derive(Debug, Default)]
+struct DroppedModes {
+    scanner: DecModeScanner,
+    last: [Option<bool>; TRACKED_MODES.len()],
+}
+
+impl DroppedModes {
+    fn feed(&mut self, bytes: &[u8]) {
+        let last = &mut self.last;
+        self.scanner.feed_with(bytes, &mut |mode, on| {
+            if let Some(slot) = TRACKED_MODES.iter().position(|&m| m == mode) {
+                last[slot] = Some(on);
+            }
+        });
+    }
+
+    fn apply_to(&self, modes: &ModeState) {
+        for (mode, on) in TRACKED_MODES.iter().zip(self.last) {
+            if let Some(on) = on {
+                modes.apply(*mode, on);
+            }
         }
     }
 }
@@ -913,7 +950,8 @@ impl Core {
 
     /// The modes before a seed: reset, then what `modes` reports. Read
     /// before the snapshot, so it adds no round trip after it; the seed's own
-    /// mode settings are applied over these once it is read.
+    /// mode settings are applied over these once it is read, and then the
+    /// switches in the dropped stream bytes ([`DroppedModes`]).
     fn modes_before_seed(&self, calls: &dyn BlockCalls) {
         self.modes.reset();
         match calls
@@ -973,13 +1011,17 @@ impl Core {
         };
         self.modes_before_seed(&calls);
         let mut dropped = 0usize;
+        let mut dropped_modes = DroppedModes::default();
         // The `format` reply is in: what the stream has received by now came
         // before it and is in the seed. Take only that, never wait for more;
         // what arrives later stays on the connection and is forwarded.
         let mut drop_received = || -> Result<()> {
             loop {
                 match conn.recv_buffered()? {
-                    Chunk::Bytes(b) => dropped += b.len(),
+                    Chunk::Bytes(b) => {
+                        dropped += b.len();
+                        dropped_modes.feed(&b);
+                    }
                     Chunk::Message(RexStreamMsg::Resize(r)) => self.set_size(&r),
                     Chunk::Message(other) => events.push_back(other),
                     Chunk::Idle | Chunk::Closed(_) => return Ok(()),
@@ -988,6 +1030,7 @@ impl Core {
         };
         let seed = build_seed(&calls, self.tuning.seed_cap, &mut drop_received)?;
         DecModeScanner::default().feed(&seed, &self.modes);
+        dropped_modes.apply_to(&self.modes);
         log::debug!(
             "rex attach [{}]: seeded {} bytes (snapshot {:?} bytes skipped, {dropped} bytes \
              received before the format reply dropped, stream kept {} ms)",
@@ -3057,6 +3100,58 @@ mod tests {
         assert!(
             fake.wait_call(T, |c| c.payload["args"]["data"] == "\x1b[<65;1;1M")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn dropped_bytes_replay_their_last_switch_of_each_tracked_mode() {
+        let modes = ModeState::default();
+        modes.apply(1000, true);
+        modes.apply(2004, true);
+        let mut dropped = DroppedModes::default();
+        // Split across chunks; 1000 goes on then off, 1006 on, 25 is untracked.
+        dropped.feed(b"x\x1b[?1000h\x1b[?10");
+        dropped.feed(b"06h\x1b[?25l\x1b[?1000l");
+        dropped.apply_to(&modes);
+        assert!(!modes.mouse_any(), "the last switch of 1000 was off");
+        assert!(modes.sgr_mouse());
+        assert!(
+            modes.bracketed_paste(),
+            "a mode the bytes never touch keeps"
+        );
+    }
+
+    #[test]
+    fn a_mode_switched_off_between_modes_and_the_snapshot_is_tracked_as_off() {
+        // `modes` reports mouse and bracketed paste on. The program then
+        // switches them off before the snapshot: the switch reaches the
+        // stream before the `format` reply, so it is dropped as already in
+        // the seed, and the seed (which only ever switches modes on) carries
+        // nothing for them.
+        let fake = Fake::start(|shared, method, payload| match method {
+            "com.superlogical.terminal.modes" => Answer::Ok(json!({"screen": "main", "modes": [
+                {"name": "mouse_event_normal", "number": 1000, "set": true},
+                {"name": "mouse_format_sgr", "number": 1006, "set": true},
+                {"name": "bracketed_paste", "number": 2004, "set": true}]})),
+            "com.superlogical.terminal.format" => {
+                push_data(shared, None, b"\x1b[?1000l\x1b[?1006l\x1b[?2004l");
+                standard(shared, method, payload)
+            }
+            _ => standard(shared, method, payload),
+        });
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        sender.send_mouse(MuxMouseKind::WheelUp, 3, 4).unwrap();
+        sender.send_input_chars("ls\ncd\n").unwrap();
+        let first = fake
+            .wait_call(T, |c| c.method == "com.superlogical.terminal.write")
+            .unwrap();
+        assert_eq!(
+            first.payload["args"]["data"], "ls\ncd\n",
+            "the wheel was dropped and the paste left unwrapped"
         );
     }
 
