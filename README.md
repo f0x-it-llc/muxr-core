@@ -128,7 +128,7 @@ not listed. Three things a tmux user will notice:
 For the **rex** backend, requires a running Rex server 1.0.1 or newer (control API
 revision 31 or newer), a separate user-installed program; see the
 [Rex installation guide](https://www.superlogical.com/rex/docs/linux/installation).
-muxrd is auto-detected when the Rex server socket is present, and `--backend rex`
+muxrd auto-detects rex when the Rex server socket is present, and `--backend rex`
 forces it. muxrd never starts a Rex server, and it drives Rex only over its socket,
 never through the `rex` CLI. Set `MUXRD_REX_SOCKET` to an absolute socket path when
 the socket is not at Rex's default location. Attaching on rex shows one pane at a
