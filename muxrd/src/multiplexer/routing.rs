@@ -34,12 +34,13 @@ use super::{BackendSet, MuxBackend};
 ///
 /// The string scheme is **lowercase** and matches both the [`BackendKind`]
 /// `Display` impl and [`make_id`] (the minting side). Keep all three in sync:
-/// `zellij` / `herdr` / `tmux`.
+/// `zellij` / `herdr` / `tmux` / `rex`.
 fn parse_backend_kind(s: &str) -> Option<BackendKind> {
     match s {
         "zellij" => Some(BackendKind::Zellij),
         "herdr" => Some(BackendKind::Herdr),
         "tmux" => Some(BackendKind::Tmux),
+        "rex" => Some(BackendKind::Rex),
         _ => None,
     }
 }
@@ -135,7 +136,7 @@ pub(crate) fn resolve_session_kind(
             let kind = parse_backend_kind(kind_str).ok_or_else(|| {
                 Status::invalid_argument(format!(
                     "session id {id:?} names an unknown backend {kind_str:?} \
-                     (expected one of: zellij, herdr, tmux)"
+                     (expected one of: zellij, herdr, tmux, rex)"
                 ))
             })?;
             // Recognised kind, but not running on this server → NotFound.
@@ -270,6 +271,32 @@ mod tests {
         let err = resolve_session(&zellij_only_set(), "tmux:dev")
             .expect_err("tmux is not running on a zellij-only server");
         assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[test]
+    fn rex_prefix_parses_and_resolves_a_uuid() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        assert_eq!(parse_backend_kind("rex"), Some(BackendKind::Rex));
+        assert_eq!(make_id(BackendKind::Rex, uuid), format!("rex:{uuid}"));
+        let set = BackendSet::new(vec![
+            (
+                BackendKind::Zellij,
+                Arc::new(ZellijBackend) as Arc<dyn MuxBackend>,
+            ),
+            (
+                BackendKind::Rex,
+                Arc::new(ZellijBackend) as Arc<dyn MuxBackend>,
+            ),
+        ]);
+        let (kind, _, bare) = resolve_session_kind(&set, &format!("rex:{uuid}"))
+            .expect("rex:<uuid> resolves on a set that runs rex");
+        assert_eq!((kind, bare.as_str()), (BackendKind::Rex, uuid));
+        // Recognised but absent.
+        let err = resolve_session(&zellij_only_set(), &format!("rex:{uuid}"))
+            .expect_err("rex is not running on a zellij-only server");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        // A rex session id is never a collapsed-backend session.
+        assert!(!is_collapsed_backend_session(&format!("rex:{uuid}")));
     }
 
     #[test]

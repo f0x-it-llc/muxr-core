@@ -49,6 +49,8 @@ use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, WebSocketContext}
 /// Rex's control endpoint.
 pub const CONTROL_ENDPOINT: &str = "/api/control";
 /// Rex's data endpoint.
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub const DATA_ENDPOINT: &str = "/api/data";
 
 /// Longest upgrade response head accepted.
@@ -76,6 +78,8 @@ pub enum WsError {
     /// The upgrade failed: refused, malformed, or not finished in time.
     Handshake(String),
     /// A message to send is larger than the limit.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     TooLarge { bytes: usize, limit: usize },
     /// Any other I/O or protocol failure; the connection is unusable.
     Broken(String),
@@ -433,6 +437,8 @@ impl WsConn {
     }
 
     /// Send one binary message.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn send_binary(&mut self, bytes: &[u8]) -> Result<(), WsError> {
         self.send(Message::binary(bytes.to_vec()))
     }
@@ -445,6 +451,8 @@ impl WsConn {
     }
 
     /// Send a normal close frame (best effort) and drop the connection.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn close(mut self) {
         let frame = CloseFrame {
             code: CloseCode::Normal,
@@ -689,6 +697,8 @@ impl fmt::Debug for WsReader {
 impl WsReader {
     /// Bound each socket read; `None` blocks until data arrives or the
     /// connection is shut down.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
         self.sock
             .set_read_timeout(socket_timeout(timeout))
@@ -788,6 +798,8 @@ impl WsWriter {
     }
 
     /// Queue one binary message, waiting for outbox room until `deadline`.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn send_binary(&self, bytes: &[u8], deadline: Instant) -> Result<(), WsError> {
         let frame = self.encode(Message::binary(bytes.to_vec()))?;
         self.shared
@@ -804,6 +816,8 @@ impl WsWriter {
     }
 
     /// Fail the connection with `why` and shut the socket down.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn abort(&self, why: &str) {
         self.shared.abort(why);
     }

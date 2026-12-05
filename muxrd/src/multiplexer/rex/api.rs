@@ -34,10 +34,18 @@ pub mod method {
     pub const SERVER_VERSION: &str = "server.version";
     pub const SESSION_LIST: &str = "session.list";
     pub const SESSION_VIEW: &str = "session.view";
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub const SESSION_LIST_BLOCKS: &str = "session.list_blocks";
     pub const TERMINAL_SIZE: &str = "com.superlogical.terminal.size";
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub const TERMINAL_MODES: &str = "com.superlogical.terminal.modes";
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub const TERMINAL_PROCESS: &str = "com.superlogical.terminal.process";
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub const TERMINAL_PROGRAM_STATUS: &str = "com.superlogical.terminal.program_status";
     pub const TERMINAL_TITLE: &str = "com.superlogical.terminal.title";
     pub const TERMINAL_WRITE: &str = "com.superlogical.terminal.write";
@@ -105,6 +113,8 @@ macro_rules! wire_enum {
 
         impl $name {
             /// The value as the wire spells it.
+            // used by the rex attach/event cards (Phase 2)
+            #[allow(dead_code)]
             pub fn as_str(&self) -> &str {
                 match self {
                     $(Self::$variant => $wire,)+
@@ -113,6 +123,8 @@ macro_rules! wire_enum {
             }
 
             /// Decode a wire value; an unknown one lands in the fallback arm.
+            // used by the rex attach/event cards (Phase 2)
+            #[allow(dead_code)]
             pub fn from_wire(value: &str) -> Self {
                 match value {
                     $($wire => Self::$variant,)+
@@ -246,6 +258,8 @@ impl SplitDirection {
 
 wire_enum! {
     /// Whether a block is in a window. Treat an unknown value as detached.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub enum Placement fallback Unknown {
         Placed => "placed",
         Detached => "detached",
@@ -253,6 +267,8 @@ wire_enum! {
 }
 
 impl Placement {
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn is_placed(&self) -> bool {
         matches!(self, Self::Placed)
     }
@@ -260,6 +276,8 @@ impl Placement {
 
 wire_enum! {
     /// Which screen a terminal shows. Treat an unknown value as primary.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub enum Screen fallback Unknown {
         Primary => "primary",
         Alternate => "alternate",
@@ -267,6 +285,8 @@ wire_enum! {
 }
 
 impl Screen {
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn is_alternate(&self) -> bool {
         matches!(self, Self::Alternate)
     }
@@ -274,6 +294,8 @@ impl Screen {
 
 wire_enum! {
     /// A program status record's state. Treat an unknown value as idle.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub enum ProgramState fallback Unknown {
         Idle => "idle",
         Working => "working",
@@ -285,6 +307,8 @@ wire_enum! {
 
 impl ProgramState {
     /// The state with the spec's rule applied: unknown is idle.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn effective(&self) -> Self {
         match self {
             Self::Unknown(_) => Self::Idle,
@@ -295,6 +319,8 @@ impl ProgramState {
 
 wire_enum! {
     /// What a blocked program waits for. Treat an unknown value as absent.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub enum BlockedKind fallback Unknown {
         Permission => "permission",
         Question => "question",
@@ -304,6 +330,8 @@ wire_enum! {
 
 impl BlockedKind {
     /// `None` for an unknown kind, as if the program had not said.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn known(&self) -> Option<&Self> {
         match self {
             Self::Unknown(_) => None,
@@ -845,6 +873,8 @@ pub struct ViewBlock {
 
 /// `session.list_blocks`: every block, detached ones included.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct BlockList {
     #[serde(default, deserialize_with = "null_default")]
     pub blocks: Vec<BlockInfo>,
@@ -852,6 +882,8 @@ pub struct BlockList {
 
 /// One block as `session.list_blocks` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct BlockInfo {
     #[serde(default)]
     pub block_id: Option<String>,
@@ -960,6 +992,8 @@ pub struct NewLayerResult {
 
 /// `com.superlogical.terminal.modes`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct TerminalModes {
     #[serde(default)]
     pub screen: Screen,
@@ -969,11 +1003,15 @@ pub struct TerminalModes {
 
 impl TerminalModes {
     /// Whether the mode named `name` is on; an unlisted mode is off.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn is_set(&self, name: &str) -> bool {
         self.modes.iter().any(|m| m.name == name && m.set)
     }
 
     /// Whether the DEC private mode `number` is on.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn is_dec_set(&self, number: u32) -> bool {
         self.modes
             .iter()
@@ -982,6 +1020,8 @@ impl TerminalModes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct TerminalMode {
     #[serde(default)]
     pub name: String,
@@ -999,6 +1039,8 @@ pub struct TerminalMode {
 
 /// `com.superlogical.terminal.process`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct TerminalProcess {
     /// `None` while the program runs.
     #[serde(default)]
@@ -1015,6 +1057,8 @@ pub struct TerminalProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct LastExit {
     /// -1 when there is none (a signal ended the program).
     #[serde(default)]
@@ -1024,6 +1068,8 @@ pub struct LastExit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct ProcessInfo {
     #[serde(default)]
     pub pid: i64,
@@ -1047,6 +1093,8 @@ pub struct ProcessInfo {
 
 impl ProcessInfo {
     /// The label the spec recommends: the first of script, argv0 and name.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn label(&self) -> &str {
         self.script
             .as_deref()
@@ -1057,6 +1105,8 @@ impl ProcessInfo {
 
 /// `com.superlogical.terminal.program_status`: OSC 7501 reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct ProgramStatus {
     /// Sorted by id; the root record first, parents before children.
     #[serde(default, deserialize_with = "null_default")]
@@ -1064,6 +1114,8 @@ pub struct ProgramStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct StatusRecord {
     /// Absent for the root record.
     #[serde(default)]
@@ -1091,6 +1143,8 @@ pub struct StatusRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct StatusOwner {
     #[serde(default)]
     pub pid: i64,

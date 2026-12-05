@@ -24,6 +24,8 @@ pub enum BackendKind {
     Herdr,
     /// Drive a local tmux server through its command line and control mode.
     Tmux,
+    /// Drive a running Rex server through its control socket.
+    Rex,
 }
 
 impl std::fmt::Display for BackendKind {
@@ -32,6 +34,7 @@ impl std::fmt::Display for BackendKind {
             BackendKind::Zellij => write!(f, "zellij"),
             BackendKind::Herdr => write!(f, "herdr"),
             BackendKind::Tmux => write!(f, "tmux"),
+            BackendKind::Rex => write!(f, "rex"),
         }
     }
 }
@@ -225,6 +228,8 @@ pub struct StartArgs {
     ///   sockets.  Set `HERDR_SOCKET_PATH` to point at the herdr API socket when the
     ///   instance is not at its XDG-default location (`$HOME/.config/herdr/herdr.sock`).
     /// - `tmux`: a local tmux server, 3.5a or newer.
+    /// - `rex`: a running Rex server (1.0.1 or newer, control API revision 31 or
+    ///   newer); set `MUXRD_REX_SOCKET` when its socket is not at the default path.
     ///
     /// CLI wins over the `MUXRD_BACKEND` environment variable.
     #[arg(long, value_enum, value_name = "BACKEND")]

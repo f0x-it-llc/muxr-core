@@ -35,7 +35,9 @@ use muxrd::config::{self, CertSource, check_h2c_bind_safety};
 use muxrd::control::{self, ControlRequest, ControlResponse};
 use muxrd::grpc::MuxrService;
 use muxrd::multiplexer::detect;
-use muxrd::multiplexer::{BackendSet, HerdrBackend, MuxBackend, TmuxBackend, ZellijBackend};
+use muxrd::multiplexer::{
+    BackendSet, HerdrBackend, MuxBackend, RexBackend, TmuxBackend, ZellijBackend,
+};
 use muxrd::proto::muxr_server::MuxrServer;
 use muxrd::ratelimit::RateLimitLayer;
 use muxrd::tls::SanEntry;
@@ -437,12 +439,13 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 "zellij" => Some(BackendKind::Zellij),
                 "herdr" => Some(BackendKind::Herdr),
                 "tmux" => Some(BackendKind::Tmux),
+                "rex" => Some(BackendKind::Rex),
                 "" => None,
                 other => {
                     log::warn!(
                         "MUXRD_BACKEND={other:?} is not a recognized backend; \
                          ignoring (serving all detected backends). \
-                         Valid values: zellij, herdr, tmux."
+                         Valid values: zellij, herdr, tmux, rex."
                     );
                     None
                 }
@@ -505,6 +508,14 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 log::info!("backend: tmux ({})", b.backend_version());
                 tmux_backend = Some(Arc::clone(&b));
                 backend_entries.push((BackendKind::Tmux, b as Arc<dyn MuxBackend>));
+            }
+            BackendKind::Rex => {
+                let b = Arc::new(RexBackend::from_env()?);
+                log::info!("backend: rex ({})", b.backend_version());
+                // The concrete Arc is kept for the Phase 2 event kernel, which
+                // nothing spawns yet.
+                let _rex = Arc::clone(&b);
+                backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
             }
         }
     }

@@ -195,13 +195,16 @@ impl MuxrService {
                 // Absent for a backend without agents, a resurrectable session,
                 // or a failed/timed-out agent query (see the fan-out above).
                 let agents = agent_summaries.remove(&name);
+                // The human label when the backend keeps one apart from the
+                // routing name (a cache read, no IPC); the id stays bare-based.
+                let display_name = backend.session_display_name(&name).unwrap_or(name);
                 // space_count is per-backend (not per-session): herdr exposes its
                 // workspace count on the single collapsed session; zellij = 0.
                 // The 0-for-non-herdr invariant is encoded by the outer Herdr
                 // branch above (herdr_space_count is always 0 for non-herdr
                 // backends), so no redundant backend re-check is needed here.
                 proto_sessions.push(crate::proto::SessionInfo {
-                    name,
+                    name: display_name,
                     age_secs,
                     resurrectable,
                     tab_count: 0,
@@ -497,6 +500,8 @@ mod tests {
     #[derive(Debug)]
     struct StubBackend {
         sessions: Vec<(String, u64, bool)>,
+        /// Bare name to display label, for `session_display_name`.
+        labels: Vec<(&'static str, &'static str)>,
     }
 
     impl MuxBackend for StubBackend {
@@ -593,6 +598,12 @@ mod tests {
         }
         fn backend_version(&self) -> String {
             "stub".to_string()
+        }
+        fn session_display_name(&self, bare: &str) -> Option<String> {
+            self.labels
+                .iter()
+                .find(|(b, _)| *b == bare)
+                .map(|(_, label)| (*label).to_owned())
         }
     }
 
@@ -797,6 +808,7 @@ mod tests {
     async fn list_sessions_skips_erroring_backend_returns_other() {
         let error_backend: Arc<dyn MuxBackend> = Arc::new(ErrorBackend);
         let stub_backend: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("my-session".to_string(), 100, false)],
         });
         let backends = BackendSet::new(vec![
@@ -817,6 +829,45 @@ mod tests {
         assert_eq!(sessions[0].id, "herdr:my-session");
     }
 
+    /// A backend that returns a display name: `name` carries the label while
+    /// `id` stays `<backend>:<bare>`; without one, `name` is the bare name.
+    #[tokio::test]
+    async fn list_sessions_uses_the_display_name_when_the_backend_has_one() {
+        let uuid = "00000000-0000-4000-8000-000000000001";
+        let rex: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: vec![(uuid, "work")],
+            sessions: vec![(uuid.to_string(), 5, false)],
+        });
+        let plain: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
+            sessions: vec![("dev".to_string(), 5, false)],
+        });
+        let service = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, plain),
+            (BackendKind::Rex, rex),
+        ]));
+
+        let sessions = service
+            .list_sessions_impl(Request::new(Empty {}))
+            .await
+            .expect("ListSessions")
+            .into_inner()
+            .sessions;
+
+        let rex = sessions
+            .iter()
+            .find(|s| s.backend == crate::proto::Backend::Rex as i32)
+            .expect("rex session");
+        assert_eq!(rex.name, "work");
+        assert_eq!(rex.id, format!("rex:{uuid}"));
+        let zellij = sessions
+            .iter()
+            .find(|s| s.backend == crate::proto::Backend::Zellij as i32)
+            .expect("zellij session");
+        assert_eq!(zellij.name, "dev");
+        assert_eq!(zellij.id, "zellij:dev");
+    }
+
     /// S-M4 (JoinError path): a panicking backend's `spawn_blocking` task yields
     /// a JoinError; the healthy backend's sessions must still be returned and the
     /// RPC must not propagate the panic as an error.
@@ -824,6 +875,7 @@ mod tests {
     async fn list_sessions_tolerates_panicking_backend() {
         let panicking: Arc<dyn MuxBackend> = Arc::new(PanickingBackend);
         let stub: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("live-session".to_string(), 0, false)],
         });
         let backends = BackendSet::new(vec![
@@ -852,9 +904,11 @@ mod tests {
     #[tokio::test]
     async fn list_sessions_both_backends_ok_returns_all() {
         let zellij_backend: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("zellij-session".to_string(), 0, false)],
         });
         let herdr_backend: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("herdr-session".to_string(), 0, false)],
         });
         let backends = BackendSet::new(vec![
@@ -1125,6 +1179,7 @@ mod tests {
     #[tokio::test]
     async fn herdr_space_count_populated_and_zellij_zero() {
         let zellij_backend: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("zellij-session".to_string(), 0, false)],
         });
         let herdr_backend: Arc<dyn MuxBackend> = Arc::new(HerdrSpacesBackend {
@@ -1204,6 +1259,7 @@ mod tests {
     /// A zellij stub plus the given agents-reporting herdr fake.
     fn zellij_and_agents_herdr(herdr: AgentsBackend) -> MuxrService {
         let zellij_backend: Arc<dyn MuxBackend> = Arc::new(StubBackend {
+            labels: Vec::new(),
             sessions: vec![("zellij-session".to_string(), 0, false)],
         });
         MuxrService::with_backends(BackendSet::new(vec![

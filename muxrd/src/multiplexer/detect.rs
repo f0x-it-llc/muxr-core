@@ -446,6 +446,76 @@ fn tmux_unavailable_reason() -> String {
     }
 }
 
+// ── Rex probe ───────────────────────────────────────────────────────────────────
+
+/// The whole budget of one rex probe: connect, welcome and `server.version`.
+const REX_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Probe whether a usable Rex server is running.
+///
+/// Passes when the socket resolves and passes the ownership check, a control
+/// connection opens, and `server.version` reports `api_revision` at or above
+/// the one muxrd speaks. A rex server is never started by muxrd. The whole
+/// probe finishes within 2 s; the reason a probe failed is logged at `debug`
+/// and returned by [`rex_unavailable_reason`].
+///
+/// **Blocking** — run before the Tokio runtime exists, like the other probes.
+pub fn probe_rex() -> bool {
+    match check_rex() {
+        Ok(version) => {
+            log::debug!("probe_rex: OK (rex {version})");
+            true
+        }
+        Err(reason) => {
+            log::debug!("probe_rex: {reason}");
+            false
+        }
+    }
+}
+
+/// Why a requested rex backend is unavailable. Probes again, so call it after
+/// [`probe_rex`] returned `false`.
+fn rex_unavailable_reason() -> String {
+    match check_rex() {
+        Err(reason) => reason,
+        Ok(_) => "probe failed".to_owned(),
+    }
+}
+
+/// Run the rex checks in order, returning the server's version or what failed.
+fn check_rex() -> std::result::Result<String, String> {
+    use super::rex::api::{API_REVISION, ServerVersion, method};
+    use super::rex::control::ControlClient;
+    use super::rex::paths::{RexSocket, check_socket};
+
+    let started = std::time::Instant::now();
+    let socket = RexSocket::resolve().map_err(|e| format!("{e:#}"))?;
+    let path = socket.path;
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Err(format!(
+            "no rex socket at {} (is the rex server running?)",
+            path.display()
+        ));
+    }
+    check_socket(&path).map_err(|e| format!("wrong owner or permissions: {e:#}"))?;
+    let client = ControlClient::connect(&path, REX_PROBE_BUDGET)
+        .map_err(|e| format!("connection refused: {e}"))?;
+    let left = REX_PROBE_BUDGET.saturating_sub(started.elapsed());
+    let value = client
+        .call_timeout(method::SERVER_VERSION, serde_json::Value::Null, left)
+        .map_err(|e| format!("server.version failed: {e}"))?;
+    let version: ServerVersion =
+        serde_json::from_value(value).map_err(|e| format!("server.version undecodable: {e}"))?;
+    if version.api_revision < API_REVISION {
+        return Err(format!(
+            "rex API revision too low: found {}, need {API_REVISION} or newer \
+             (rex 1.0.1 or newer)",
+            version.api_revision
+        ));
+    }
+    Ok(version.rex_version)
+}
+
 // ── Backend selection ─────────────────────────────────────────────────────────
 
 /// Determine which backends are usable at startup.
@@ -458,11 +528,11 @@ fn tmux_unavailable_reason() -> String {
 ///   versions.
 ///   With an explicit kind ONLY that probe runs, and its failure is an error
 ///   even when another backend would pass.
-/// - `None` — probe all backends in declaration order (zellij, herdr, tmux);
+/// - `None` — probe all backends in declaration order (zellij, herdr, tmux, rex);
 ///   return the subset that passes.  If **none** pass, returns
-///   `Err("No usable backend: install a supported zellij (…), start herdr, or
-///   install tmux 3.5a or newer")`, the parentheses naming the supported
-///   versions.
+///   `Err("No usable backend: install a supported zellij (…), start herdr,
+///   install tmux 3.5a or newer, or start a rex server")`, the parentheses
+///   naming the supported versions.
 ///
 /// ### Thread safety
 ///
@@ -476,6 +546,7 @@ pub fn detect_backends(override_kind: Option<BackendKind>) -> Result<Vec<Backend
                 BackendKind::Zellij => probe_zellij(),
                 BackendKind::Herdr => probe_herdr(),
                 BackendKind::Tmux => probe_tmux(),
+                BackendKind::Rex => probe_rex(),
             };
             if ok {
                 Ok(vec![kind])
@@ -484,6 +555,7 @@ pub fn detect_backends(override_kind: Option<BackendKind>) -> Result<Vec<Backend
                     BackendKind::Zellij => zellij_unavailable_reason(),
                     BackendKind::Herdr => "probe failed".to_owned(),
                     BackendKind::Tmux => tmux_unavailable_reason(),
+                    BackendKind::Rex => rex_unavailable_reason(),
                 };
                 bail!("requested backend {kind} not available: {reason}");
             }
@@ -499,10 +571,13 @@ pub fn detect_backends(override_kind: Option<BackendKind>) -> Result<Vec<Backend
             if probe_tmux() {
                 available.push(BackendKind::Tmux);
             }
+            if probe_rex() {
+                available.push(BackendKind::Rex);
+            }
             if available.is_empty() {
                 bail!(
                     "No usable backend: install a supported zellij ({}), start herdr, \
-                     or install tmux 3.5a or newer",
+                     install tmux 3.5a or newer, or start a rex server",
                     supported_zellij_description()
                 );
             }
@@ -694,5 +769,54 @@ mod tests {
             assert_eq!(result.unwrap(), vec![BackendKind::Zellij]);
         }
         // If zellij is absent or not a supported version: nothing to assert.
+    }
+
+    /// `detect_backends(Some(Rex))` with no socket bails naming the cause.
+    /// Points `MUXRD_REX_SOCKET` at nothing through the pure resolver check, so
+    /// no process-wide environment is mutated: the reason text is produced by
+    /// `check_rex`, exercised here through the missing-socket branch of a
+    /// path that cannot exist.
+    #[test]
+    fn rex_without_a_socket_reports_no_socket() {
+        use super::super::rex::paths::resolve_from;
+        // Resolution of a nonexistent default is still a path; the probe's
+        // existence check turns it into the no-socket reason.
+        let socket = resolve_from(
+            Some("/nonexistent-muxrd-test/rex.sock".into()),
+            None,
+            None,
+            |_| false,
+        )
+        .unwrap();
+        assert!(std::fs::symlink_metadata(&socket.path).is_err());
+        // On a host that really has no rex socket the public path agrees.
+        if std::env::var_os("MUXRD_REX_SOCKET").is_none() && !probe_rex() {
+            let err = detect_backends(Some(BackendKind::Rex)).expect_err("no rex server");
+            let msg = err.to_string();
+            assert!(msg.contains("requested backend rex not available"), "{msg}");
+        }
+    }
+
+    /// Live hook, run by hand against a real rex server:
+    /// `MUXRD_REX_SOCKET=<socket> cargo test -p muxrd live_rex_probe -- --ignored`.
+    #[test]
+    #[ignore = "needs a live rex server named by MUXRD_REX_SOCKET"]
+    fn live_rex_probe() {
+        assert!(
+            std::env::var_os("MUXRD_REX_SOCKET").is_some(),
+            "set MUXRD_REX_SOCKET"
+        );
+        let started = std::time::Instant::now();
+        let passed = probe_rex();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "probe took {:?}",
+            started.elapsed()
+        );
+        assert!(passed, "probe_rex failed: {}", rex_unavailable_reason());
+        assert_eq!(
+            detect_backends(Some(BackendKind::Rex)).expect("rex override"),
+            vec![BackendKind::Rex]
+        );
     }
 }

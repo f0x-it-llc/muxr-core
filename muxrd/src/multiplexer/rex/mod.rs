@@ -23,10 +23,6 @@
 //! The module sits under `multiplexer`, imports neither `relay` nor `grpc`, and
 //! is free of `zellij_utils`.
 
-// Nothing outside this module constructs the backend yet: the wiring card
-// removes this allow when it routes a backend kind to it.
-#![allow(dead_code)]
-
 pub mod api;
 pub mod backend;
 pub mod control;

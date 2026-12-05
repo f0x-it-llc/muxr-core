@@ -61,9 +61,13 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// muxrd's own bound on one message, whatever the server allows.
 pub const CLIENT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Events queued for the owner before the connection is closed.
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub const EVENT_QUEUE_CAP: usize = 16 * 1024;
 /// Event bytes queued for the owner before the connection is closed: the
 /// server's own backlog limit.
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub const EVENT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes of requests waiting for the socket before a send waits.
 const MAX_OUTBOX_BYTES: usize = 2 * 1024 * 1024;
@@ -107,12 +111,14 @@ impl RexError {
     }
 
     /// True for a lost connection, as opposed to a refused or slow request.
+    #[cfg(test)]
     pub fn is_disconnected(&self) -> bool {
         matches!(self, Self::Disconnected(_))
     }
 
     /// True when the server says the thing named does not exist: one of the
     /// three not-found codes, or an unknown code with status 404.
+    #[cfg(test)]
     pub fn is_not_found(&self) -> bool {
         match self {
             Self::Server { code, status, .. } => match code {
@@ -152,12 +158,18 @@ impl std::error::Error for RexError {}
 // ─── Events ──────────────────────────────────────────────────────────────────
 
 struct Queued {
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     event: EventEnvelope,
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     bytes: usize,
 }
 
 /// The receiving end of a client's event channel. It disconnects when the
 /// connection ends.
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 pub struct EventReceiver {
     rx: Receiver<Queued>,
     queued_bytes: Arc<AtomicUsize>,
@@ -170,17 +182,23 @@ impl fmt::Debug for EventReceiver {
 }
 
 impl EventReceiver {
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     fn take(&self, queued: Queued) -> EventEnvelope {
         self.queued_bytes.fetch_sub(queued.bytes, Ordering::AcqRel);
         queued.event
     }
 
     /// The next event, waiting up to `timeout`.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<EventEnvelope, RecvTimeoutError> {
         self.rx.recv_timeout(timeout).map(|q| self.take(q))
     }
 
     /// The next event if one is queued.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn try_recv(&self) -> Result<EventEnvelope, TryRecvError> {
         self.rx.try_recv().map(|q| self.take(q))
     }
@@ -195,16 +213,22 @@ struct EventSink {
 
 /// Bounds of the event channel; tests shrink them.
 #[derive(Debug, Clone, Copy)]
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 struct EventBounds {
     cap: usize,
     max_bytes: usize,
 }
 
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 const DEFAULT_EVENT_BOUNDS: EventBounds = EventBounds {
     cap: EVENT_QUEUE_CAP,
     max_bytes: EVENT_QUEUE_MAX_BYTES,
 };
 
+// used by the rex attach/event cards (Phase 2)
+#[allow(dead_code)]
 fn event_channel(bounds: EventBounds) -> (EventSink, EventReceiver) {
     let (tx, rx) = mpsc::sync_channel(bounds.cap);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -307,6 +331,8 @@ impl ControlClient {
 
     /// [`Self::connect`], with every event of a known type delivered to the
     /// returned receiver.
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     pub fn connect_with_events(
         socket: &Path,
         timeout: Duration,
@@ -314,6 +340,8 @@ impl ControlClient {
         Self::connect_with_bounds(socket, timeout, DEFAULT_EVENT_BOUNDS)
     }
 
+    // used by the rex attach/event cards (Phase 2)
+    #[allow(dead_code)]
     fn connect_with_bounds(
         socket: &Path,
         timeout: Duration,
@@ -402,6 +430,7 @@ impl ControlClient {
     }
 
     /// What the welcome said.
+    #[cfg(test)]
     pub fn info(&self) -> &ConnectionInfo {
         &self.info
     }
@@ -412,6 +441,7 @@ impl ControlClient {
     }
 
     /// Why the connection ended, once it has.
+    #[cfg(test)]
     pub fn disconnect_reason(&self) -> Option<String> {
         self.inner.dead_reason()
     }

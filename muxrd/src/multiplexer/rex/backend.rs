@@ -262,7 +262,7 @@ impl RexBackend {
     }
 
     /// The label of the session with this bare name, as of the last list.
-    pub fn display_name(&self, bare: &str) -> Option<String> {
+    fn display_name(&self, bare: &str) -> Option<String> {
         lock(&self.labels).get(bare).cloned()
     }
 
@@ -791,6 +791,10 @@ impl MuxBackend for RexBackend {
         _read_only: bool,
     ) -> Result<DualHandle> {
         Err(anyhow!(ATTACH_UNAVAILABLE_MSG))
+    }
+
+    fn session_display_name(&self, bare: &str) -> Option<String> {
+        self.display_name(bare)
     }
 
     fn backend_version(&self) -> String {

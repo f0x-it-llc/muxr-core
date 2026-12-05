@@ -41,6 +41,7 @@ pub mod tmux;
 pub mod types;
 mod zellij;
 
+pub use rex::backend::RexBackend;
 pub use tmux::agent_state::AgentState;
 pub use tmux::backend::TmuxBackend;
 pub use tmux::watch::spawn_tmux_event_kernel;
@@ -535,6 +536,13 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
     /// version, falling back to the linked crate version
     /// (`zellij_utils::consts::VERSION`) when no probe read one.
     fn backend_version(&self) -> String;
+
+    /// The human label when it differs from the routing name. `bare` is the
+    /// backend's own session name; `None` (the default) means the bare name is
+    /// the label.
+    fn session_display_name(&self, _bare: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A failed [`ActionAck`] for a space operation on a backend that has no space
