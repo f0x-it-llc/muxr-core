@@ -1276,7 +1276,7 @@ fn read_statuses(
 mod tests {
     use super::*;
 
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::sync::mpsc;
 
     use tokio::sync::broadcast;
@@ -1365,7 +1365,7 @@ mod tests {
         fn start(world: World) -> Self {
             let scratch = Scratch::new("kernel");
             let path = scratch.sock();
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = scratch.listen();
             listener.set_nonblocking(true).unwrap();
             let world = Arc::new(Mutex::new(world));
             let stop = Arc::new(AtomicBool::new(false));

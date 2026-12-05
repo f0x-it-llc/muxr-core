@@ -1,6 +1,14 @@
 //! A blocking WebSocket over a Unix socket, for Rex's `/api/control` and
 //! `/api/data` endpoints.
 //!
+//! ## The socket check
+//! [`connect`] is the one place a rex connection is dialled: every control
+//! connection (the backend's, each attach's, the event kernel's, the
+//! detection probe's) and every data connection, reconnects and resumes
+//! included, goes through it. It runs [`check_socket`] on the path first and
+//! refuses with [`WsError::Refused`], naming the path, before a byte is sent
+//! to a socket another user owns or can reach.
+//!
 //! ## The upgrade
 //! [`connect`] writes the HTTP/1.1 upgrade itself: `Host: localhost` (any host
 //! name works over a Unix socket), the one `Sec-WebSocket-Protocol` the caller
@@ -46,6 +54,8 @@ use tungstenite::handshake::derive_accept_key;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::{CloseFrame, Role, WebSocketConfig, WebSocketContext};
 
+use super::paths::check_socket;
+
 /// Rex's control endpoint.
 pub const CONTROL_ENDPOINT: &str = "/api/control";
 /// Rex's data endpoint.
@@ -75,6 +85,9 @@ pub enum WsError {
     Closed { code: Option<u16>, reason: String },
     /// The upgrade failed: refused, malformed, or not finished in time.
     Handshake(String),
+    /// The socket failed muxrd's ownership check (the reason names its
+    /// path); nothing was dialled.
+    Refused(String),
     /// Any other I/O or protocol failure; the connection is unusable.
     Broken(String),
 }
@@ -95,6 +108,7 @@ impl fmt::Display for WsError {
             } => write!(f, "closed with status {code}: {reason}"),
             Self::Closed { code: None, reason } => write!(f, "closed: {reason}"),
             Self::Handshake(why) => write!(f, "websocket upgrade failed: {why}"),
+            Self::Refused(why) => write!(f, "refused to connect: {why}"),
             Self::Broken(why) => write!(f, "websocket failed: {why}"),
         }
     }
@@ -172,7 +186,9 @@ fn socket_timeout(timeout: Option<Duration>) -> Option<Duration> {
 // ─── The upgrade ─────────────────────────────────────────────────────────────
 
 /// Connect to `socket` and upgrade `endpoint` (`/api/control` or `/api/data`)
-/// to a WebSocket speaking `subprotocol`, all within `timeout`.
+/// to a WebSocket speaking `subprotocol`, all within `timeout`. A socket that
+/// fails [`check_socket`] is refused before it is dialled (see the module
+/// docs).
 ///
 /// The returned connection has no read or write timeout set.
 pub fn connect(
@@ -182,6 +198,7 @@ pub fn connect(
     timeout: Duration,
 ) -> Result<WsConn, WsError> {
     validate_request_parts(endpoint, subprotocol)?;
+    check_socket(socket).map_err(|e| WsError::Refused(format!("{e:#}")))?;
     let deadline = Instant::now() + timeout;
     let mut sock = UnixStream::connect(socket)
         .map_err(|e| WsError::Broken(format!("connect {}: {e}", socket.display())))?;
@@ -886,6 +903,15 @@ pub(crate) mod tests {
             Self(dir)
         }
 
+        /// A listener on [`Self::sock`], owner-only (`0600`) as Rex makes
+        /// its own, so it passes the check every dial runs.
+        pub(crate) fn listen(&self) -> UnixListener {
+            use std::os::unix::fs::PermissionsExt;
+            let listener = UnixListener::bind(self.sock()).unwrap();
+            std::fs::set_permissions(self.sock(), std::fs::Permissions::from_mode(0o600)).unwrap();
+            listener
+        }
+
         pub(crate) fn sock(&self) -> PathBuf {
             self.0.join("server.sock")
         }
@@ -949,7 +975,7 @@ pub(crate) mod tests {
     /// filled in when `{accept}` appears) and then writes `after`.
     fn raw_server(response: &'static str, after: &'static [u8]) -> (Scratch, JoinHandle<()>) {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut buf = Vec::new();
@@ -984,6 +1010,41 @@ pub(crate) mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn a_socket_others_can_reach_is_refused_before_it_is_dialled() {
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (what, dir_mode, sock_mode) in [
+            ("group-accessible directory", 0o750, 0o600),
+            ("other-accessible directory", 0o705, 0o600),
+            ("group-accessible socket", 0o700, 0o660),
+        ] {
+            let scratch = Scratch::new("ws");
+            let listener = scratch.listen();
+            listener.set_nonblocking(true).unwrap();
+            set_mode(&scratch.0, dir_mode);
+            set_mode(&scratch.sock(), sock_mode);
+            let err = connect(&scratch.sock(), CONTROL_ENDPOINT, "rex.control.v1", TIMEOUT)
+                .expect_err(what);
+            let WsError::Refused(why) = &err else {
+                panic!("{what}: {err}");
+            };
+            assert!(why.contains("unsafe permissions"), "{what}: {why}");
+            assert!(
+                why.contains(&scratch.sock().display().to_string()),
+                "{what}: the error names the path: {why}"
+            );
+            // Not even a connection reached the listener, let alone a byte.
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                "{what}: the socket was dialled"
+            );
+            set_mode(&scratch.0, 0o700);
+        }
+    }
+
+    #[test]
     fn upgrade_offers_the_subprotocol_and_keeps_trailing_bytes() {
         // A text frame "hi" (unmasked, server to client) right behind the head.
         let (scratch, handle) = raw_server(OK_HEAD, b"\x81\x02hi");
@@ -998,7 +1059,7 @@ pub(crate) mod tests {
     #[test]
     fn tungstenite_server_accepts_our_upgrade() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, DATA_ENDPOINT, "rex.data.terminal.v1");
             ws.send(Message::binary(vec![1u8, 2, 3])).unwrap();
@@ -1098,7 +1159,7 @@ pub(crate) mod tests {
     #[test]
     fn a_silent_server_times_the_upgrade_out() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut buf = [0u8; 1024];
@@ -1138,7 +1199,7 @@ pub(crate) mod tests {
     #[test]
     fn recv_answers_pings_and_times_out_cleanly() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, CONTROL_ENDPOINT, "rex.control.v1");
             ws.send(Message::Ping(b"are you there".to_vec().into()))
@@ -1174,7 +1235,7 @@ pub(crate) mod tests {
     #[test]
     fn a_read_timeout_leaves_the_connection_usable() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, CONTROL_ENDPOINT, "rex.control.v1");
@@ -1195,7 +1256,7 @@ pub(crate) mod tests {
     #[test]
     fn split_halves_read_and_write_concurrently_and_answer_pings() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, CONTROL_ENDPOINT, "rex.control.v1");
             ws.send(Message::Ping(b"p1".to_vec().into())).unwrap();
@@ -1246,7 +1307,7 @@ pub(crate) mod tests {
     #[test]
     fn a_full_outbox_times_a_send_out_and_abort_fails_later_sends() {
         let scratch = Scratch::new("ws");
-        let listener = UnixListener::bind(scratch.sock()).unwrap();
+        let listener = scratch.listen();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let _ws = accept_ws(&listener, CONTROL_ENDPOINT, "rex.control.v1");

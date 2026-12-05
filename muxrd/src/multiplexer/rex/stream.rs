@@ -993,7 +993,6 @@ impl Drop for DataConnection {
 mod tests {
     use super::*;
 
-    use std::os::unix::net::UnixListener;
     use std::thread::{self, JoinHandle};
 
     use rand::rngs::StdRng;
@@ -1486,7 +1485,7 @@ mod tests {
         fn start(scripts: Vec<Script>) -> Self {
             let scratch = Scratch::new("data");
             let path = scratch.sock();
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = scratch.listen();
             let handle = thread::spawn(move || {
                 for script in scripts {
                     let mut ws = accept_ws(&listener, "/api/data", "rex.data.terminal.v1");

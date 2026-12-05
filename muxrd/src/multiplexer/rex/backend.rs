@@ -985,7 +985,6 @@ impl MuxBackend for RexBackend {
 mod tests {
     use super::*;
 
-    use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::{self, JoinHandle};
 
@@ -1032,7 +1031,7 @@ mod tests {
         ) -> Self {
             let scratch = Scratch::new("backend");
             let path = scratch.sock();
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = scratch.listen();
             let log: Log = Arc::default();
             let server_log = Arc::clone(&log);
             let handle = thread::spawn(move || {

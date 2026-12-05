@@ -7,12 +7,15 @@
 //! socket exists is used; when neither exists the first one is reported, so
 //! the error names where muxrd looked.
 //!
-//! Before muxrd connects, [`check_socket`] refuses a socket another user could
-//! have planted or could reach: the socket and its parent directory must
-//! belong to the effective uid and grant no group or other access (Rex itself
-//! creates `0600` in `0700`). A failing check is an error naming the path,
-//! never a silent skip. The resolution is a pure function of its inputs so the
-//! order is unit-testable.
+//! [`check_socket`] refuses a socket another user could have planted or could
+//! reach: the socket and its parent directory must belong to the effective
+//! uid and grant no group or other access (Rex itself creates `0600` in
+//! `0700`). It runs on every dial, in [`super::ws::connect`], which every
+//! control and data connection goes through, reconnects included; detection
+//! and [`RexSocket::resolve_checked`] also run it up front for a clearer
+//! startup error. A failing check is an error naming the path, never a silent
+//! skip. The resolution is a pure function of its inputs so the order is
+//! unit-testable.
 
 use std::ffi::OsString;
 use std::fs::Metadata;

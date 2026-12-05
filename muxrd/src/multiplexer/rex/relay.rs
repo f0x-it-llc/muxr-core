@@ -1751,7 +1751,7 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
 mod tests {
     use super::*;
 
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
 
     use tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -2196,7 +2196,7 @@ mod tests {
         ) -> Self {
             let scratch = Scratch::new("relay");
             let path = scratch.sock();
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = scratch.listen();
             let shared: Shared = Arc::default();
             let stop = Arc::new(AtomicBool::new(false));
             let handler: Handler = Arc::new(handler);

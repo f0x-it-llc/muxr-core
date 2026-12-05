@@ -707,7 +707,7 @@ pub(crate) mod tests {
 
     use std::sync::mpsc::TryRecvError;
 
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
 
     use serde_json::json;
@@ -767,7 +767,7 @@ pub(crate) mod tests {
         ) -> Self {
             let scratch = Scratch::new("ctl");
             let path = scratch.sock();
-            let listener = UnixListener::bind(&path).unwrap();
+            let listener = scratch.listen();
             let handle = thread::spawn(move || {
                 let mut ws = accept_ws(&listener, "/api/control", "rex.control.v1");
                 let hello = next_json(&mut ws);
@@ -1210,7 +1210,7 @@ pub(crate) mod tests {
     fn a_server_that_refuses_the_hello_fails_the_connect_with_its_reason() {
         let scratch = Scratch::new("ctl");
         let path = scratch.sock();
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, "/api/control", "rex.control.v1");
             let _hello = next_json(&mut ws);
@@ -1244,7 +1244,7 @@ pub(crate) mod tests {
 
         let scratch = Scratch::new("ctl");
         let path = scratch.sock();
-        let listener = UnixListener::bind(&path).unwrap();
+        let listener = scratch.listen();
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, "/api/control", "rex.control.v1");
             drain(&mut ws);
