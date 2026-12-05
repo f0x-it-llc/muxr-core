@@ -18,13 +18,17 @@
 //! - [`layout`] — `session.view` to the neutral `LayoutSnapshot` (pure), and the
 //!   layout queries the pane operations need.
 //! - [`backend`] — [`backend::RexBackend`], the `MuxBackend` control surface
-//!   over one shared control connection, the agent inventory included.
+//!   over one shared control connection, the agent inventory included. That
+//!   connection calls `session.attach_all` once per connection, so it can
+//!   name every session, later ones included, without joining any.
 //! - [`stream`] — a terminal block's data connection: `data.connect` ticket,
 //!   HELLO/WELCOME/RESUME handshake, and the stream parser that skips the
 //!   snapshot and lifts Rex's nonce-marked APC messages out of the VT bytes.
 //! - [`relay`] — the attach: one block as a `DualHandle` on a control
-//!   connection of its own, seeded from `format`, forwarded from the block's
-//!   data connection, re-pointed on focus moves.
+//!   connection of its own, the only one that joins its session
+//!   (`session.attach`, which `data.connect` and block ownership need),
+//!   seeded from `format`, forwarded from the block's data connection,
+//!   re-pointed on focus moves.
 //! - [`subscribe`] — the event kernel: one control connection watching every
 //!   session, keeping the agent rows from terminal `program_status` and
 //!   publishing status, pane-close and layout events on the event bus.

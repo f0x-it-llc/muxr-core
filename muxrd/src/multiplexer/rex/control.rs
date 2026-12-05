@@ -302,8 +302,8 @@ impl fmt::Debug for ControlClient {
 
 impl ControlClient {
     /// Open a control connection on `socket`, through to the welcome, within
-    /// `timeout`. Events are not delivered; the server sends few to a
-    /// connection that attaches to nothing.
+    /// `timeout`. Events are not delivered: whatever the server sends is
+    /// read and dropped.
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Self, RexError> {
         Self::open(socket, timeout, None, None)
     }
