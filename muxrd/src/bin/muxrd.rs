@@ -519,7 +519,9 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 )?;
                 if let Some(b) = built {
                     let b = Arc::new(b);
-                    log::info!("backend: rex ({})", b.backend_version());
+                    // No call on the backend here: it would open the control
+                    // connection, and its threads, before `--daemonize` forks.
+                    log::info!("backend: rex (control socket {})", b.socket().display());
                     rex_backend = Some(Arc::clone(&b));
                     backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
                 }
