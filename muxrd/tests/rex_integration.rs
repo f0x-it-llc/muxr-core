@@ -1283,6 +1283,11 @@ fn smoke_agent_status_from_osc_7501() {
         .spawn_event_kernel(bus, stop_rx)
         .expect("spawn_event_kernel");
     let _stop = KernelGuard(stop);
+    // The kernel's first inventory is a silent baseline: a report it read
+    // there would never be announced, and identical resends publish nothing.
+    // It ends with `Resynced`, so wait for that before the session exists.
+    wait_event(&mut rx, WAIT, &|e| matches!(e, events::MuxEvent::Resynced))
+        .expect("the kernel's first inventory never finished");
 
     let bare = rig.session();
     let (_tab, _p1) = rig.first_pane(&bare);
