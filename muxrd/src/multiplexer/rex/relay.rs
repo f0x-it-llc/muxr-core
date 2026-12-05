@@ -2259,8 +2259,7 @@ mod tests {
         }
     }
 
-    // tungstenite fixes the callback's error type (an HTTP response).
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback returns its large HTTP error response
     fn serve(stream: UnixStream, shared: &Shared, handler: &Handler) {
         let mut path = String::new();
         let callback = |req: &Request, mut resp: Response| {

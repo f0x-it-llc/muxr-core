@@ -926,8 +926,7 @@ pub(crate) mod tests {
     /// Accept one connection on `path` and run the server-side WebSocket
     /// handshake, requiring `endpoint` and offering back `subprotocol`
     /// (refusing the upgrade with 400 when the client did not ask for it).
-    // tungstenite fixes the callback's error type (an HTTP response).
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback returns its large HTTP error response
     pub(crate) fn accept_ws(
         listener: &UnixListener,
         endpoint: &'static str,
@@ -938,8 +937,7 @@ pub(crate) mod tests {
     }
 
     /// [`accept_ws`] on a connection already accepted.
-    // tungstenite fixes the callback's error type (an HTTP response).
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err)] // tungstenite's handshake callback returns its large HTTP error response
     pub(crate) fn accept_ws_stream(
         stream: UnixStream,
         endpoint: &'static str,
