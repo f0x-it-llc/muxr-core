@@ -13,15 +13,24 @@
 //!   payloads muxrd reads, every one tolerant of unknown fields and values.
 //! - [`control`] — [`control::ControlClient`], one control connection: hello and
 //!   welcome, id-correlated calls with deadlines, events on a bounded channel.
+//! - [`registry`] — stable numeric pane and tab ids for Rex's block and window
+//!   ids, each remembering the session it was seen in.
+//! - [`layout`] — `session.view` to the neutral `LayoutSnapshot` (pure), and the
+//!   layout queries the pane operations need.
+//! - [`backend`] — [`backend::RexBackend`], the `MuxBackend` control surface
+//!   over one shared control connection (no attach, agents or events yet).
 //!
 //! The module sits under `multiplexer`, imports neither `relay` nor `grpc`, and
 //! is free of `zellij_utils`.
 
-// Nothing outside this module calls it yet: the wiring card (the RexBackend
-// control surface) removes this allow when it composes these pieces.
+// Nothing outside this module constructs the backend yet: the wiring card
+// removes this allow when it routes a backend kind to it.
 #![allow(dead_code)]
 
 pub mod api;
+pub mod backend;
 pub mod control;
+pub mod layout;
 pub mod paths;
+pub mod registry;
 pub mod ws;

@@ -39,7 +39,29 @@ pub mod method {
     pub const TERMINAL_MODES: &str = "com.superlogical.terminal.modes";
     pub const TERMINAL_PROCESS: &str = "com.superlogical.terminal.process";
     pub const TERMINAL_PROGRAM_STATUS: &str = "com.superlogical.terminal.program_status";
+    pub const TERMINAL_TITLE: &str = "com.superlogical.terminal.title";
+    pub const TERMINAL_WRITE: &str = "com.superlogical.terminal.write";
+    pub const SESSION_ATTACH: &str = "session.attach";
+    pub const SESSION_CREATE: &str = "session.create";
+    pub const SESSION_DESTROY: &str = "session.destroy";
+    pub const SESSION_SET_LABEL: &str = "session.set_label";
+    pub const SESSION_FOCUS_BLOCK: &str = "session.focus_block";
+    pub const SESSION_SET_BLOCK_LABEL: &str = "session.set_block_label";
+    pub const SESSION_NEW_SPLIT: &str = "session.new_split";
+    pub const SESSION_NEW_LAYER: &str = "session.new_layer";
+    pub const SESSION_FLOAT_BLOCK: &str = "session.float_block";
+    pub const SESSION_MOVE_BLOCK: &str = "session.move_block";
+    pub const SESSION_ZOOM_BLOCK: &str = "session.zoom_block";
+    pub const SESSION_RESIZE_PANE: &str = "session.resize_pane";
+    pub const SESSION_NEW_WINDOW: &str = "session.new_window";
+    pub const SESSION_CLOSE_WINDOW: &str = "session.close_window";
+    pub const SESSION_FOCUS_WINDOW: &str = "session.focus_window";
+    pub const SESSION_SET_WINDOW_LABEL: &str = "session.set_window_label";
+    pub const BLOCK_CLOSE: &str = "block.close";
 }
+
+/// The flavor of a plain shell terminal block.
+pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 
 /// The payload of a block method call: the block, and the method's own
 /// arguments under `args`.
@@ -881,6 +903,61 @@ pub struct DesiredSize {
     pub updated_at: String,
 }
 
+/// `com.superlogical.terminal.title`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct TerminalTitle {
+    /// Empty when no program set one.
+    #[serde(default)]
+    pub title: String,
+}
+
+/// `session.create`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct CreateSessionResult {
+    pub session_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub initial_windows: Vec<CreatedWindow>,
+}
+
+/// A window `session.create` made, or `session.new_window`'s result.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct CreatedWindow {
+    #[serde(default)]
+    pub window_id: Option<String>,
+    /// In layout order.
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// `session.new_split`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct NewSplitResult {
+    /// The block or split that was split.
+    #[serde(default)]
+    pub anchor_id: Option<String>,
+    /// In layout order.
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub split_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// `session.new_layer`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct NewLayerResult {
+    #[serde(default)]
+    pub layer_id: Option<String>,
+    /// In layout order.
+    #[serde(default, deserialize_with = "null_default")]
+    pub block_ids: Vec<Option<String>>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
 /// `com.superlogical.terminal.modes`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct TerminalModes {
@@ -1276,6 +1353,42 @@ mod tests {
         assert!(!state.is_minimized(), "an unknown state draws as normal");
         assert!(floating.layout.is_none());
         assert!(floating.blocks.is_empty());
+    }
+
+    #[test]
+    fn create_and_new_block_results_parse_the_spec_examples() {
+        let c: CreateSessionResult = serde_json::from_value(json!({
+            "session_id": "session:s",
+            "initial_windows": [{"window_id": "window:w", "block_ids": ["block:b"], "revision": 1}]
+        }))
+        .unwrap();
+        assert_eq!(c.session_id, "session:s");
+        assert_eq!(c.initial_windows[0].block_ids, [Some("block:b".to_owned())]);
+        let bare: CreateSessionResult =
+            serde_json::from_value(json!({"session_id": "session:t", "initial_windows": null}))
+                .unwrap();
+        assert!(bare.initial_windows.is_empty());
+
+        let s: NewSplitResult = serde_json::from_value(json!({
+            "anchor_id": "block:a", "block_ids": ["block:b"], "split_ids": ["split:s"],
+            "revision": 42
+        }))
+        .unwrap();
+        assert_eq!(s.block_ids, [Some("block:b".to_owned())]);
+        let l: NewLayerResult = serde_json::from_value(json!({
+            "layer_id": "layer:l", "block_ids": ["block:c", null], "revision": 42
+        }))
+        .unwrap();
+        assert_eq!(l.block_ids, [Some("block:c".to_owned()), None]);
+        let w: CreatedWindow = serde_json::from_value(json!({
+            "window_id": "window:w", "block_ids": ["block:1", "block:2"], "revision": 42
+        }))
+        .unwrap();
+        assert_eq!(w.window_id.as_deref(), Some("window:w"));
+        let t: TerminalTitle =
+            serde_json::from_value(json!({"title": "vim", "owner": {"pid": 1, "name": "vim"}}))
+                .unwrap();
+        assert_eq!(t.title, "vim");
     }
 
     #[test]

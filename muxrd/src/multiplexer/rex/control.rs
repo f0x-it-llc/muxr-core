@@ -659,7 +659,7 @@ fn deliver_event(sink: &EventSink, event: EventEnvelope, bytes: usize) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -673,11 +673,11 @@ mod tests {
     use super::super::api::{Event, SessionEvent};
     use super::super::ws::tests::{Scratch, accept_ws};
 
-    type ServerWs = WebSocket<UnixStream>;
+    pub(crate) type ServerWs = WebSocket<UnixStream>;
 
     const T: Duration = Duration::from_secs(5);
 
-    fn welcome_json(limit: u64, revision: u32) -> String {
+    pub(crate) fn welcome_json(limit: u64, revision: u32) -> String {
         json!({
             "type": "welcome", "protocol": "rex.control.v1",
             "limits": {"max_message_bytes": limit},
@@ -688,7 +688,7 @@ mod tests {
     }
 
     /// Read the next text message as JSON, skipping control frames.
-    fn next_json(ws: &mut ServerWs) -> Value {
+    pub(crate) fn next_json(ws: &mut ServerWs) -> Value {
         loop {
             match ws.read().expect("server read") {
                 Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
@@ -699,24 +699,24 @@ mod tests {
         }
     }
 
-    fn send(ws: &mut ServerWs, value: Value) {
+    pub(crate) fn send(ws: &mut ServerWs, value: Value) {
         ws.send(Message::text(value.to_string())).unwrap();
     }
 
     /// A fake rex server on a temp socket: it accepts one connection, checks
     /// the upgrade and the hello, sends the welcome, then runs `script`.
-    struct Fake {
+    pub(crate) struct Fake {
         _scratch: Scratch,
-        path: PathBuf,
+        pub(crate) path: PathBuf,
         handle: Option<JoinHandle<()>>,
     }
 
     impl Fake {
-        fn start(script: impl FnOnce(&mut ServerWs) + Send + 'static) -> Self {
+        pub(crate) fn start(script: impl FnOnce(&mut ServerWs) + Send + 'static) -> Self {
             Self::start_with_welcome(welcome_json(1 << 20, 31), script)
         }
 
-        fn start_with_welcome(
+        pub(crate) fn start_with_welcome(
             welcome: String,
             script: impl FnOnce(&mut ServerWs) + Send + 'static,
         ) -> Self {
@@ -741,18 +741,18 @@ mod tests {
         }
 
         /// Join the server thread, surfacing its assertion failures.
-        fn join(mut self) {
+        pub(crate) fn join(mut self) {
             if let Some(h) = self.handle.take() {
                 h.join().expect("fake server panicked");
             }
         }
     }
 
-    fn response(id: &Value, payload: Value) -> Value {
+    pub(crate) fn response(id: &Value, payload: Value) -> Value {
         json!({"type": "response", "id": id, "seq": 0, "payload": payload})
     }
 
-    fn event(seq: u64, payload: Value) -> Value {
+    pub(crate) fn event(seq: u64, payload: Value) -> Value {
         json!({"type": "event", "seq": seq, "payload": payload})
     }
 
@@ -765,7 +765,7 @@ mod tests {
     }
 
     /// Hold the server end open until the client hangs up.
-    fn drain(ws: &mut ServerWs) {
+    pub(crate) fn drain(ws: &mut ServerWs) {
         while ws.read().is_ok() {}
     }
 
