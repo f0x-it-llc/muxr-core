@@ -177,6 +177,23 @@ fn remaining(deadline: Instant) -> Option<Duration> {
         .filter(|d| !d.is_zero())
 }
 
+/// `EINVAL`, as a raw OS error.
+const EINVAL: i32 = 22;
+
+/// A socket-timeout change that failed only because the peer is gone.
+///
+/// macOS answers `setsockopt(SO_RCVTIMEO / SO_SNDTIMEO)` with `EINVAL` on a
+/// socket whose peer has already closed. What the peer sent before closing
+/// (the last output, the close frame and its code) is still there to read,
+/// and the next read or write reports the end by itself, so the failed
+/// timeout change is not an error. Linux never refuses the call this way.
+fn peer_gone_is_ok(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+        other => other,
+    }
+}
+
 /// A socket timeout: `None` blocks; zero (which the socket refuses) becomes
 /// one millisecond.
 fn socket_timeout(timeout: Option<Duration>) -> Option<Duration> {
@@ -203,8 +220,8 @@ pub fn connect(
     let mut sock = UnixStream::connect(socket)
         .map_err(|e| WsError::Broken(format!("connect {}: {e}", socket.display())))?;
     let leftover = upgrade(&mut sock, endpoint, subprotocol, deadline)?;
-    sock.set_read_timeout(None)
-        .and_then(|()| sock.set_write_timeout(None))
+    peer_gone_is_ok(sock.set_read_timeout(None))
+        .and_then(|()| peer_gone_is_ok(sock.set_write_timeout(None)))
         .map_err(|e| WsError::Broken(format!("clear socket timeouts: {e}")))?;
     let config = WebSocketConfig::default()
         .write_buffer_size(0)
@@ -251,7 +268,7 @@ fn upgrade(
          Sec-WebSocket-Protocol: {subprotocol}\r\n\
          \r\n"
     );
-    sock.set_write_timeout(Some(remaining(deadline).ok_or_else(timed_out)?))
+    peer_gone_is_ok(sock.set_write_timeout(Some(remaining(deadline).ok_or_else(timed_out)?)))
         .map_err(|e| WsError::Handshake(format!("set write timeout: {e}")))?;
     sock.write_all(request.as_bytes()).map_err(|e| {
         if is_timeout(&e) {
@@ -272,7 +289,7 @@ fn upgrade(
                 "response head longer than {MAX_RESPONSE_HEAD_BYTES} bytes"
             )));
         }
-        sock.set_read_timeout(Some(remaining(deadline).ok_or_else(timed_out)?))
+        peer_gone_is_ok(sock.set_read_timeout(Some(remaining(deadline).ok_or_else(timed_out)?)))
             .map_err(|e| WsError::Handshake(format!("set read timeout: {e}")))?;
         match sock.read(&mut chunk) {
             Ok(0) => {
@@ -396,8 +413,7 @@ impl fmt::Debug for WsConn {
 impl WsConn {
     /// Bound each read; `None` blocks until data arrives.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
-        self.sock
-            .set_read_timeout(socket_timeout(timeout))
+        peer_gone_is_ok(self.sock.set_read_timeout(socket_timeout(timeout)))
             .map_err(|e| WsError::Broken(format!("set read timeout: {e}")))
     }
 
@@ -412,8 +428,7 @@ impl WsConn {
 
     /// Bound each write; `None` blocks until the peer takes the bytes.
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
-        self.sock
-            .set_write_timeout(socket_timeout(timeout))
+        peer_gone_is_ok(self.sock.set_write_timeout(socket_timeout(timeout)))
             .map_err(|e| WsError::Broken(format!("set write timeout: {e}")))
     }
 
@@ -497,8 +512,7 @@ impl WsConn {
         };
         let write_sock = clone("the writer")?;
         let control_sock = clone("shutdown")?;
-        write_sock
-            .set_write_timeout(socket_timeout(Some(write_stall)))
+        peer_gone_is_ok(write_sock.set_write_timeout(socket_timeout(Some(write_stall))))
             .map_err(|e| WsError::Broken(format!("set write timeout: {e}")))?;
         let shared = Arc::new(Shared {
             ctx: Mutex::new(self.ctx),
@@ -711,8 +725,7 @@ impl WsReader {
     /// Bound each socket read; `None` blocks until data arrives or the
     /// connection is shut down.
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
-        self.sock
-            .set_read_timeout(socket_timeout(timeout))
+        peer_gone_is_ok(self.sock.set_read_timeout(socket_timeout(timeout)))
             .map_err(|e| WsError::Broken(format!("set read timeout: {e}")))
     }
 
@@ -1040,6 +1053,18 @@ pub(crate) mod tests {
             );
             set_mode(&scratch.0, 0o700);
         }
+    }
+
+    #[test]
+    fn a_timeout_change_refused_because_the_peer_is_gone_is_not_an_error() {
+        // What macOS answers on a socket whose peer has closed.
+        assert!(peer_gone_is_ok(Err(io::Error::from_raw_os_error(EINVAL))).is_ok());
+        assert!(peer_gone_is_ok(Ok(())).is_ok());
+        // Any other refusal stays an error, std's own zero-duration one included.
+        let other = io::Error::from_raw_os_error(9);
+        assert!(peer_gone_is_ok(Err(other)).is_err());
+        let zero = io::Error::new(io::ErrorKind::InvalidInput, "zero duration");
+        assert!(peer_gone_is_ok(Err(zero)).is_err());
     }
 
     #[test]
