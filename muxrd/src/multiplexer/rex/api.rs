@@ -38,16 +38,15 @@ pub mod method {
     pub const SERVER_VERSION: &str = "server.version";
     pub const SESSION_LIST: &str = "session.list";
     pub const SESSION_VIEW: &str = "session.view";
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub const SESSION_LIST_BLOCKS: &str = "session.list_blocks";
+    pub const SESSION_OWN_BLOCK: &str = "session.own_block";
+    pub const SESSION_DISOWN_BLOCK: &str = "session.disown_block";
     pub const TERMINAL_SIZE: &str = "com.superlogical.terminal.size";
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub const TERMINAL_MODES: &str = "com.superlogical.terminal.modes";
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub const TERMINAL_PROCESS: &str = "com.superlogical.terminal.process";
+    pub const TERMINAL_FORMAT: &str = "com.superlogical.terminal.format";
+    pub const TERMINAL_BLOB_READ: &str = "com.superlogical.terminal.blob_read";
+    pub const TERMINAL_RESIZE: &str = "com.superlogical.terminal.resize";
     // used by the rex attach/event cards (Phase 2)
     #[allow(dead_code)]
     pub const TERMINAL_PROGRAM_STATUS: &str = "com.superlogical.terminal.program_status";
@@ -878,8 +877,6 @@ pub struct ViewBlock {
 
 /// `session.list_blocks`: every block, detached ones included.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct BlockList {
     #[serde(default, deserialize_with = "null_default")]
     pub blocks: Vec<BlockInfo>,
@@ -887,8 +884,6 @@ pub struct BlockList {
 
 /// One block as `session.list_blocks` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct BlockInfo {
     #[serde(default)]
     pub block_id: Option<String>,
@@ -1038,10 +1033,52 @@ impl std::fmt::Debug for DataConnectResult {
     }
 }
 
+/// `session.attach`: this connection's client id and the session's view.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct AttachResult {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub view: SessionView,
+}
+
+/// The largest page `format` and `blob_read` return, measured as a JSON
+/// string; a larger `max_bytes` is lowered to it.
+pub const MAX_PAGE_BYTES: u64 = 983_040;
+
+/// `com.superlogical.terminal.format`. With `max_bytes` set, `content` may be
+/// only the first part: `id` is then set and the rest is read with
+/// `blob_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct FormatResult {
+    #[serde(default)]
+    pub content: String,
+    /// Set only when more output remains.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// The whole output's length in bytes; sent only with `max_bytes`.
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub eof: Option<bool>,
+}
+
+/// `com.superlogical.terminal.blob_read`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct BlobReadResult {
+    #[serde(default)]
+    pub id: u64,
+    /// Never ends partway through a character.
+    #[serde(default)]
+    pub data: String,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub eof: bool,
+}
+
 /// `com.superlogical.terminal.modes`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct TerminalModes {
     #[serde(default)]
     pub screen: Screen,
@@ -1058,8 +1095,6 @@ impl TerminalModes {
     }
 
     /// Whether the DEC private mode `number` is on.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn is_dec_set(&self, number: u32) -> bool {
         self.modes
             .iter()
@@ -1068,8 +1103,6 @@ impl TerminalModes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct TerminalMode {
     #[serde(default)]
     pub name: String,
@@ -1087,8 +1120,6 @@ pub struct TerminalMode {
 
 /// `com.superlogical.terminal.process`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct TerminalProcess {
     /// `None` while the program runs.
     #[serde(default)]
@@ -1105,8 +1136,6 @@ pub struct TerminalProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct LastExit {
     /// -1 when there is none (a signal ended the program).
     #[serde(default)]

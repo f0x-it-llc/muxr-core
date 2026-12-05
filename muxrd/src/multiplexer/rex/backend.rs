@@ -1,7 +1,8 @@
 //! [`RexBackend`]: the [`MuxBackend`] control surface over one shared Rex
-//! control connection. Attach, agents and events come in later cards; this
-//! one lists, creates and mutates sessions, windows and blocks, and answers
-//! layout.
+//! control connection. Agents and events come in later cards; this one lists,
+//! creates and mutates sessions, windows and blocks, answers layout, and
+//! opens attaches through [`relay`](super::relay), each on a control
+//! connection of its own.
 //!
 //! ## Sessions
 //! A muxr session is a Rex session. Its bare name is the session's uuid (the
@@ -49,6 +50,7 @@
 //! | `new_tab` / `close_tab` / `go_to_tab` / `rename_tab` | `session.new_window` / `close_window` / `focus_window` / `set_window_label` |
 //! | `query_layout` | `session.view`, at the focused terminal's size |
 //! | `backend_version` | `server.version` |
+//! | `open_attach` / `open_attach_with_resume` | one block per attach: [`super::relay`] |
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -61,8 +63,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::multiplexer::types::{
-    ActionAck, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir, ResizeKind, ScrollDir,
-    SplitDirection, UnknownSession,
+    ActionAck, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir, ResizeKind, ResumeTarget,
+    ScrollDir, SplitDirection, UnknownSession,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
@@ -71,9 +73,10 @@ use super::api::{
     SHELL_FLAVOR, ServerVersion, SessionList, SessionView, TerminalSize, TerminalTitle, method,
 };
 use super::control::{ControlClient, DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, RexError};
-use super::layout::{self, DEFAULT_GRID, Grid, TERMINAL_CREATOR};
+use super::layout::{self, DEFAULT_GRID, Grid};
 use super::paths::RexSocket;
 use super::registry::{BlockRegistry, WindowRegistry};
+use super::relay::{self, AttachParams, Tuning};
 
 /// The prefix of a canonical muxr id for a Rex session: `rex:<uuid>`.
 pub const REX_ID_PREFIX: &str = "rex:";
@@ -81,8 +84,6 @@ pub const REX_ID_PREFIX: &str = "rex:";
 const SESSION_PREFIX: &str = "session:";
 /// The error for a session name that is not the uuid of a live session.
 pub const UNKNOWN_SESSION_MSG: &str = "unknown rex session, re-list";
-/// The error `open_attach` answers until the attach card lands.
-pub const ATTACH_UNAVAILABLE_MSG: &str = "rex attach is not available yet";
 /// Where a new or floated floating layer sits: centred, 80% of the window.
 pub const FLOAT_BOUNDS: [f64; 4] = [0.1, 0.1, 0.8, 0.8];
 
@@ -215,11 +216,15 @@ struct Session {
 pub struct RexBackend {
     socket: PathBuf,
     conn: Mutex<Option<Arc<Conn>>>,
-    blocks: BlockRegistry,
-    windows: WindowRegistry,
+    /// Shared with every attach, so a pane or tab id means the same block or
+    /// window on the control surface and in a relay.
+    blocks: Arc<BlockRegistry>,
+    windows: Arc<WindowRegistry>,
     /// Session uuid to label, as of the last `session.list`.
     labels: Mutex<HashMap<String, String>>,
     call_timeout: Duration,
+    /// The bounds and deadlines each attach gets.
+    attach_tuning: Tuning,
 }
 
 impl fmt::Debug for RexBackend {
@@ -249,11 +254,18 @@ impl RexBackend {
         Self {
             socket,
             conn: Mutex::new(None),
-            blocks: BlockRegistry::new(),
-            windows: WindowRegistry::new(),
+            blocks: Arc::new(BlockRegistry::new()),
+            windows: Arc::new(WindowRegistry::new()),
             labels: Mutex::new(HashMap::new()),
             call_timeout: DEFAULT_CALL_TIMEOUT,
+            attach_tuning: Tuning::default(),
         }
+    }
+
+    /// Replace the attach bounds (tests shrink the seed cap).
+    #[cfg(test)]
+    pub(crate) fn set_attach_tuning(&mut self, tuning: Tuning) {
+        self.attach_tuning = tuning;
     }
 
     /// The socket this backend talks to.
@@ -447,15 +459,7 @@ impl RexBackend {
     /// Titles of the terminal blocks that have no label.
     fn fallback_titles(&self, s: &Session, view: &SessionView) -> Op<HashMap<String, String>> {
         let mut titles = HashMap::new();
-        let unlabelled = view
-            .windows
-            .iter()
-            .flat_map(|w| &w.layers)
-            .flat_map(|l| &l.blocks)
-            .filter(|b| b.label.as_deref().is_none_or(str::is_empty))
-            .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
-            .filter_map(|b| b.block_id.as_deref());
-        for block in unlabelled {
+        for block in layout::unlabelled_terminals(view) {
             let payload = api::block_call_payload(&s.id, block, json!({}));
             match self.call(s, method::TERMINAL_TITLE, payload) {
                 Ok(value) => {
@@ -785,12 +789,35 @@ impl MuxBackend for RexBackend {
 
     fn open_attach(
         &self,
-        _session: &str,
-        _rows: u16,
-        _cols: u16,
-        _read_only: bool,
+        session: &str,
+        rows: u16,
+        cols: u16,
+        read_only: bool,
     ) -> Result<DualHandle> {
-        Err(anyhow!(ATTACH_UNAVAILABLE_MSG))
+        self.open_attach_with_resume(session, rows, cols, read_only, &ResumeTarget::default())
+    }
+
+    fn open_attach_with_resume(
+        &self,
+        session: &str,
+        rows: u16,
+        cols: u16,
+        read_only: bool,
+        resume: &ResumeTarget,
+    ) -> Result<DualHandle> {
+        let session_id = into_result(session_id_of(session))?;
+        relay::open_attach(AttachParams {
+            socket: &self.socket,
+            bare: session,
+            session_id,
+            rows,
+            cols,
+            read_only,
+            resume,
+            blocks: Arc::clone(&self.blocks),
+            windows: Arc::clone(&self.windows),
+            tuning: self.attach_tuning,
+        })
     }
 
     fn session_display_name(&self, bare: &str) -> Option<String> {
@@ -1452,10 +1479,13 @@ mod tests {
             .unwrap();
         assert!(!ack.ok);
         assert!(!fake.methods().contains(&"session.resize_pane".to_owned()));
-        let Err(err) = backend.open_attach(B, 24, 80, false) else {
-            panic!("rex attach must not open yet");
+        // A name that is not a session uuid is refused before any call.
+        let before = fake.calls().len();
+        let Err(err) = backend.open_attach("work", 24, 80, false) else {
+            panic!("an attach to a label must not open");
         };
-        assert_eq!(err.to_string(), ATTACH_UNAVAILABLE_MSG);
+        assert!(UnknownSession::in_chain(&err), "{err:#}");
+        assert_eq!(fake.calls().len(), before);
         assert!(backend.supports_split_direction());
         drop(backend);
         fake.join();

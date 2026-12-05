@@ -288,6 +288,45 @@ pub fn focused_block(view: &SessionView) -> Option<&str> {
     find_window(view, active)?.focused_block_id.as_deref()
 }
 
+/// Terminal blocks without a label, whose terminal title names them in a
+/// layout instead.
+pub fn unlabelled_terminals(view: &SessionView) -> Vec<&str> {
+    view.windows
+        .iter()
+        .flat_map(|w| &w.layers)
+        .flat_map(|l| &l.blocks)
+        .filter(|b| b.label.as_deref().is_none_or(str::is_empty))
+        .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+        .filter_map(|b| b.block_id.as_deref())
+        .collect()
+}
+
+/// Whether `block_id` is a terminal block placed in `window`.
+pub fn is_terminal_in(window: &Window, block_id: &str) -> bool {
+    window.layers.iter().flat_map(|l| &l.blocks).any(|b| {
+        b.block_id.as_deref() == Some(block_id)
+            && b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+    })
+}
+
+/// The terminal an attach to `window` shows: its focused block when that is a
+/// terminal, else its first terminal block, back to front and in layout
+/// order. `None` when the window holds no terminal.
+pub fn terminal_target(window: &Window) -> Option<&str> {
+    window
+        .focused_block_id
+        .as_deref()
+        .filter(|id| is_terminal_in(window, id))
+        .or_else(|| {
+            window
+                .layers
+                .iter()
+                .flat_map(|l| &l.blocks)
+                .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+                .find_map(|b| b.block_id.as_deref())
+        })
+}
+
 /// The block a floating block docks beside when it returns to the layout:
 /// the window's focused block when it is in the tiled layer, else the tiled
 /// zoomed block, else the tiled layer's first block. `None` when the tiled

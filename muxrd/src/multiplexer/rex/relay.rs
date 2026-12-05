@@ -1,0 +1,3487 @@
+//! The Rex attach relay: one terminal block of one session as a
+//! [`DualHandle`], seeded from `format`, forwarded from the block's data
+//! connection, and driven through the attach's own control connection.
+//!
+//! ## One control connection per attach
+//! [`open_attach`] opens a control connection of its own and attaches it to
+//! the session (`session.attach`), so the block ownership it takes, the data
+//! stream it opens and the order of its `write`s belong to this client alone.
+//! Rex allows one data connection per client and block, which is one more
+//! reason two attaches never share a connection.
+//!
+//! ## The attach sequence
+//! 1. Pick the block ([`select_target`]): the resume hint's pane when it is a
+//!    terminal in the hinted tab, else the hinted tab's terminal, else the
+//!    active window's; in a window, its focused block when that is a terminal,
+//!    else its first terminal. None is the attach error [`NO_TERMINAL_MSG`].
+//! 2. Read-write only: `session.own_block` (`take`), then terminal `resize`
+//!    to the client's size.
+//! 3. `data.connect` and the data connection, read until the snapshot is
+//!    behind (the first `resize` message).
+//! 4. Seed: `format` as VT with every extra, bounded by [`Tuning::seed_cap`]
+//!    ([`build_seed`]). The client gets [`SEED_RESET`] and the seed as
+//!    `Render`s before any forwarded byte. Stream bytes that arrived before
+//!    the `format` reply are dropped (they are in the seed); later ones are
+//!    forwarded. The residual race is accepted (plan D4/R1).
+//!
+//! ## The bounded seed
+//! Measured on Rex 1.0.1: `format` VT puts the mode extras (`ESC [ ? n h`)
+//! first, then the screen and scrollback one line per `\r\n`, then every other
+//! extra (scrolling region, keyboard modes, cursor, style, charsets) last. A
+//! seed within the cap is sent whole. A larger one keeps the leading mode
+//! extras, skips to a line boundary, and sends the tail: the visible screen,
+//! as much scrollback as fits, and the trailing extras.
+//!
+//! ## Forwarding ([`RexReceiver`])
+//! Program output becomes `Render`. A `resize` message updates the attach's
+//! known size, which draws the layout and is a read-only attach's only size
+//! source. A `child_exited` ends the stream with the `pane-exited` exit once
+//! `process` confirms it; a close with status 4000 does too. Status 1001 (or
+//! a dropped socket) gets one `resume` with the exact byte count, then a fresh
+//! ticket; 1013 gets a fresh ticket and a fresh seed. A lost control
+//! connection ends the stream as a session exit. The receiver wakes at least
+//! every 250 ms so the relay can observe its stop flag.
+//!
+//! ## Input and size ([`RexSender`])
+//! Text goes to terminal `write` (UTF-8 only: other bytes are refused with a
+//! rate-limited warning), in chunks of at most 64 KiB, wrapped in bracketed
+//! paste when the program asked for it. A wheel event becomes an SGR (or
+//! printable legacy) mouse report only while the program has mouse reporting
+//! on; otherwise it is dropped and the client scrolls its own seeded
+//! scrollback. `block.event` is never used for keys or the mouse (plan R6).
+//! Writes and resizes go through a bounded outbox drained by one worker
+//! thread, so a slow or dead Rex never blocks the relay's inbound loop: a send
+//! waits for outbox room only until [`Tuning::input_wait`].
+//!
+//! ## Focus and re-point
+//! `focus_pane` and `go_to_tab` check the id against the session; read-write
+//! also calls `session.focus_block` / `session.focus_window` so desktop
+//! clients follow. The stream is then re-pointed: the old block disowned
+//! (read-write), its data connection closed with status 1000, and steps 2-4
+//! run for the new block, which reaches the client as a fresh reset and seed
+//! and never as the stream's exit. A read-only attach re-points without
+//! touching Rex focus.
+//!
+//! ## Read-only (plan D6)
+//! No `own_block`, `resize`, `write`, focus, zoom or layout change. Input and
+//! wheel are dropped, a resize is accepted without a call, a zoom is refused.
+//!
+//! ## Teardown
+//! `send_client_exited`, or dropping the last half, disowns the block
+//! (read-write), lets the receiver close the data connection with status 1000
+//! and closes the control connection. It runs once and its one call has a
+//! sub-second deadline. A relay-ended attach raises
+//! [`MuxSender::relay_teardown_flag`] first, so its stream end is never
+//! classified as a pane exit.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::multiplexer::types::{
+    FullscreenHint, LayoutSnapshot, MuxEvent, MuxMouseKind, MuxServerMsg, PaneRef, ResumeTarget,
+    ResumedView, UnknownSession,
+};
+use crate::multiplexer::{DualHandle, MuxReceiver, MuxSender, PANE_EXITED_REASON};
+
+use super::api::{
+    self, AttachResult, BlobReadResult, BlockList, ErrorCode, FormatResult, MAX_PAGE_BYTES,
+    SessionView, TerminalModes, TerminalProcess, TerminalTitle, method,
+};
+use super::backend::UNKNOWN_SESSION_MSG;
+use super::control::{ControlClient, DEFAULT_CONNECT_TIMEOUT, RexError};
+use super::layout::{self, Grid};
+use super::registry::{BlockRegistry, WindowRegistry};
+use super::stream::{
+    self, Chunk, CloseReason, DataConnection, HANDSHAKE_TIMEOUT, RexStreamMsg, StreamResize,
+};
+
+/// The seed's default bound: a larger `format` output is cut to its tail.
+pub const SEED_CAP: usize = 2 * 1024 * 1024;
+/// What the client gets before every seed: reset the terminal, clear its
+/// scrollback and screen, home the cursor.
+pub const SEED_RESET: &[u8] = b"\x1bc\x1b[3J\x1b[H\x1b[2J";
+/// The attach error when the chosen window has no terminal block.
+pub const NO_TERMINAL_MSG: &str = "no terminal pane";
+/// The error a read-only attach answers a layout change with.
+pub const READ_ONLY_REFUSAL: &str = "read-only attach cannot change the rex layout";
+/// The exit reason when the attached session is gone.
+pub const SESSION_CLOSED_REASON: &str = "rex session closed";
+/// The exit reason when the attach's control connection is gone.
+pub const CONTROL_LOST_REASON: &str = "rex connection lost";
+
+/// The largest `Render` a seed is cut into.
+const SEED_CHUNK: usize = 64 * 1024;
+/// The largest `write` sent at once.
+const WRITE_CHUNK: usize = 64 * 1024;
+/// The longest the receiver goes without returning to the relay.
+const WAKE: Duration = Duration::from_millis(250);
+/// One wait on the data connection or the command channel.
+const POLL: Duration = Duration::from_millis(50);
+/// The deadline of teardown's one call.
+const TEARDOWN_CALL_TIMEOUT: Duration = Duration::from_millis(750);
+/// How long a re-point waits for the receiver to close the old stream.
+const REPOINT_CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// How long stream bytes that arrived before the `format` reply are read
+/// off and dropped, at most.
+const DRAIN_WINDOW: Duration = Duration::from_millis(25);
+/// The read timeout of one drain read: only what is already buffered.
+const DRAIN_READ: Duration = Duration::from_millis(1);
+/// How often a refused-input warning may repeat.
+const WARN_EVERY: Duration = Duration::from_secs(30);
+/// Longest parameter string kept for one `ESC [ ? ... h|l` sequence.
+const MODE_PARAMS_MAX: usize = 32;
+/// Bracketed-paste delimiters.
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+// ─── Tuning ──────────────────────────────────────────────────────────────────
+
+/// The attach's bounds and deadlines; tests shrink them.
+#[derive(Debug, Clone, Copy)]
+pub struct Tuning {
+    /// The most seed bytes sent (plus [`SEED_RESET`]).
+    pub seed_cap: usize,
+    /// The deadline of one control call.
+    pub call_timeout: Duration,
+    /// How long a write or resize waits for outbox room.
+    pub input_wait: Duration,
+    /// Bytes of writes queued for the worker before a send waits.
+    pub outbox_cap: usize,
+    /// How long the data connection may take to get past its snapshot.
+    pub live_timeout: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            seed_cap: SEED_CAP,
+            call_timeout: Duration::from_secs(5),
+            input_wait: Duration::from_millis(500),
+            outbox_cap: 1024 * 1024,
+            live_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn decode<T: DeserializeOwned>(value: Value, what: &str) -> Result<T> {
+    serde_json::from_value(value)
+        .map_err(|e| anyhow::Error::new(RexError::Protocol(format!("undecodable {what}: {e}"))))
+}
+
+/// At most one message per [`WARN_EVERY`].
+#[derive(Debug, Default)]
+struct RateLimit {
+    last: Mutex<Option<Instant>>,
+    suppressed: AtomicU64,
+}
+
+impl RateLimit {
+    /// `Some(suppressed since the last one)` when a message may go out now.
+    fn allow(&self) -> Option<u64> {
+        let mut last = lock(&self.last);
+        if last.is_some_and(|t| t.elapsed() < WARN_EVERY) {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        *last = Some(Instant::now());
+        Some(self.suppressed.swap(0, Ordering::Relaxed))
+    }
+}
+
+// ─── Terminal modes ──────────────────────────────────────────────────────────
+
+/// The DEC private modes the program switched on, as `modes` reported at
+/// seed time and as later seen in its output. Written by the receiver (and a
+/// seed), read by the sender.
+#[derive(Debug, Default)]
+struct ModeState {
+    mouse_normal: AtomicBool,
+    mouse_button: AtomicBool,
+    mouse_motion: AtomicBool,
+    sgr_mouse: AtomicBool,
+    bracketed_paste: AtomicBool,
+}
+
+/// The modes [`ModeState`] tracks.
+const TRACKED_MODES: [u32; 5] = [1000, 1002, 1003, 1006, 2004];
+
+impl ModeState {
+    /// Any mouse-reporting mode (1000, 1002 or 1003) is on.
+    fn mouse_any(&self) -> bool {
+        self.mouse_normal.load(Ordering::Relaxed)
+            || self.mouse_button.load(Ordering::Relaxed)
+            || self.mouse_motion.load(Ordering::Relaxed)
+    }
+
+    fn sgr_mouse(&self) -> bool {
+        self.sgr_mouse.load(Ordering::Relaxed)
+    }
+
+    fn bracketed_paste(&self) -> bool {
+        self.bracketed_paste.load(Ordering::Relaxed)
+    }
+
+    fn apply(&self, mode: u32, on: bool) {
+        let flag = match mode {
+            1000 => &self.mouse_normal,
+            1002 => &self.mouse_button,
+            1003 => &self.mouse_motion,
+            1006 => &self.sgr_mouse,
+            2004 => &self.bracketed_paste,
+            _ => return,
+        };
+        flag.store(on, Ordering::Relaxed);
+    }
+
+    /// Every tracked mode off, as after a terminal reset.
+    fn reset(&self) {
+        for mode in TRACKED_MODES {
+            self.apply(mode, false);
+        }
+    }
+
+    /// The tracked modes as `modes` reports them.
+    fn set_from(&self, modes: &TerminalModes) {
+        for mode in TRACKED_MODES {
+            self.apply(mode, modes.is_dec_set(mode));
+        }
+    }
+}
+
+/// Incremental scanner for `ESC [ ? <n>[;<n>...] h|l`; a sequence split
+/// between two chunks is still recognised.
+#[derive(Debug, Default)]
+struct DecModeScanner {
+    state: ScanState,
+    params: Vec<u8>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Private,
+}
+
+impl DecModeScanner {
+    fn feed(&mut self, bytes: &[u8], modes: &ModeState) {
+        for &b in bytes {
+            self.state = match (self.state, b) {
+                (_, 0x1b) => ScanState::Escape,
+                (ScanState::Ground, _) => ScanState::Ground,
+                (ScanState::Escape, b'[') => ScanState::Csi,
+                (ScanState::Csi, b'?') => {
+                    self.params.clear();
+                    ScanState::Private
+                }
+                (ScanState::Private, b'0'..=b'9' | b';') if self.params.len() < MODE_PARAMS_MAX => {
+                    self.params.push(b);
+                    ScanState::Private
+                }
+                (ScanState::Private, b'h' | b'l') => {
+                    for param in self.params.split(|&p| p == b';') {
+                        if let Some(mode) = std::str::from_utf8(param)
+                            .ok()
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            modes.apply(mode, b == b'h');
+                        }
+                    }
+                    ScanState::Ground
+                }
+                _ => ScanState::Ground,
+            };
+        }
+    }
+}
+
+/// Text input, wrapped in bracketed-paste delimiters when the program asked
+/// for bracketed paste and the text looks pasted (a newline, or more than one
+/// character) and holds no control character but newlines and tabs.
+///
+/// One line whose only newline ends it is a typed command line and is sent
+/// as is: wrapped, a shell such as bash (which turns bracketed paste on)
+/// would insert it without running it.
+fn input_payload(text: &str, bracketed_paste: bool) -> String {
+    let typed_line = text
+        .strip_suffix('\n')
+        .is_some_and(|line| !line.contains('\n'));
+    let looks_pasted = text.contains('\n') || text.chars().nth(1).is_some();
+    let plain = !text
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t');
+    if bracketed_paste && looks_pasted && plain && !typed_line {
+        format!("{PASTE_START}{text}{PASTE_END}")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A wheel report at zero-based (`col`, `row`): SGR (one-based) when the
+/// program turned SGR encoding on, else the legacy `ESC [ M` form while every
+/// byte of it stays printable ASCII (Rex takes text only).
+fn encode_wheel(kind: MuxMouseKind, col: u16, row: u16, sgr: bool) -> Option<String> {
+    let button: u32 = match kind {
+        MuxMouseKind::WheelUp => 64,
+        MuxMouseKind::WheelDown => 65,
+    };
+    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
+    if sgr {
+        return Some(format!("\x1b[<{button};{x};{y}M"));
+    }
+    let byte = |v: u32| char::from_u32(v + 32).filter(|c| c.is_ascii() && !c.is_control());
+    Some(format!("\x1b[M{}{}{}", byte(button)?, byte(x)?, byte(y)?))
+}
+
+/// Split `text` into pieces of at most `max` bytes, on character boundaries.
+fn utf8_chunks(text: &str, max: usize) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(max);
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            // `max` is smaller than one character: take the character.
+            cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
+        }
+        out.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    out
+}
+
+// ─── Target selection ────────────────────────────────────────────────────────
+
+/// The block an attach shows, and the window holding it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub block: String,
+    pub window: String,
+}
+
+/// Choose the block to attach in `view` of `session_id` (see the module docs).
+///
+/// The pane hint is honoured only with a tab hint it sits in, as
+/// [`ResumeTarget`] specifies; ids that name another session's pane or tab
+/// are ignored. A stale hint falls through, it never fails the attach.
+pub fn select_target(
+    view: &SessionView,
+    session_id: &str,
+    resume: &ResumeTarget,
+    blocks: &BlockRegistry,
+    windows: &WindowRegistry,
+) -> Result<Target> {
+    let target = |window: &api::Window, block: &str| Target {
+        block: block.to_owned(),
+        window: window.window_id.clone().unwrap_or_default(),
+    };
+    let hinted = resume
+        .tab_id
+        .and_then(|tab| windows.lookup(tab))
+        .filter(|(_, session)| session == session_id)
+        .and_then(|(window, _)| layout::find_window(view, &window));
+    if let Some(window) = hinted {
+        if let Some((block, _)) = resume
+            .pane_id
+            .and_then(|pane| blocks.lookup(pane))
+            .filter(|(_, session)| session == session_id)
+            .filter(|(block, _)| layout::is_terminal_in(window, block))
+        {
+            return Ok(target(window, &block));
+        }
+        if let Some(block) = layout::terminal_target(window) {
+            return Ok(target(window, block));
+        }
+    }
+    let active = view
+        .active_window_id
+        .as_deref()
+        .and_then(|id| layout::find_window(view, id))
+        .or_else(|| view.windows.first());
+    if let Some(window) = active
+        && let Some(block) = layout::terminal_target(window)
+    {
+        return Ok(target(window, block));
+    }
+    bail!(NO_TERMINAL_MSG)
+}
+
+// ─── The seed ────────────────────────────────────────────────────────────────
+
+/// The leading run of mode settings (`ESC [ ? n h|l`, `ESC [ n h|l`) at the
+/// start of a VT `format` output: its mode extras.
+fn mode_prefix(content: &[u8]) -> &[u8] {
+    let mut end = 0;
+    loop {
+        let rest = &content[end..];
+        let Some(body) = rest.strip_prefix(b"\x1b[") else {
+            break;
+        };
+        let body = body.strip_prefix(b"?").unwrap_or(body);
+        let digits = body
+            .iter()
+            .take_while(|b| b.is_ascii_digit() || **b == b';')
+            .count();
+        match body.get(digits) {
+            Some(b'h' | b'l') if digits > 0 => end += rest.len() - body.len() + digits + 1,
+            _ => break,
+        }
+    }
+    &content[..end]
+}
+
+/// `tail` from its first line start: the bytes after its first `\r\n`, or
+/// all of it when it holds none.
+fn from_line_start(tail: &[u8]) -> &[u8] {
+    match tail.windows(2).position(|w| w == b"\r\n") {
+        Some(pos) => &tail[pos + 2..],
+        None => tail,
+    }
+}
+
+/// A whole output cut to `cap`: its mode prefix, then its tail from a line
+/// start.
+fn bound_in_memory(output: &[u8], cap: usize) -> Vec<u8> {
+    if output.len() <= cap {
+        return output.to_vec();
+    }
+    let prefix = mode_prefix(output);
+    let budget = cap.saturating_sub(prefix.len());
+    let tail = from_line_start(&output[output.len() - budget..]);
+    let mut seed = Vec::with_capacity(prefix.len() + tail.len());
+    seed.extend_from_slice(prefix);
+    seed.extend_from_slice(tail);
+    seed
+}
+
+/// The arguments of the seeding `format`: VT with every extra that restores
+/// the terminal's state.
+fn format_args(max_bytes: u64) -> Value {
+    json!({
+        "format": "vt",
+        "extra_cursor": true,
+        "extra_modes": true,
+        "extra_style": true,
+        "extra_scrolling_region": true,
+        "extra_charsets": true,
+        "extra_keyboard": true,
+        "extra_kitty_keyboard": true,
+        "max_bytes": max_bytes,
+    })
+}
+
+/// A block call: the [`ControlClient`] call a seed and a layout make.
+trait BlockCalls {
+    fn block_call(&self, method: &str, args: Value) -> Result<Value, RexError>;
+}
+
+/// Read `block`'s seed: the `format` output within `cap` (see the module
+/// docs). Pages through `blob_read`.
+fn build_seed(calls: &dyn BlockCalls, cap: usize) -> Result<Vec<u8>> {
+    let first: FormatResult = decode(
+        calls.block_call(method::TERMINAL_FORMAT, format_args(MAX_PAGE_BYTES))?,
+        method::TERMINAL_FORMAT,
+    )?;
+    let content = first.content.into_bytes();
+    let Some(id) = first.id else {
+        return Ok(bound_in_memory(&content, cap));
+    };
+    let total = first
+        .total
+        .and_then(|t| usize::try_from(t).ok())
+        .unwrap_or(usize::MAX);
+    // Read `from` .. the end; never more than `limit` bytes.
+    let read_from = |from: usize, limit: usize| -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut offset = from;
+        loop {
+            let args = json!({"id": id, "offset": offset, "max_bytes": MAX_PAGE_BYTES});
+            let page: BlobReadResult = decode(
+                calls.block_call(method::TERMINAL_BLOB_READ, args)?,
+                method::TERMINAL_BLOB_READ,
+            )?;
+            offset += page.data.len();
+            out.extend_from_slice(page.data.as_bytes());
+            if page.eof || page.data.is_empty() || out.len() > limit {
+                return Ok(out);
+            }
+        }
+    };
+    if total <= cap {
+        let mut all = content;
+        let rest = read_from(all.len(), cap)?;
+        all.extend(rest);
+        return Ok(bound_in_memory(&all, cap));
+    }
+    let prefix = mode_prefix(&content).to_vec();
+    let budget = cap.saturating_sub(prefix.len());
+    let start = total.saturating_sub(budget);
+    let mut tail = if start < content.len() {
+        content[start..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let rest = read_from(start.max(content.len()), budget)?;
+    tail.extend(rest);
+    let tail = from_line_start(&tail);
+    // A total that grew between the reads can overshoot: keep the newest.
+    let tail = &tail[tail.len().saturating_sub(budget)..];
+    let mut seed = prefix;
+    seed.extend_from_slice(tail);
+    Ok(seed)
+}
+
+/// The seed as `Render`s: [`SEED_RESET`] first, at most [`SEED_CHUNK`] each.
+fn seed_messages(seed: &[u8]) -> Vec<MuxServerMsg> {
+    let mut all = Vec::with_capacity(SEED_RESET.len() + seed.len());
+    all.extend_from_slice(SEED_RESET);
+    all.extend_from_slice(seed);
+    all.chunks(SEED_CHUNK)
+        .map(|c| MuxServerMsg::Render(c.to_vec()))
+        .collect()
+}
+
+// ─── The outbox ──────────────────────────────────────────────────────────────
+
+/// A call the worker makes for the sender.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op {
+    Write { block: String, data: String },
+    Resize { block: String, cols: u16, rows: u16 },
+}
+
+impl Op {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Write { data, .. } => data.len(),
+            Self::Resize { .. } => 16,
+        }
+    }
+}
+
+#[derive(Default)]
+struct OutboxState {
+    ops: VecDeque<Op>,
+    bytes: usize,
+    closed: bool,
+}
+
+/// Writes and resizes waiting for the worker, bounded in bytes.
+struct Outbox {
+    state: Mutex<OutboxState>,
+    changed: Condvar,
+    cap: usize,
+}
+
+impl Outbox {
+    fn new(cap: usize) -> Self {
+        Self {
+            state: Mutex::new(OutboxState::default()),
+            changed: Condvar::new(),
+            cap,
+        }
+    }
+
+    /// Queue `op`, waiting for room until `deadline`.
+    fn push(&self, op: Op, deadline: Instant) -> Result<()> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                bail!("the rex attach is closed");
+            }
+            if state.bytes == 0 || state.bytes + op.bytes() <= self.cap {
+                state.bytes += op.bytes();
+                state.ops.push_back(op);
+                self.changed.notify_all();
+                return Ok(());
+            }
+            let Some(wait) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                bail!("rex input queue is full: the server is not answering");
+            };
+            state = self
+                .changed
+                .wait_timeout(state, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// The next op, waiting for one; `None` once closed. Adjacent writes to
+    /// one block are joined up to [`WRITE_CHUNK`]; of adjacent resizes of one
+    /// block only the last is kept.
+    fn pop(&self) -> Option<Op> {
+        let mut state = lock(&self.state);
+        loop {
+            if state.closed {
+                return None;
+            }
+            if let Some(mut op) = state.ops.pop_front() {
+                state.bytes -= op.bytes();
+                loop {
+                    let joined = match (&mut op, state.ops.front()) {
+                        (Op::Write { block, data }, Some(Op::Write { block: b, data: d }))
+                            if b == block && data.len() + d.len() <= WRITE_CHUNK =>
+                        {
+                            data.push_str(d);
+                            true
+                        }
+                        (Op::Resize { block, .. }, Some(next @ Op::Resize { block: b, .. }))
+                            if b == block =>
+                        {
+                            op = next.clone();
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !joined {
+                        break;
+                    }
+                    if let Some(next) = state.ops.pop_front() {
+                        state.bytes -= next.bytes();
+                    }
+                }
+                self.changed.notify_all();
+                return Some(op);
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// No more ops: drop what is queued and wake every waiter.
+    fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        state.ops.clear();
+        state.bytes = 0;
+        self.changed.notify_all();
+    }
+}
+
+/// Drain the outbox until it closes or the attach is gone.
+fn worker_loop(outbox: &Outbox, core: &Weak<Core>, session_id: &str) {
+    let failures = RateLimit::default();
+    while let Some(op) = outbox.pop() {
+        // Take what the call needs, then let go of the attach, so a call
+        // never keeps it alive.
+        let Some((client, timeout)) = core
+            .upgrade()
+            .and_then(|c| c.client().ok().map(|cl| (cl, c.tuning.call_timeout)))
+        else {
+            break;
+        };
+        let (method, payload) = match &op {
+            Op::Write { block, data } => (
+                method::TERMINAL_WRITE,
+                api::block_call_payload(session_id, block, json!({ "data": data })),
+            ),
+            Op::Resize { block, cols, rows } => (
+                method::TERMINAL_RESIZE,
+                api::block_call_payload(
+                    session_id,
+                    block,
+                    json!({ "columns": cols, "rows": rows }),
+                ),
+            ),
+        };
+        match client.call_timeout(method, payload, timeout) {
+            Ok(_) => {}
+            Err(RexError::Disconnected(why)) => {
+                log::debug!("rex attach: input stopped, the connection is gone: {why}");
+                outbox.close();
+                break;
+            }
+            Err(e) => {
+                if let Some(more) = failures.allow() {
+                    log::warn!("rex attach: {method} failed: {e} ({more} more since the last)");
+                }
+            }
+        }
+    }
+}
+
+// ─── The shared attach ───────────────────────────────────────────────────────
+
+/// What the attach shows now.
+#[derive(Debug, Clone)]
+struct AttachView {
+    block: String,
+    window: String,
+    /// The terminal's size from the stream's last `resize`, `(cols, rows)`.
+    size: Option<(u32, u32)>,
+    /// The client's size, `(rows, cols)`.
+    requested: (u16, u16),
+}
+
+/// From the sender to the receiver: the stream a re-point swaps in.
+enum StreamCmd {
+    /// Close the current stream with status 1000, then acknowledge.
+    Close { ack: mpsc::SyncSender<()> },
+    /// Forward this stream from now on, after its seed.
+    Adopt {
+        stream: Box<LiveStream>,
+        seed: Vec<u8>,
+    },
+    /// The re-point failed: end the stream.
+    Failed { why: String },
+}
+
+/// The state both halves share.
+struct Core {
+    socket: PathBuf,
+    session_id: String,
+    bare: String,
+    read_only: bool,
+    tuning: Tuning,
+    /// Taken by teardown.
+    client: Mutex<Option<Arc<ControlClient>>>,
+    blocks: Arc<BlockRegistry>,
+    windows: Arc<WindowRegistry>,
+    view: Mutex<AttachView>,
+    modes: ModeState,
+    /// Raised by the relay when it ends the attach.
+    relay_ending: Arc<AtomicBool>,
+    torn_down: AtomicBool,
+    /// The receiver is done; a re-point has nothing to swap into.
+    stream_ended: AtomicBool,
+    cmds: mpsc::Sender<StreamCmd>,
+    outbox: Arc<Outbox>,
+    /// Serialises re-points.
+    repoint: Mutex<()>,
+    dropped_mouse: AtomicU64,
+    refused_input: RateLimit,
+}
+
+/// How a probe found the attached block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// The block still runs.
+    Alive,
+    /// The block is gone or its program exited.
+    PaneGone,
+    /// The session is gone.
+    SessionGone,
+    /// The control connection is gone.
+    ControlLost,
+}
+
+impl Probe {
+    /// The exit reason for an ended stream, `None` for a block still alive.
+    fn exit_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Alive => None,
+            Self::PaneGone => Some(PANE_EXITED_REASON),
+            Self::SessionGone => Some(SESSION_CLOSED_REASON),
+            Self::ControlLost => Some(CONTROL_LOST_REASON),
+        }
+    }
+}
+
+/// A probe's reading of a failed call.
+fn probe_error(e: &RexError) -> Option<Probe> {
+    match e {
+        RexError::Disconnected(_) => Some(Probe::ControlLost),
+        RexError::Server {
+            code: ErrorCode::SessionNotFound,
+            ..
+        } => Some(Probe::SessionGone),
+        _ => None,
+    }
+}
+
+struct CoreCalls<'a> {
+    core: &'a Core,
+    client: &'a ControlClient,
+    block: &'a str,
+}
+
+impl BlockCalls for CoreCalls<'_> {
+    fn block_call(&self, method: &str, args: Value) -> Result<Value, RexError> {
+        self.client.call_timeout(
+            method,
+            api::block_call_payload(&self.core.session_id, self.block, args),
+            self.core.tuning.call_timeout,
+        )
+    }
+}
+
+impl Core {
+    fn client(&self) -> Result<Arc<ControlClient>> {
+        lock(&self.client)
+            .clone()
+            .ok_or_else(|| anyhow!("the rex attach is closed"))
+    }
+
+    fn control_alive(&self) -> bool {
+        lock(&self.client).as_ref().is_some_and(|c| c.is_alive())
+    }
+
+    /// The relay or a teardown ended the attach.
+    fn ending(&self) -> bool {
+        self.relay_ending.load(Ordering::SeqCst) || self.torn_down.load(Ordering::SeqCst)
+    }
+
+    fn call(&self, client: &ControlClient, method: &str, payload: Value) -> Result<Value> {
+        client
+            .call_timeout(method, payload, self.tuning.call_timeout)
+            .map_err(anyhow::Error::new)
+    }
+
+    fn current(&self) -> AttachView {
+        lock(&self.view).clone()
+    }
+
+    fn set_size(&self, r: &StreamResize) {
+        if r.cols > 0 && r.rows > 0 {
+            lock(&self.view).size = Some((r.cols, r.rows));
+        }
+    }
+
+    /// The grid a layout is drawn on: the terminal's size, else the
+    /// client's.
+    fn grid(&self) -> Grid {
+        let view = self.current();
+        let (cols, rows) = view
+            .size
+            .unwrap_or((u32::from(view.requested.1), u32::from(view.requested.0)));
+        Grid { cols, rows }
+    }
+
+    fn read_view(&self, client: &ControlClient) -> Result<SessionView> {
+        let value = self.call(
+            client,
+            method::SESSION_VIEW,
+            api::session_payload(&self.session_id),
+        )?;
+        decode(value, method::SESSION_VIEW)
+    }
+
+    /// The block a pane id names, if it is one of this session's.
+    fn block_of(&self, pane: PaneRef) -> Result<String> {
+        if pane.is_plugin {
+            bail!("pane {} is not a terminal", pane.id);
+        }
+        match self.blocks.lookup(pane.id) {
+            None => bail!("unknown pane {}; re-read the layout", pane.id),
+            Some((_, session)) if session != self.session_id => {
+                bail!("pane {} is not in this session", pane.id)
+            }
+            Some((block, _)) => Ok(block),
+        }
+    }
+
+    /// The window a tab id names, if it is one of this session's.
+    fn window_of(&self, tab: u64) -> Result<String> {
+        match self.windows.lookup(tab) {
+            None => bail!("unknown tab {tab}; re-read the layout"),
+            Some((_, session)) if session != self.session_id => {
+                bail!("tab {tab} is not in this session")
+            }
+            Some((window, _)) => Ok(window),
+        }
+    }
+
+    /// The seed modes: reset, then what the seed sets, then what `modes`
+    /// reports.
+    fn seed_modes(&self, calls: &dyn BlockCalls, seed: &[u8]) {
+        self.modes.reset();
+        DecModeScanner::default().feed(seed, &self.modes);
+        match calls
+            .block_call(method::TERMINAL_MODES, json!({}))
+            .map_err(anyhow::Error::new)
+            .and_then(|v| decode::<TerminalModes>(v, method::TERMINAL_MODES))
+        {
+            Ok(modes) => self.modes.set_from(&modes),
+            Err(e) => log::debug!("rex attach: modes unread ({e:#}); keeping the seed's"),
+        }
+    }
+
+    /// Attach steps 2-4 for `block` (see the module docs): own and size it
+    /// when `take` on a read-write attach, open its stream past the
+    /// snapshot, seed, and drop what arrived before the seed.
+    fn open_stream(&self, block: &str, take: bool) -> Result<(LiveStream, Vec<u8>)> {
+        let client = self.client()?;
+        if take && !self.read_only {
+            let own = json!({"session_id": self.session_id, "block_ids": [block], "mode": "take"});
+            if let Err(e) = self.call(&client, method::SESSION_OWN_BLOCK, own) {
+                log::warn!("rex attach [{}]: own_block failed: {e:#}", self.bare);
+            }
+            let (rows, cols) = self.current().requested;
+            let args = json!({"columns": cols, "rows": rows});
+            let payload = api::block_call_payload(&self.session_id, block, args);
+            if let Err(e) = self.call(&client, method::TERMINAL_RESIZE, payload) {
+                log::warn!("rex attach [{}]: resize failed: {e:#}", self.bare);
+            }
+        }
+        let ticket =
+            stream::request_ticket(&client, &self.session_id, block, self.tuning.call_timeout)?;
+        let mut conn = DataConnection::open(&self.socket, &ticket, HANDSHAKE_TIMEOUT)?;
+        let mut events = VecDeque::new();
+        let deadline = Instant::now() + self.tuning.live_timeout;
+        loop {
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow!("rex terminal stream did not start in time"))?;
+            match conn.recv(left)? {
+                Chunk::Message(RexStreamMsg::Resize(r)) => {
+                    self.set_size(&r);
+                    break;
+                }
+                Chunk::Message(other) => events.push_back(other),
+                Chunk::Bytes(_) | Chunk::Idle => {}
+                Chunk::Closed(reason) => {
+                    bail!("rex data connection closed before its stream began: {reason:?}")
+                }
+            }
+        }
+        let calls = CoreCalls {
+            core: self,
+            client: &client,
+            block,
+        };
+        let seed = build_seed(&calls, self.tuning.seed_cap)?;
+        self.seed_modes(&calls, &seed);
+        // What is already buffered arrived before the seed: drop it.
+        let drain_end = Instant::now() + DRAIN_WINDOW;
+        let mut dropped = 0usize;
+        while Instant::now() < drain_end {
+            match conn.recv(DRAIN_READ)? {
+                Chunk::Bytes(b) => dropped += b.len(),
+                Chunk::Message(RexStreamMsg::Resize(r)) => self.set_size(&r),
+                Chunk::Message(other) => events.push_back(other),
+                Chunk::Idle | Chunk::Closed(_) => break,
+            }
+        }
+        log::debug!(
+            "rex attach [{}]: seeded {} bytes (snapshot {:?} bytes skipped, {dropped} bytes \
+             before the seed dropped, stream kept {} ms)",
+            self.bare,
+            seed.len(),
+            conn.snapshot_discarded(),
+            conn.keep_ms()
+        );
+        Ok((
+            LiveStream {
+                conn,
+                block: block.to_owned(),
+                events,
+            },
+            seed,
+        ))
+    }
+
+    /// Probe `block` after its program reported an exit: `process` says
+    /// whether it exited.
+    fn probe_exited(&self, block: &str) -> Probe {
+        let Ok(client) = self.client() else {
+            return Probe::ControlLost;
+        };
+        let payload = api::block_call_payload(&self.session_id, block, json!({}));
+        match self.call(&client, method::TERMINAL_PROCESS, payload) {
+            Ok(v) => match decode::<TerminalProcess>(v, method::TERMINAL_PROCESS) {
+                Ok(p) if p.last_exit.is_none() => Probe::Alive,
+                _ => Probe::PaneGone,
+            },
+            Err(e) => e
+                .downcast_ref::<RexError>()
+                .and_then(probe_error)
+                .unwrap_or(Probe::PaneGone),
+        }
+    }
+
+    /// Probe whether `block` is still one of the session's blocks.
+    fn probe_present(&self, block: &str) -> Probe {
+        let Ok(client) = self.client() else {
+            return Probe::ControlLost;
+        };
+        let payload = api::session_payload(&self.session_id);
+        match self.call(&client, method::SESSION_LIST_BLOCKS, payload) {
+            Ok(v) => match decode::<BlockList>(v, method::SESSION_LIST_BLOCKS) {
+                Ok(list)
+                    if list
+                        .blocks
+                        .iter()
+                        .any(|b| b.block_id.as_deref() == Some(block)) =>
+                {
+                    Probe::Alive
+                }
+                Ok(_) => Probe::PaneGone,
+                Err(_) => Probe::Alive,
+            },
+            Err(e) => e
+                .downcast_ref::<RexError>()
+                .and_then(probe_error)
+                .unwrap_or(Probe::Alive),
+        }
+    }
+
+    /// Re-point the stream at `target` (see the module docs).
+    fn repoint(&self, target: Target) -> Result<()> {
+        let _serial = lock(&self.repoint);
+        if self.ending() || self.stream_ended.load(Ordering::SeqCst) {
+            bail!("the rex attach has ended");
+        }
+        let old = self.current();
+        if old.block == target.block {
+            lock(&self.view).window = target.window;
+            return Ok(());
+        }
+        let client = self.client()?;
+        if !self.read_only {
+            let payload = json!({"session_id": self.session_id, "block_ids": [old.block]});
+            if let Err(e) = self.call(&client, method::SESSION_DISOWN_BLOCK, payload) {
+                log::debug!("rex attach [{}]: disown on re-point: {e:#}", self.bare);
+            }
+        }
+        let (ack, acked) = mpsc::sync_channel(1);
+        self.cmds
+            .send(StreamCmd::Close { ack })
+            .map_err(|_| anyhow!("the rex attach stream has ended"))?;
+        if acked.recv_timeout(REPOINT_CLOSE_WAIT).is_err() {
+            log::warn!(
+                "rex attach [{}]: the old stream was not closed in time",
+                self.bare
+            );
+        }
+        {
+            let mut view = lock(&self.view);
+            view.block = target.block.clone();
+            view.window = target.window;
+            view.size = None;
+        }
+        match self.open_stream(&target.block, true) {
+            Ok((stream, seed)) => self
+                .cmds
+                .send(StreamCmd::Adopt {
+                    stream: Box::new(stream),
+                    seed,
+                })
+                .map_err(|_| anyhow!("the rex attach stream has ended")),
+            Err(e) => {
+                let _ = self.cmds.send(StreamCmd::Failed {
+                    why: format!("{e:#}"),
+                });
+                Err(e.context("re-point the rex attach"))
+            }
+        }
+    }
+
+    /// Disown (read-write), let the receiver close the stream, close the
+    /// control connection. Runs once.
+    fn teardown(&self) {
+        if self.torn_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.outbox.close();
+        let client = lock(&self.client).take();
+        if let Some(client) = client
+            && !self.read_only
+            && client.is_alive()
+        {
+            let block = self.current().block;
+            let payload = json!({"session_id": self.session_id, "block_ids": [block]});
+            match client.call_timeout(method::SESSION_DISOWN_BLOCK, payload, TEARDOWN_CALL_TIMEOUT)
+            {
+                Ok(_) => log::debug!("rex attach [{}]: block disowned", self.bare),
+                Err(e) => log::debug!("rex attach [{}]: disown on teardown: {e}", self.bare),
+            }
+        }
+        // The client's last holder sends the close frame as it drops.
+        log::debug!("rex attach [{}]: torn down", self.bare);
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+// ─── The stream ──────────────────────────────────────────────────────────────
+
+/// One block's data connection and what it reported while it was seeded.
+struct LiveStream {
+    conn: DataConnection,
+    block: String,
+    events: VecDeque<RexStreamMsg>,
+}
+
+impl LiveStream {
+    fn next(&mut self, timeout: Duration) -> Result<Chunk, stream::StreamError> {
+        match self.events.pop_front() {
+            Some(msg) => Ok(Chunk::Message(msg)),
+            None => self.conn.recv(timeout),
+        }
+    }
+}
+
+/// What the receiver does after one step.
+enum Flow {
+    Continue,
+    Return(Option<MuxServerMsg>),
+}
+
+/// The render half of a Rex attach. See the module docs.
+pub struct RexReceiver {
+    core: Arc<Core>,
+    cmds: mpsc::Receiver<StreamCmd>,
+    stream: Option<LiveStream>,
+    pending: VecDeque<MuxServerMsg>,
+    scanner: DecModeScanner,
+    finished: bool,
+}
+
+impl RexReceiver {
+    /// End without a verdict.
+    fn quit(&mut self) -> Option<MuxServerMsg> {
+        self.finished = true;
+        self.core.stream_ended.store(true, Ordering::SeqCst);
+        self.pending.clear();
+        drop(self.stream.take());
+        None
+    }
+
+    /// End with an exit event.
+    fn exit(&mut self, reason: &str) -> Option<MuxServerMsg> {
+        log::info!("rex attach [{}]: stream ended: {reason}", self.core.bare);
+        self.quit();
+        Some(MuxServerMsg::Event(MuxEvent::Exit {
+            reason: reason.to_owned(),
+        }))
+    }
+
+    /// End after `probe`: an exit for a gone pane, session or connection, a
+    /// plain end otherwise.
+    fn end_after(&mut self, probe: Probe) -> Option<MuxServerMsg> {
+        if self.core.ending() {
+            return self.quit();
+        }
+        match probe.exit_reason() {
+            Some(reason) => self.exit(reason),
+            None => self.quit(),
+        }
+    }
+
+    fn on_command(&mut self, cmd: StreamCmd) {
+        match cmd {
+            StreamCmd::Close { ack } => {
+                if let Some(old) = self.stream.take() {
+                    old.conn.close();
+                }
+                let _ = ack.send(());
+            }
+            StreamCmd::Adopt { stream, seed } => {
+                self.stream = Some(*stream);
+                self.scanner = DecModeScanner::default();
+                self.pending.extend(seed_messages(&seed));
+            }
+            StreamCmd::Failed { why } => {
+                log::warn!(
+                    "rex attach [{}]: re-point failed, ending the stream: {why}",
+                    self.core.bare
+                );
+                self.quit();
+            }
+        }
+    }
+
+    /// Open the current block's stream afresh with a new ticket and seed.
+    fn reopen(&mut self, block: String) -> Flow {
+        drop(self.stream.take());
+        match self.core.open_stream(&block, false) {
+            Ok((stream, seed)) => {
+                self.stream = Some(stream);
+                self.scanner = DecModeScanner::default();
+                self.pending.extend(seed_messages(&seed));
+                Flow::Continue
+            }
+            Err(e) => {
+                log::warn!(
+                    "rex attach [{}]: could not reopen the stream: {e:#}",
+                    self.core.bare
+                );
+                let probe = if self.core.control_alive() {
+                    self.core.probe_present(&block)
+                } else {
+                    Probe::ControlLost
+                };
+                Flow::Return(self.end_after(probe))
+            }
+        }
+    }
+
+    fn on_closed(&mut self, reason: CloseReason) -> Flow {
+        if self.core.ending() {
+            return Flow::Return(self.quit());
+        }
+        let Some(block) = self.stream.as_ref().map(|s| s.block.clone()) else {
+            return Flow::Continue;
+        };
+        log::debug!(
+            "rex attach [{}]: data connection closed: {reason:?}",
+            self.core.bare
+        );
+        match reason {
+            CloseReason::BlockClosed => {
+                let probe = match self.core.probe_present(&block) {
+                    Probe::Alive => Probe::PaneGone,
+                    other => other,
+                };
+                Flow::Return(self.end_after(probe))
+            }
+            CloseReason::KeepaliveTimeout
+            | CloseReason::Dropped(_)
+            | CloseReason::ProviderCanceled(_) => {
+                let resumed = match self.stream.as_mut() {
+                    Some(s) => s.conn.resume(&self.core.socket, HANDSHAKE_TIMEOUT),
+                    None => return Flow::Continue,
+                };
+                match resumed {
+                    Ok(()) => {
+                        log::debug!(
+                            "rex attach [{}]: stream resumed after {} bytes",
+                            self.core.bare,
+                            self.stream.as_ref().map_or(0, |s| s.conn.consumed())
+                        );
+                        Flow::Continue
+                    }
+                    Err(e) => {
+                        log::debug!(
+                            "rex attach [{}]: resume failed ({e}); taking a new ticket",
+                            self.core.bare
+                        );
+                        self.reopen(block)
+                    }
+                }
+            }
+            CloseReason::ReconnectRequired | CloseReason::Other { .. } => self.reopen(block),
+            CloseReason::Ended
+            | CloseReason::ProviderUnavailable(_)
+            | CloseReason::ProviderFailed(_) => {
+                let probe = self.core.probe_present(&block);
+                Flow::Return(self.end_after(probe))
+            }
+        }
+    }
+
+    fn step(&mut self) -> Flow {
+        let chunk = match self.stream.as_mut() {
+            Some(stream) => stream.next(POLL),
+            None => {
+                // Between a re-point's close and its new stream.
+                match self.cmds.recv_timeout(POLL) {
+                    Ok(cmd) => self.on_command(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return Flow::Return(self.quit()),
+                }
+                return Flow::Continue;
+            }
+        };
+        match chunk {
+            Ok(Chunk::Bytes(bytes)) => {
+                self.scanner.feed(&bytes, &self.core.modes);
+                Flow::Return(Some(MuxServerMsg::Render(bytes)))
+            }
+            Ok(Chunk::Message(RexStreamMsg::Resize(r))) => {
+                self.core.set_size(&r);
+                Flow::Continue
+            }
+            Ok(Chunk::Message(RexStreamMsg::Theme(_))) => Flow::Continue,
+            Ok(Chunk::Message(RexStreamMsg::ChildExited(c))) => {
+                if self.core.ending() {
+                    return Flow::Return(self.quit());
+                }
+                let Some(block) = self.stream.as_ref().map(|s| s.block.clone()) else {
+                    return Flow::Continue;
+                };
+                log::debug!(
+                    "rex attach [{}]: program exited with {}",
+                    self.core.bare,
+                    c.exit_code
+                );
+                match self.core.probe_exited(&block) {
+                    Probe::Alive => Flow::Continue,
+                    probe => Flow::Return(self.end_after(probe)),
+                }
+            }
+            Ok(Chunk::Idle) => {
+                if !self.core.control_alive() && !self.core.ending() {
+                    return Flow::Return(self.exit(CONTROL_LOST_REASON));
+                }
+                Flow::Continue
+            }
+            Ok(Chunk::Closed(reason)) => self.on_closed(reason),
+            Err(e) => {
+                log::warn!("rex attach [{}]: {e}; ending the stream", self.core.bare);
+                Flow::Return(self.quit())
+            }
+        }
+    }
+}
+
+impl MuxReceiver for RexReceiver {
+    fn recv(&mut self) -> Option<MuxServerMsg> {
+        let woke = Instant::now();
+        loop {
+            if let Some(msg) = self.pending.pop_front() {
+                return Some(msg);
+            }
+            if self.finished {
+                return None;
+            }
+            if self.core.ending() {
+                return self.quit();
+            }
+            while let Ok(cmd) = self.cmds.try_recv() {
+                self.on_command(cmd);
+            }
+            if !self.pending.is_empty() || self.finished {
+                continue;
+            }
+            if let Flow::Return(msg) = self.step() {
+                return msg;
+            }
+            if woke.elapsed() >= WAKE {
+                return Some(MuxServerMsg::Other);
+            }
+        }
+    }
+}
+
+impl Drop for RexReceiver {
+    fn drop(&mut self) {
+        self.core.stream_ended.store(true, Ordering::SeqCst);
+    }
+}
+
+// ─── The sender ──────────────────────────────────────────────────────────────
+
+/// The input/control half of a Rex attach. See the module docs.
+pub struct RexSender {
+    core: Arc<Core>,
+}
+
+impl RexSender {
+    /// Whether input must be dropped (read-only attach); logs the drop.
+    fn refuse_input(&self, what: &str) -> bool {
+        if self.core.read_only {
+            log::trace!(
+                "rex attach [{}]: dropping {what} (read-only attach)",
+                self.core.bare
+            );
+        }
+        self.core.read_only
+    }
+
+    fn push(&self, op: Op) -> Result<()> {
+        self.core
+            .outbox
+            .push(op, Instant::now() + self.core.tuning.input_wait)
+    }
+
+    fn write(&self, text: &str) -> Result<()> {
+        let block = self.core.current().block;
+        let deadline = Instant::now() + self.core.tuning.input_wait;
+        for piece in utf8_chunks(text, WRITE_CHUNK) {
+            self.core.outbox.push(
+                Op::Write {
+                    block: block.clone(),
+                    data: piece.to_owned(),
+                },
+                deadline,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn drop_mouse(&self, why: &str) {
+        let n = self.core.dropped_mouse.fetch_add(1, Ordering::Relaxed) + 1;
+        log::trace!(
+            "rex attach [{}]: dropping wheel event ({why}; {n} dropped)",
+            self.core.bare
+        );
+    }
+
+    /// The window holding `block` in a fresh view, when `block` is a
+    /// terminal there.
+    fn locate_terminal(&self, block: &str) -> Result<Target> {
+        let client = self.core.client()?;
+        let view = self.core.read_view(&client)?;
+        let place = layout::locate(&view, block).context("the pane is not placed in a window")?;
+        if !layout::is_terminal_in(place.window, block) {
+            bail!("the pane is not a terminal");
+        }
+        Ok(Target {
+            block: block.to_owned(),
+            window: place.window.window_id.clone().unwrap_or_default(),
+        })
+    }
+}
+
+impl MuxSender for RexSender {
+    fn go_to_tab(&mut self, tab_id: u64) -> Result<()> {
+        let window = self.core.window_of(tab_id)?;
+        let client = self.core.client()?;
+        let view = self.core.read_view(&client)?;
+        let found = layout::find_window(&view, &window).context("the tab is gone")?;
+        let block = layout::terminal_target(found).context(NO_TERMINAL_MSG)?;
+        let target = Target {
+            block: block.to_owned(),
+            window: window.clone(),
+        };
+        if !self.core.read_only {
+            let payload = json!({"session_id": self.core.session_id, "window_id": window});
+            self.core
+                .call(&client, method::SESSION_FOCUS_WINDOW, payload)?;
+        }
+        self.core.repoint(target)
+    }
+
+    fn focus_pane(&mut self, pane: PaneRef) -> Result<()> {
+        let block = self.core.block_of(pane)?;
+        let target = self.locate_terminal(&block)?;
+        if !self.core.read_only {
+            let client = self.core.client()?;
+            let payload = json!({"session_id": self.core.session_id, "block_id": block});
+            self.core
+                .call(&client, method::SESSION_FOCUS_BLOCK, payload)?;
+        }
+        self.core.repoint(target)
+    }
+
+    fn relay_teardown_flag(&self) -> Option<Arc<AtomicBool>> {
+        Some(Arc::clone(&self.core.relay_ending))
+    }
+
+    fn toggle_fullscreen(&mut self, pane: PaneRef, hint: FullscreenHint) -> Result<()> {
+        // Rex zoom has no floating-pane variants to choose between.
+        let _ = hint;
+        if self.core.read_only {
+            bail!(READ_ONLY_REFUSAL);
+        }
+        let block = self.core.block_of(pane)?;
+        let client = self.core.client()?;
+        let payload = json!({"session_id": self.core.session_id, "block_id": block});
+        self.core
+            .call(&client, method::SESSION_ZOOM_BLOCK, payload)
+            .map(drop)
+    }
+
+    fn has_sync_layout(&self) -> bool {
+        true
+    }
+
+    fn query_layout_result(&mut self) -> Option<Result<LayoutSnapshot>> {
+        Some(attach_layout(&self.core))
+    }
+
+    fn query_layout(&mut self) -> Result<()> {
+        log::debug!("rex attach: in-band layout query ignored (answered out of band)");
+        Ok(())
+    }
+
+    fn send_input_chars(&mut self, text: &str) -> Result<()> {
+        if self.refuse_input("text input") {
+            return Ok(());
+        }
+        self.write(&input_payload(text, self.core.modes.bracketed_paste()))
+    }
+
+    fn send_input_bytes(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if self.refuse_input("byte input") {
+            return Ok(());
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => self.write(&text),
+            Err(e) => {
+                if let Some(more) = self.core.refused_input.allow() {
+                    log::warn!(
+                        "rex attach [{}]: refusing {} bytes of input that are not UTF-8 \
+                         (rex takes text only; {more} more refused since the last warning)",
+                        self.core.bare,
+                        e.as_bytes().len()
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn send_mouse(&mut self, kind: MuxMouseKind, col: u16, row: u16) -> Result<()> {
+        if self.refuse_input("wheel event") {
+            return Ok(());
+        }
+        if !self.core.modes.mouse_any() {
+            self.drop_mouse("mouse reporting is off");
+            return Ok(());
+        }
+        match encode_wheel(kind, col, row, self.core.modes.sgr_mouse()) {
+            Some(report) => self.write(&report),
+            None => {
+                self.drop_mouse("position beyond the legacy encoding");
+                Ok(())
+            }
+        }
+    }
+
+    fn send_resize(&mut self, rows: u16, cols: u16) -> Result<()> {
+        if self.core.ending() {
+            return Ok(());
+        }
+        let block = {
+            let mut view = lock(&self.core.view);
+            view.requested = (rows, cols);
+            view.block.clone()
+        };
+        if self.core.read_only {
+            return Ok(());
+        }
+        self.push(Op::Resize { block, cols, rows })
+    }
+
+    fn send_client_exited(&mut self) -> Result<()> {
+        self.core.teardown();
+        Ok(())
+    }
+
+    fn box_clone(&self) -> Box<dyn MuxSender> {
+        Box::new(Self {
+            core: Arc::clone(&self.core),
+        })
+    }
+}
+
+/// The session's layout at the attach's size, with the attached block's tab
+/// marked active and the attached pane focused in it.
+fn attach_layout(core: &Core) -> Result<LayoutSnapshot> {
+    let client = core.client()?;
+    let view = core.read_view(&client)?;
+    let mut titles = HashMap::new();
+    for block in layout::unlabelled_terminals(&view) {
+        let payload = api::block_call_payload(&core.session_id, block, json!({}));
+        match client.call_timeout(method::TERMINAL_TITLE, payload, core.tuning.call_timeout) {
+            Ok(value) => {
+                let title: TerminalTitle = decode(value, method::TERMINAL_TITLE)?;
+                if !title.title.is_empty() {
+                    titles.insert(block.to_owned(), title.title);
+                }
+            }
+            Err(RexError::Server { .. }) => {}
+            Err(e) => return Err(anyhow::Error::new(e)),
+        }
+    }
+    let mut snapshot = layout::transcode(
+        &view,
+        &core.session_id,
+        core.grid(),
+        &titles,
+        &core.blocks,
+        &core.windows,
+    );
+    let pane = core.blocks.assign(&core.current().block, &core.session_id);
+    mark_attached(&mut snapshot, pane);
+    Ok(snapshot)
+}
+
+/// Mark the tab holding `pane` as the active one and `pane` as its focus.
+fn mark_attached(snapshot: &mut LayoutSnapshot, pane: u32) {
+    let holds =
+        |t: &crate::multiplexer::TabSnapshot| t.panes.iter().any(|p| p.id == pane && !p.is_plugin);
+    let Some(index) = snapshot.tabs.iter().position(holds) else {
+        return;
+    };
+    for (i, tab) in snapshot.tabs.iter_mut().enumerate() {
+        tab.active = i == index;
+        if i == index {
+            for p in &mut tab.panes {
+                p.is_focused = p.id == pane && !p.is_plugin;
+            }
+        }
+    }
+}
+
+// ─── Opening ─────────────────────────────────────────────────────────────────
+
+/// What [`open_attach`] needs from the backend.
+pub struct AttachParams<'a> {
+    pub socket: &'a Path,
+    /// The muxr session name (the session's uuid).
+    pub bare: &'a str,
+    /// The Rex session id (`session:<uuid>`).
+    pub session_id: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub read_only: bool,
+    pub resume: &'a ResumeTarget,
+    pub blocks: Arc<BlockRegistry>,
+    pub windows: Arc<WindowRegistry>,
+    pub tuning: Tuning,
+}
+
+/// Open an attach (see the module docs).
+pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
+    let client = ControlClient::connect(p.socket, DEFAULT_CONNECT_TIMEOUT)?;
+    let attached = client
+        .call_timeout(
+            method::SESSION_ATTACH,
+            api::session_payload(&p.session_id),
+            p.tuning.call_timeout,
+        )
+        .map_err(|e| match e.code() {
+            Some(ErrorCode::SessionNotFound) => {
+                anyhow::Error::new(UnknownSession::new(p.bare)).context(UNKNOWN_SESSION_MSG)
+            }
+            _ => anyhow::Error::new(e),
+        })?;
+    let attached: AttachResult = decode(attached, method::SESSION_ATTACH)?;
+    let view = attached.view;
+    let target = select_target(&view, &p.session_id, p.resume, &p.blocks, &p.windows)?;
+    let focused = layout::focused_block(&view) == Some(target.block.as_str());
+
+    let (cmds, cmd_rx) = mpsc::channel();
+    let outbox = Arc::new(Outbox::new(p.tuning.outbox_cap));
+    let core = Arc::new(Core {
+        socket: p.socket.to_path_buf(),
+        session_id: p.session_id.clone(),
+        bare: p.bare.to_owned(),
+        read_only: p.read_only,
+        tuning: p.tuning,
+        client: Mutex::new(Some(Arc::new(client))),
+        blocks: p.blocks,
+        windows: p.windows,
+        view: Mutex::new(AttachView {
+            block: target.block.clone(),
+            window: target.window.clone(),
+            size: None,
+            requested: (p.rows, p.cols),
+        }),
+        modes: ModeState::default(),
+        relay_ending: Arc::new(AtomicBool::new(false)),
+        torn_down: AtomicBool::new(false),
+        stream_ended: AtomicBool::new(false),
+        cmds,
+        outbox: Arc::clone(&outbox),
+        repoint: Mutex::new(()),
+        dropped_mouse: AtomicU64::new(0),
+        refused_input: RateLimit::default(),
+    });
+    {
+        let weak = Arc::downgrade(&core);
+        let session_id = p.session_id.clone();
+        thread::Builder::new()
+            .name("rex-attach-input".into())
+            .spawn(move || worker_loop(&outbox, &weak, &session_id))
+            .context("spawn the rex input thread")?;
+    }
+    log::debug!(
+        "rex open_attach session='{}' {}x{} read_only={} block chosen{}",
+        p.bare,
+        p.rows,
+        p.cols,
+        p.read_only,
+        if p.resume.is_empty() {
+            ""
+        } else {
+            " from a resume hint"
+        }
+    );
+    let (stream, seed) = core.open_stream(&target.block, true)?;
+    let resumed_view = (!p.resume.is_empty() || !focused).then(|| ResumedView {
+        space_id: String::new(),
+        tab_id: core.windows.assign(&target.window, &p.session_id),
+        pane: PaneRef::terminal(core.blocks.assign(&target.block, &p.session_id)),
+    });
+    let receiver = RexReceiver {
+        core: Arc::clone(&core),
+        cmds: cmd_rx,
+        stream: Some(stream),
+        pending: seed_messages(&seed).into(),
+        scanner: DecModeScanner::default(),
+        finished: false,
+    };
+    Ok(DualHandle {
+        sender: Box::new(RexSender { core }),
+        receiver: Box::new(receiver),
+        session_name: p.bare.to_owned(),
+        resumed_view,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::thread::JoinHandle;
+
+    use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tungstenite::protocol::CloseFrame;
+    use tungstenite::protocol::frame::coding::CloseCode;
+    use tungstenite::{Message, WebSocket};
+
+    use super::super::control::tests::welcome_json;
+    use super::super::ws::tests::Scratch;
+
+    type Ws = WebSocket<UnixStream>;
+
+    const BARE: &str = "0000000a-0000-4000-8000-000000000001";
+    const S: &str = "session:0000000a-0000-4000-8000-000000000001";
+    const OTHER: &str = "session:0000000b-0000-4000-8000-000000000002";
+    const NONCE: u64 = 4_242_424_242;
+    const TICKET: &str = "AAECAwQFBgcICQoLDA0ODw";
+    const T: Duration = Duration::from_secs(5);
+
+    // ─── Pure parts ──────────────────────────────────────────────────────
+
+    fn term(id: &str) -> Value {
+        json!({"block_id": id, "creator_name": "com.superlogical.terminal"})
+    }
+
+    fn plugin(id: &str) -> Value {
+        json!({"block_id": id, "label": "files", "creator_name": "com.superlogical.files"})
+    }
+
+    /// Window w1: a1 | a2 tiled, a1 focused. Window w2: plugin p1 (focused)
+    /// tiled, terminal t3 floating.
+    fn view_json() -> Value {
+        json!({"revision": 2, "session_id": S, "active_window_id": "window:w1",
+        "windows": [
+            {"window_id": "window:w1", "label": "main", "focused_block_id": "block:a1",
+             "layers": [{"layer_id": "layer:1", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                "layout": {"rect": [0, 0, 1, 1], "split": {"split_id": "split:1",
+                    "direction": "horizontal", "ratio": 0.5,
+                    "before": {"rect": [0, 0, 0.5, 1], "block_id": "block:a1"},
+                    "after": {"rect": [0.5, 0, 0.5, 1], "block_id": "block:a2"}}},
+                "blocks": [term("block:a1"), term("block:a2")]}]},
+            {"window_id": "window:w2", "label": "tools", "focused_block_id": "block:p1",
+             "layers": [
+                {"layer_id": "layer:2", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                 "layout": {"rect": [0, 0, 1, 1], "block_id": "block:p1"},
+                 "blocks": [plugin("block:p1")]},
+                {"layer_id": "layer:3", "kind": "floating", "bounds": [0.1, 0.1, 0.8, 0.8],
+                 "layout": {"rect": [0.1, 0.1, 0.8, 0.8], "block_id": "block:t3"},
+                 "blocks": [term("block:t3")]}]}
+        ]})
+    }
+
+    fn view() -> SessionView {
+        serde_json::from_value(view_json()).unwrap()
+    }
+
+    struct Regs {
+        blocks: Arc<BlockRegistry>,
+        windows: Arc<WindowRegistry>,
+    }
+
+    impl Regs {
+        fn new() -> Self {
+            let regs = Self {
+                blocks: Arc::new(BlockRegistry::new()),
+                windows: Arc::new(WindowRegistry::new()),
+            };
+            for b in ["block:a1", "block:a2", "block:p1", "block:t3"] {
+                regs.blocks.assign(b, S);
+            }
+            regs.blocks.assign("block:x", OTHER);
+            for w in ["window:w1", "window:w2"] {
+                regs.windows.assign(w, S);
+            }
+            regs.windows.assign("window:x", OTHER);
+            regs
+        }
+
+        fn pane(&self, block: &str) -> u32 {
+            self.blocks.pane_of(block).unwrap()
+        }
+
+        fn tab(&self, window: &str) -> u64 {
+            self.windows.tab_of(window).unwrap()
+        }
+    }
+
+    #[test]
+    fn target_selection_follows_the_resume_ladder() {
+        let regs = Regs::new();
+        let v = view();
+        let pick = |resume: ResumeTarget| {
+            select_target(&v, S, &resume, &regs.blocks, &regs.windows).map(|t| t.block)
+        };
+        let hint = |tab: Option<&str>, pane: Option<&str>| ResumeTarget {
+            space_id: None,
+            tab_id: tab.map(|w| regs.tab(w)),
+            pane_id: pane.map(|b| regs.pane(b)),
+        };
+        // Resume pane, corroborated by its tab.
+        assert_eq!(
+            pick(hint(Some("window:w1"), Some("block:a2"))).unwrap(),
+            "block:a2"
+        );
+        // A pane-only hint is ignored; a pane outside the hinted tab too.
+        assert_eq!(pick(hint(None, Some("block:a2"))).unwrap(), "block:a1");
+        assert_eq!(
+            pick(hint(Some("window:w2"), Some("block:a2"))).unwrap(),
+            "block:t3"
+        );
+        // Resume tab: its focused block is a plugin, so its first terminal.
+        assert_eq!(pick(hint(Some("window:w2"), None)).unwrap(), "block:t3");
+        // Focused block of the active window.
+        assert_eq!(pick(ResumeTarget::default()).unwrap(), "block:a1");
+        // Another session's ids fall through.
+        let foreign = ResumeTarget {
+            space_id: None,
+            tab_id: Some(regs.tab("window:x")),
+            pane_id: Some(regs.pane("block:x")),
+        };
+        assert_eq!(pick(foreign).unwrap(), "block:a1");
+        // A plugin pane is never a target, even when named.
+        assert_eq!(
+            pick(hint(Some("window:w2"), Some("block:p1"))).unwrap(),
+            "block:t3"
+        );
+        let target = select_target(
+            &v,
+            S,
+            &hint(Some("window:w2"), None),
+            &regs.blocks,
+            &regs.windows,
+        )
+        .unwrap();
+        assert_eq!(target.window, "window:w2");
+
+        // Active window focused on a plugin: its first terminal.
+        let mut j = view_json();
+        j["active_window_id"] = json!("window:w2");
+        let v2: SessionView = serde_json::from_value(j).unwrap();
+        let t = select_target(
+            &v2,
+            S,
+            &ResumeTarget::default(),
+            &regs.blocks,
+            &regs.windows,
+        );
+        assert_eq!(t.unwrap().block, "block:t3");
+
+        // No terminal at all.
+        let none: SessionView = serde_json::from_value(json!({"session_id": S,
+            "active_window_id": "window:w2", "windows": [{"window_id": "window:w2",
+            "focused_block_id": "block:p1", "layers": [{"kind": "tiled",
+            "layout": {"rect": [0, 0, 1, 1], "block_id": "block:p1"},
+            "blocks": [plugin("block:p1")]}]}]}))
+        .unwrap();
+        let err = select_target(
+            &none,
+            S,
+            &ResumeTarget::default(),
+            &regs.blocks,
+            &regs.windows,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), NO_TERMINAL_MSG);
+    }
+
+    #[test]
+    fn mode_prefix_and_line_start() {
+        assert_eq!(
+            mode_prefix(b"\x1b[?1h\x1b[?66h\x1b[4h\x1b[?2004l123\r\n"),
+            b"\x1b[?1h\x1b[?66h\x1b[4h\x1b[?2004l"
+        );
+        assert_eq!(mode_prefix(b"\x1b[0m\x1b[?1hx"), b"");
+        assert_eq!(mode_prefix(b"\x1b[?h"), b"");
+        assert_eq!(mode_prefix(b"plain"), b"");
+        assert_eq!(from_line_start(b"12\r\nabc\r\n"), b"abc\r\n");
+        assert_eq!(from_line_start(b"no line end"), b"no line end");
+        let small = b"\x1b[?2004habc\r\n".to_vec();
+        assert_eq!(bound_in_memory(&small, 1024), small);
+    }
+
+    /// `format` and `blob_read` over an in-memory output, honouring
+    /// `max_bytes` and recording the reads.
+    struct MemCalls {
+        output: Vec<u8>,
+        reads: Mutex<Vec<(String, u64)>>,
+    }
+
+    impl BlockCalls for MemCalls {
+        fn block_call(&self, method: &str, args: Value) -> Result<Value, RexError> {
+            let max = args["max_bytes"].as_u64().unwrap() as usize;
+            let total = self.output.len();
+            let text = |from: usize, len: usize| {
+                String::from_utf8(self.output[from..(from + len).min(total)].to_vec()).unwrap()
+            };
+            match method {
+                method::TERMINAL_FORMAT => {
+                    lock(&self.reads).push(("format".into(), 0));
+                    let content = text(0, max);
+                    let more = content.len() < total;
+                    let mut r = json!({"content": content, "total": total, "eof": !more});
+                    if more {
+                        r["id"] = json!(9);
+                    }
+                    Ok(r)
+                }
+                method::TERMINAL_BLOB_READ => {
+                    assert_eq!(args["id"], 9);
+                    let offset = args["offset"].as_u64().unwrap();
+                    lock(&self.reads).push(("blob_read".into(), offset));
+                    let data = text(offset as usize, max);
+                    let eof = offset as usize + data.len() >= total;
+                    Ok(json!({"id": 9, "data": data, "total": total, "eof": eof}))
+                }
+                other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    const PREFIX: &str = "\x1b[?1h\x1b[?2004h";
+    const SUFFIX: &str = "\x1b[5;25r\x1b[30;3H\x1b[0m\x1b(0";
+
+    fn deep_output(lines: usize) -> Vec<u8> {
+        let mut out = PREFIX.to_owned();
+        for i in 1..=lines {
+            out.push_str(&format!("line-{i:07}\r\n"));
+        }
+        out.push_str("$ ");
+        out.push_str(SUFFIX);
+        out.into_bytes()
+    }
+
+    #[test]
+    fn a_seed_larger_than_the_cap_is_its_mode_prefix_and_a_line_aligned_tail() {
+        // ~1.7 MB: more than one page, so the tail is paged from the end.
+        let calls = MemCalls {
+            output: deep_output(120_000),
+            reads: Mutex::default(),
+        };
+        let total = calls.output.len() as u64;
+        let cap = 64 * 1024;
+        let seed = build_seed(&calls, cap).unwrap();
+        assert!(seed.len() <= cap, "{} > {cap}", seed.len());
+        assert!(seed.starts_with(PREFIX.as_bytes()));
+        let body = &seed[PREFIX.len()..];
+        assert!(
+            body.starts_with(b"line-"),
+            "the tail starts at a line start"
+        );
+        assert!(seed.ends_with(format!("line-0120000\r\n$ {SUFFIX}").as_bytes()));
+        let reads = lock(&calls.reads).clone();
+        assert_eq!(reads[0].0, "format");
+        assert!(
+            reads[1..]
+                .iter()
+                .all(|(m, off)| m == "blob_read" && *off >= total - cap as u64),
+            "only the tail is read: {reads:?}"
+        );
+
+        // Within the cap, the whole output, paged.
+        let calls = MemCalls {
+            output: deep_output(120_000),
+            reads: Mutex::default(),
+        };
+        let seed = build_seed(&calls, SEED_CAP).unwrap();
+        assert_eq!(seed, calls.output);
+        assert!(lock(&calls.reads).len() >= 2);
+
+        // One page, over a small cap: bounded in memory the same way.
+        let calls = MemCalls {
+            output: deep_output(5_000),
+            reads: Mutex::default(),
+        };
+        let seed = build_seed(&calls, 4096).unwrap();
+        assert!(seed.len() <= 4096);
+        assert!(seed.starts_with(format!("{PREFIX}line-").as_bytes()));
+        assert!(seed.ends_with(SUFFIX.as_bytes()));
+
+        // The messages: the reset first, chunks of at most 64 KiB.
+        let msgs = seed_messages(&vec![b'x'; 150_000]);
+        assert_eq!(msgs.len(), 3);
+        let MuxServerMsg::Render(first) = &msgs[0] else {
+            panic!()
+        };
+        assert!(first.starts_with(SEED_RESET));
+    }
+
+    #[test]
+    fn wheel_and_paste_encodings() {
+        assert_eq!(
+            encode_wheel(MuxMouseKind::WheelUp, 3, 4, true).unwrap(),
+            "\x1b[<64;4;5M"
+        );
+        assert_eq!(
+            encode_wheel(MuxMouseKind::WheelDown, 0, 0, false).unwrap(),
+            "\x1b[Ma!!"
+        );
+        // A legacy coordinate past printable ASCII cannot be sent as text.
+        assert!(encode_wheel(MuxMouseKind::WheelUp, 200, 0, false).is_none());
+        assert_eq!(
+            input_payload("ls\n-l\n", true),
+            "\x1b[200~ls\n-l\n\x1b[201~"
+        );
+        assert_eq!(input_payload("ls -l", true), "\x1b[200~ls -l\x1b[201~");
+        assert_eq!(input_payload("ls -l\n", true), "ls -l\n", "a typed line");
+        assert_eq!(input_payload("ls\n-l\n", false), "ls\n-l\n");
+        assert_eq!(input_payload("\r", true), "\r");
+        assert_eq!(utf8_chunks("aé€", 2), ["a", "é", "€"]);
+        let modes = ModeState::default();
+        let mut scanner = DecModeScanner::default();
+        scanner.feed(b"\x1b[?1000;10", &modes);
+        scanner.feed(b"06h", &modes);
+        assert!(modes.mouse_any() && modes.sgr_mouse());
+        scanner.feed(b"\x1b[?1000l", &modes);
+        assert!(!modes.mouse_any());
+    }
+
+    #[test]
+    fn mark_attached_moves_the_active_tab_and_focus() {
+        let regs = Regs::new();
+        let mut snap = layout::transcode(
+            &view(),
+            S,
+            Grid { cols: 80, rows: 24 },
+            &HashMap::new(),
+            &regs.blocks,
+            &regs.windows,
+        );
+        mark_attached(&mut snap, regs.pane("block:t3"));
+        assert!(!snap.tabs[0].active && snap.tabs[1].active);
+        let focused: Vec<_> = snap.tabs[1]
+            .panes
+            .iter()
+            .filter(|p| p.is_focused)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(focused, [regs.pane("block:t3")]);
+    }
+
+    // ─── A fake Rex server ───────────────────────────────────────────────
+
+    #[derive(Debug, Clone)]
+    struct Call {
+        conn: usize,
+        method: String,
+        payload: Value,
+    }
+
+    enum Answer {
+        Ok(Value),
+        Fail(&'static str, u16),
+        /// Never answer.
+        Hang,
+        /// Drop the control connection.
+        DropConn,
+    }
+
+    enum DataAct {
+        Send(Vec<u8>, mpsc::SyncSender<()>),
+        Close(u16, &'static str),
+    }
+
+    #[derive(Default)]
+    struct State {
+        calls: Vec<Call>,
+        controls: usize,
+        data: Vec<mpsc::Sender<DataAct>>,
+        /// Stream bytes sent on each data connection.
+        sent: Vec<u64>,
+    }
+
+    type Shared = Arc<Mutex<State>>;
+    type Handler = Arc<dyn Fn(&Shared, &str, &Value) -> Answer + Send + Sync>;
+
+    fn record(shared: &Shared, conn: usize, method: &str, payload: Value) {
+        lock(shared).calls.push(Call {
+            conn,
+            method: method.to_owned(),
+            payload,
+        });
+    }
+
+    /// Send `bytes` on data connection `index` (the latest when `None`) and
+    /// wait until they are written.
+    fn push_data(shared: &Shared, index: Option<usize>, bytes: &[u8]) {
+        let tx = {
+            let st = lock(shared);
+            let i = index.unwrap_or(st.data.len() - 1);
+            st.data[i].clone()
+        };
+        let (ack, acked) = mpsc::sync_channel(1);
+        tx.send(DataAct::Send(bytes.to_vec(), ack)).unwrap();
+        acked.recv_timeout(T).unwrap();
+    }
+
+    fn close_data(shared: &Shared, code: u16, reason: &'static str) {
+        let tx = lock(shared).data.last().unwrap().clone();
+        tx.send(DataAct::Close(code, reason)).unwrap();
+    }
+
+    fn marker_apc(json: &Value) -> Vec<u8> {
+        let mut v = format!("\x1b_rex1;{NONCE};").into_bytes();
+        v.extend_from_slice(json.to_string().as_bytes());
+        v.extend_from_slice(b"\x1b\\");
+        v
+    }
+
+    fn resize_apc(cols: u32, rows: u32) -> Vec<u8> {
+        marker_apc(&json!({"type": "resize", "cols": cols, "rows": rows}))
+    }
+
+    fn welcome(token: u8) -> Vec<u8> {
+        let mut w = vec![0x81];
+        w.extend_from_slice(&[token; 16]);
+        w.extend_from_slice(&[0, 0, 0]);
+        w.extend_from_slice(&60_000u32.to_le_bytes());
+        w.extend_from_slice(&NONCE.to_le_bytes());
+        w
+    }
+
+    struct Fake {
+        _scratch: Scratch,
+        path: PathBuf,
+        shared: Shared,
+        stop: Arc<AtomicBool>,
+        acceptor: Option<JoinHandle<()>>,
+    }
+
+    impl Fake {
+        fn start(
+            handler: impl Fn(&Shared, &str, &Value) -> Answer + Send + Sync + 'static,
+        ) -> Self {
+            let scratch = Scratch::new("relay");
+            let path = scratch.sock();
+            let listener = UnixListener::bind(&path).unwrap();
+            let shared: Shared = Arc::default();
+            let stop = Arc::new(AtomicBool::new(false));
+            let handler: Handler = Arc::new(handler);
+            let (s, st) = (Arc::clone(&shared), Arc::clone(&stop));
+            let acceptor = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if st.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { break };
+                    let (s, h) = (Arc::clone(&s), Arc::clone(&handler));
+                    thread::spawn(move || serve(stream, &s, &h));
+                }
+            });
+            Self {
+                _scratch: scratch,
+                path,
+                shared,
+                stop,
+                acceptor: Some(acceptor),
+            }
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            lock(&self.shared).calls.clone()
+        }
+
+        fn methods_on(&self, conn: usize) -> Vec<String> {
+            self.calls()
+                .into_iter()
+                .filter(|c| c.conn == conn)
+                .map(|c| c.method)
+                .collect()
+        }
+
+        fn count(&self, method: &str) -> usize {
+            self.calls().iter().filter(|c| c.method == method).count()
+        }
+
+        /// Wait up to `within` for a call `want` accepts.
+        fn wait_call(&self, within: Duration, want: impl Fn(&Call) -> bool) -> Option<Call> {
+            let end = Instant::now() + within;
+            while Instant::now() < end {
+                if let Some(c) = self.calls().into_iter().find(&want) {
+                    return Some(c);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            None
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&self.path);
+            if let Some(h) = self.acceptor.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    // tungstenite fixes the callback's error type (an HTTP response).
+    #[allow(clippy::result_large_err)]
+    fn serve(stream: UnixStream, shared: &Shared, handler: &Handler) {
+        let mut path = String::new();
+        let callback = |req: &Request, mut resp: Response| {
+            path = req.uri().path().to_owned();
+            let proto = if path == "/api/data" {
+                "rex.data.terminal.v1"
+            } else {
+                "rex.control.v1"
+            };
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", proto.parse().unwrap());
+            Ok::<_, ErrorResponse>(resp)
+        };
+        let Ok(ws) = tungstenite::accept_hdr(stream, callback) else {
+            return;
+        };
+        if path == "/api/data" {
+            serve_data(ws, shared);
+        } else {
+            serve_control(ws, shared, handler);
+        }
+    }
+
+    fn serve_control(mut ws: Ws, shared: &Shared, handler: &Handler) {
+        let conn = {
+            let mut st = lock(shared);
+            st.controls += 1;
+            st.controls - 1
+        };
+        loop {
+            match ws.read() {
+                Ok(Message::Text(t)) => {
+                    let hello: Value = serde_json::from_str(t.as_str()).unwrap();
+                    assert_eq!(hello["type"], "hello");
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+        ws.send(Message::text(welcome_json(1 << 22, 31))).unwrap();
+        loop {
+            let text = match ws.read() {
+                Ok(Message::Text(t)) => t.to_string(),
+                Ok(Message::Close(_)) => {
+                    record(shared, conn, "control.closed", Value::Null);
+                    let _ = ws.flush();
+                    return;
+                }
+                Ok(_) => continue,
+                Err(_) => {
+                    record(shared, conn, "control.gone", Value::Null);
+                    return;
+                }
+            };
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let method = req["method"].as_str().unwrap().to_owned();
+            let payload = req.get("payload").cloned().unwrap_or(Value::Null);
+            record(shared, conn, &method, payload.clone());
+            let reply = match handler(shared, &method, &payload) {
+                Answer::Ok(p) => {
+                    json!({"type": "response", "id": req["id"], "seq": 0, "payload": p})
+                }
+                Answer::Fail(code, status) => json!({"type": "response", "id": req["id"],
+                    "seq": 0, "error": {"code": code, "message": "fake", "status": status}}),
+                Answer::Hang => continue,
+                Answer::DropConn => return,
+            };
+            if ws.send(Message::text(reply.to_string())).is_err() {
+                return;
+            }
+        }
+    }
+
+    fn serve_data(mut ws: Ws, shared: &Shared) {
+        let (tx, rx) = mpsc::channel();
+        let index = {
+            let mut st = lock(shared);
+            st.data.push(tx);
+            st.sent.push(0);
+            st.data.len() - 1
+        };
+        let first = loop {
+            match ws.read() {
+                Ok(Message::Binary(b)) => break b.to_vec(),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        };
+        let send = |ws: &mut Ws, bytes: &[u8]| {
+            ws.send(Message::binary(bytes.to_vec())).unwrap();
+            lock(shared).sent[index] += bytes.len() as u64;
+        };
+        match first[0] {
+            0x01 => {
+                assert_eq!(first.len(), 17);
+                record(shared, index, "data.hello", json!({"index": index}));
+                ws.send(Message::binary(welcome(1))).unwrap();
+                let mut opening = b"GHOSTSNP\x01\x00\x00\x00snapshot bytes".to_vec();
+                opening.extend(resize_apc(80, 24));
+                send(&mut ws, &opening);
+            }
+            0x02 => {
+                let mut n = [0u8; 8];
+                n.copy_from_slice(&first[17..25]);
+                record(
+                    shared,
+                    index,
+                    "data.resume",
+                    json!({"index": index, "consumed": u64::from_le_bytes(n)}),
+                );
+                ws.send(Message::binary(welcome(2))).unwrap();
+            }
+            other => panic!("unexpected handshake 0x{other:02x}"),
+        }
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        loop {
+            match rx.try_recv() {
+                Ok(DataAct::Send(bytes, ack)) => {
+                    send(&mut ws, &bytes);
+                    let _ = ack.send(());
+                    continue;
+                }
+                Ok(DataAct::Close(code, reason)) => {
+                    let _ = ws.close(Some(CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.into(),
+                    }));
+                    let end = Instant::now() + Duration::from_secs(1);
+                    while Instant::now() < end && ws.read().is_ok() {}
+                    return;
+                }
+                Err(_) => {}
+            }
+            match ws.read() {
+                Ok(Message::Close(frame)) => {
+                    let code = frame.map(|f| u16::from(f.code));
+                    record(
+                        shared,
+                        index,
+                        "data.close",
+                        json!({"index": index, "code": code}),
+                    );
+                    let _ = ws.flush();
+                    return;
+                }
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => {
+                    record(shared, index, "data.gone", json!({"index": index}));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn block_of(payload: &Value) -> String {
+        payload["block_id"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// The fake's default answers for session S.
+    fn standard(_shared: &Shared, method: &str, payload: &Value) -> Answer {
+        match method {
+            "session.attach" => Answer::Ok(json!({"client_id": "client:c", "view": view_json()})),
+            "session.view" => Answer::Ok(view_json()),
+            "session.own_block" | "session.disown_block" => Answer::Ok(json!({"blocks": []})),
+            "data.connect" => Answer::Ok(json!({"ticket": TICKET, "expires_in_ms": 60000})),
+            "com.superlogical.terminal.format" => {
+                let content = format!("SEED<{}>", block_of(payload));
+                Answer::Ok(json!({"content": content, "total": content.len(), "eof": true}))
+            }
+            "com.superlogical.terminal.modes" => {
+                Answer::Ok(json!({"screen": "primary", "modes": []}))
+            }
+            "com.superlogical.terminal.write" => Answer::Ok(json!({"bytes_written": 1})),
+            "com.superlogical.terminal.title" => Answer::Ok(json!({"title": ""})),
+            "com.superlogical.terminal.process" => {
+                Answer::Ok(json!({"last_exit": {"exit_code": 0}}))
+            }
+            "session.list_blocks" => Answer::Ok(json!({"blocks": [
+                {"block_id": "block:a1", "label": "", "placement": "placed"},
+                {"block_id": "block:a2", "label": "", "placement": "placed"}]})),
+            _ => Answer::Ok(json!({})),
+        }
+    }
+
+    fn tuning() -> Tuning {
+        Tuning {
+            call_timeout: Duration::from_secs(2),
+            live_timeout: Duration::from_secs(2),
+            ..Tuning::default()
+        }
+    }
+
+    fn open(
+        fake: &Fake,
+        regs: &Regs,
+        read_only: bool,
+        resume: &ResumeTarget,
+        tuning: Tuning,
+    ) -> DualHandle {
+        open_attach(AttachParams {
+            socket: &fake.path,
+            bare: BARE,
+            session_id: S.to_owned(),
+            rows: 30,
+            cols: 100,
+            read_only,
+            resume,
+            blocks: Arc::clone(&regs.blocks),
+            windows: Arc::clone(&regs.windows),
+            tuning,
+        })
+        .expect("open_attach")
+    }
+
+    /// The receiver on a thread of its own, its messages (but `Other`) on a
+    /// channel.
+    struct Pump {
+        rx: mpsc::Receiver<MuxServerMsg>,
+        done: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    fn pump(mut receiver: Box<dyn MuxReceiver>) -> Pump {
+        let (tx, rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let d = Arc::clone(&done);
+        let handle = thread::spawn(move || {
+            while let Some(msg) = receiver.recv() {
+                if !matches!(msg, MuxServerMsg::Other) && tx.send(msg).is_err() {
+                    break;
+                }
+            }
+            drop(receiver);
+            d.store(true, Ordering::SeqCst);
+        });
+        Pump {
+            rx,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    impl Pump {
+        /// Render chunks, and every exit, until `want` accepts the joined
+        /// renders or `within` passes.
+        fn renders_until(
+            &self,
+            within: Duration,
+            mut want: impl FnMut(&[u8]) -> bool,
+        ) -> (Vec<Vec<u8>>, Vec<String>, bool) {
+            let end = Instant::now() + within;
+            let (mut chunks, mut exits, mut all) = (Vec::new(), Vec::new(), Vec::new());
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match self.rx.recv_timeout(left) {
+                    Ok(MuxServerMsg::Render(b)) => {
+                        all.extend_from_slice(&b);
+                        chunks.push(b);
+                        if want(&all) {
+                            return (chunks, exits, true);
+                        }
+                    }
+                    Ok(MuxServerMsg::Event(MuxEvent::Exit { reason })) => exits.push(reason),
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+            (chunks, exits, false)
+        }
+
+        fn first_render(&self) -> Vec<u8> {
+            loop {
+                match self.rx.recv_timeout(T).expect("a render") {
+                    MuxServerMsg::Render(b) => return b,
+                    MuxServerMsg::Event(e) => panic!("event before the seed: {e:?}"),
+                    _ => {}
+                }
+            }
+        }
+
+        fn next_event(&self, within: Duration) -> Option<MuxEvent> {
+            let end = Instant::now() + within;
+            while let Some(left) = end.checked_duration_since(Instant::now()) {
+                match self.rx.recv_timeout(left) {
+                    Ok(MuxServerMsg::Event(e)) => return Some(e),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+
+        /// Whether the receiver thread ended within `within`.
+        fn ended_within(&mut self, within: Duration) -> bool {
+            let end = Instant::now() + within;
+            while Instant::now() < end {
+                if self.done.load(Ordering::SeqCst) {
+                    if let Some(h) = self.handle.take() {
+                        h.join().unwrap();
+                    }
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            false
+        }
+    }
+
+    fn position(methods: &[String], m: &str) -> usize {
+        methods
+            .iter()
+            .position(|x| x == m)
+            .unwrap_or_else(|| panic!("{m} was not called: {methods:?}"))
+    }
+
+    // ─── Against the fake ────────────────────────────────────────────────
+
+    #[test]
+    fn a_read_write_attach_owns_resizes_connects_and_seeds_in_order() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let handle = open(&fake, &regs, false, &ResumeTarget::default(), tuning());
+        assert_eq!(handle.session_name, BARE);
+        assert!(
+            handle.resumed_view.is_none(),
+            "a hint-less attach on the focus"
+        );
+        let m = fake.methods_on(0);
+        assert_eq!(m[0], "session.attach");
+        let own = position(&m, "session.own_block");
+        let resize = position(&m, "com.superlogical.terminal.resize");
+        let connect = position(&m, "data.connect");
+        let format = position(&m, "com.superlogical.terminal.format");
+        assert!(
+            own < resize && resize < connect && connect < format,
+            "{m:?}"
+        );
+        let calls = fake.calls();
+        let own_call = calls
+            .iter()
+            .find(|c| c.method == "session.own_block")
+            .unwrap();
+        assert_eq!(
+            own_call.payload,
+            json!({"session_id": S, "block_ids": ["block:a1"], "mode": "take"})
+        );
+        let resize_call = calls
+            .iter()
+            .find(|c| c.method == "com.superlogical.terminal.resize")
+            .unwrap();
+        assert_eq!(
+            resize_call.payload,
+            json!({"session_id": S, "block_id": "block:a1",
+                   "args": {"columns": 100, "rows": 30}})
+        );
+        let fmt = calls
+            .iter()
+            .find(|c| c.method == "com.superlogical.terminal.format")
+            .unwrap();
+        assert_eq!(fmt.payload["args"]["format"], "vt");
+        assert_eq!(fmt.payload["args"]["extra_kitty_keyboard"], true);
+        drop(handle);
+
+        // Read-only: neither own nor resize, on its own control connection.
+        let fake = Fake::start(standard);
+        let handle = open(&fake, &regs, true, &ResumeTarget::default(), tuning());
+        let m = fake.methods_on(0);
+        assert!(
+            !m.iter()
+                .any(|x| x == "session.own_block" || x.ends_with(".resize")),
+            "{m:?}"
+        );
+        assert!(m.contains(&"com.superlogical.terminal.format".to_owned()));
+        drop(handle);
+    }
+
+    #[test]
+    fn the_seed_comes_first_and_bytes_before_the_format_reply_are_dropped() {
+        let fake = Fake::start(|shared, method, payload| {
+            if method == "com.superlogical.terminal.format" {
+                // Output that lands before the reply: already in the seed.
+                push_data(shared, None, b"PRE-REPLY");
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        push_data(&fake.shared, None, b"AFTER");
+        let pump = pump(receiver);
+        let first = pump.first_render();
+        assert!(first.starts_with(SEED_RESET), "{first:?}");
+        assert!(contains(&first, b"SEED<block:a1>"));
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"AFTER"));
+        assert!(found && exits.is_empty());
+        assert!(
+            !chunks.iter().any(|c| contains(c, b"PRE-REPLY")),
+            "{chunks:?}"
+        );
+    }
+
+    #[test]
+    fn a_mid_stream_resize_redraws_the_layout_at_the_new_size() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, true, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        let a1 = regs.pane("block:a1");
+        let pane = |snap: &LayoutSnapshot| {
+            let tab = snap.tabs.iter().find(|t| t.active).unwrap();
+            tab.panes.iter().find(|p| p.id == a1).unwrap().clone()
+        };
+        assert!(sender.has_sync_layout());
+        // The snapshot's resize: 80x24, split in half.
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let p = pane(&snap);
+        assert_eq!((p.cols, p.rows, p.is_focused), (40, 24, true));
+        let mut bytes = resize_apc(60, 14);
+        bytes.extend_from_slice(b"MARK");
+        push_data(&fake.shared, None, &bytes);
+        assert!(pump.renders_until(T, |all| contains(all, b"MARK")).2);
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let p = pane(&snap);
+        assert_eq!((p.cols, p.rows), (30, 14));
+        assert!(snap.tabs[0].active && !snap.tabs[1].active);
+    }
+
+    #[test]
+    fn a_re_point_disowns_closes_with_1000_and_re_seeds_without_an_exit() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        assert!(contains(&pump.first_render(), b"SEED<block:a1>"));
+        let before = fake.calls().len();
+        sender
+            .focus_pane(PaneRef::terminal(regs.pane("block:a2")))
+            .unwrap();
+        let after: Vec<Call> = fake.calls()[before..].to_vec();
+        let names: Vec<String> = after.iter().map(|c| c.method.clone()).collect();
+        let focus = position(&names, "session.focus_block");
+        let disown = position(&names, "session.disown_block");
+        let closed = position(&names, "data.close");
+        let own = position(&names, "session.own_block");
+        let connect = position(&names, "data.connect");
+        let format = position(&names, "com.superlogical.terminal.format");
+        assert!(
+            focus < disown && disown < closed && closed < own && own < connect && connect < format,
+            "{names:?}"
+        );
+        assert_eq!(after[disown].payload["block_ids"], json!(["block:a1"]));
+        assert_eq!(after[closed].payload, json!({"index": 0, "code": 1000}));
+        assert_eq!(after[own].payload["block_ids"], json!(["block:a2"]));
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a2>"));
+        assert!(found, "{chunks:?}");
+        assert!(exits.is_empty());
+        let reseed = chunks
+            .iter()
+            .find(|c| contains(c, b"SEED<block:a2>"))
+            .unwrap();
+        assert!(reseed.starts_with(SEED_RESET));
+        // The new stream is forwarded; still no exit.
+        push_data(&fake.shared, None, b"FROM-A2");
+        let (_, exits, found) = pump.renders_until(T, |all| contains(all, b"FROM-A2"));
+        assert!(found && exits.is_empty());
+        // The new stream's layout marks a2.
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let tab = snap.tabs.iter().find(|t| t.active).unwrap();
+        assert!(
+            tab.panes
+                .iter()
+                .any(|p| p.id == regs.pane("block:a2") && p.is_focused)
+        );
+
+        // A tab move picks the window's terminal: t3 behind a plugin focus.
+        sender.go_to_tab(regs.tab("window:w2")).unwrap();
+        assert!(
+            pump.renders_until(T, |all| contains(all, b"SEED<block:t3>"))
+                .2
+        );
+        let calls = fake.calls();
+        let focus_window = calls
+            .iter()
+            .find(|c| c.method == "session.focus_window")
+            .unwrap();
+        assert_eq!(focus_window.payload["window_id"], "window:w2");
+        // Another session's pane is refused without a call.
+        let before = fake.calls().len();
+        assert!(
+            sender
+                .focus_pane(PaneRef::terminal(regs.pane("block:x")))
+                .is_err()
+        );
+        assert!(sender.focus_pane(PaneRef::terminal(9999)).is_err());
+        assert!(sender.go_to_tab(regs.tab("window:x")).is_err());
+        assert_eq!(fake.calls().len(), before);
+    }
+
+    #[test]
+    fn a_read_only_attach_changes_nothing_on_rex() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, true, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        // The program turned mouse reporting on: still no wheel on read-only.
+        push_data(&fake.shared, None, b"\x1b[?1000h\x1b[?1006hM");
+        assert!(pump.renders_until(T, |all| contains(all, b"hM")).2);
+        sender.send_input_chars("echo nope\n").unwrap();
+        sender.send_input_bytes(b"x".to_vec()).unwrap();
+        sender.send_mouse(MuxMouseKind::WheelUp, 1, 1).unwrap();
+        sender.send_resize(10, 40).unwrap();
+        let err = sender
+            .toggle_fullscreen(
+                PaneRef::terminal(regs.pane("block:a1")),
+                FullscreenHint {
+                    is_floating: false,
+                    floating_visible: false,
+                    is_focused_floating: false,
+                    tab_fullscreen: false,
+                    target_is_relay_focus: true,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), READ_ONLY_REFUSAL);
+        // A focus move re-points this stream without moving Rex focus.
+        sender
+            .focus_pane(PaneRef::terminal(regs.pane("block:a2")))
+            .unwrap();
+        assert!(
+            pump.renders_until(T, |all| contains(all, b"SEED<block:a2>"))
+                .2
+        );
+        thread::sleep(Duration::from_millis(100));
+        for c in fake.calls() {
+            assert!(
+                !matches!(
+                    c.method.as_str(),
+                    "com.superlogical.terminal.write"
+                        | "com.superlogical.terminal.resize"
+                        | "session.own_block"
+                        | "session.disown_block"
+                        | "session.focus_block"
+                        | "session.focus_window"
+                        | "session.zoom_block"
+                ),
+                "read-only attach called {}",
+                c.method
+            );
+        }
+        drop(sender);
+    }
+
+    #[test]
+    fn a_block_close_4000_ends_with_pane_exited() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let mut pump = pump(receiver);
+        pump.first_render();
+        close_data(&fake.shared, 4000, "block closed");
+        assert_eq!(
+            pump.next_event(T),
+            Some(MuxEvent::Exit {
+                reason: PANE_EXITED_REASON.into()
+            })
+        );
+        assert!(pump.ended_within(T));
+    }
+
+    #[test]
+    fn a_child_exit_confirmed_by_process_ends_with_pane_exited() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        push_data(
+            &fake.shared,
+            None,
+            &marker_apc(&json!({"type": "child_exited", "exit_code": 0})),
+        );
+        assert_eq!(
+            pump.next_event(T),
+            Some(MuxEvent::Exit {
+                reason: PANE_EXITED_REASON.into()
+            })
+        );
+        assert_eq!(fake.count("com.superlogical.terminal.process"), 1);
+    }
+
+    #[test]
+    fn a_1001_resumes_with_the_exact_byte_count() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        push_data(&fake.shared, None, b"one ");
+        assert!(pump.renders_until(T, |all| contains(all, b"one ")).2);
+        let sent = lock(&fake.shared).sent[0];
+        close_data(&fake.shared, 1001, "keepalive timeout");
+        let resume = fake
+            .wait_call(T, |c| c.method == "data.resume")
+            .expect("a RESUME");
+        assert_eq!(resume.payload["consumed"], json!(sent));
+        push_data(&fake.shared, Some(1), b"two");
+        let (_, exits, found) = pump.renders_until(T, |all| contains(all, b"two"));
+        assert!(found && exits.is_empty());
+        assert_eq!(
+            fake.count("com.superlogical.terminal.format"),
+            1,
+            "no re-seed"
+        );
+        assert_eq!(fake.count("data.connect"), 1, "no new ticket");
+    }
+
+    #[test]
+    fn a_1013_takes_a_new_ticket_and_re_seeds() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        close_data(&fake.shared, 1013, "data reconnect required");
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty());
+        assert!(chunks.last().unwrap().starts_with(SEED_RESET));
+        assert_eq!(fake.count("data.connect"), 2);
+        assert_eq!(
+            fake.count("session.own_block"),
+            1,
+            "a recovery does not re-own"
+        );
+    }
+
+    #[test]
+    fn input_is_utf8_text_in_64k_writes_and_other_bytes_are_refused() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, _receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        sender.send_input_bytes(vec![0xff, 0xfe, b'x']).unwrap();
+        sender.send_input_chars("hi").unwrap();
+        let w = fake
+            .wait_call(T, |c| c.method == "com.superlogical.terminal.write")
+            .unwrap();
+        assert_eq!(
+            w.payload,
+            json!({"session_id": S, "block_id": "block:a1", "args": {"data": "hi"}})
+        );
+        let big = "é".repeat(75_000);
+        sender.send_input_chars(&big).unwrap();
+        let end = Instant::now() + T;
+        let written = loop {
+            let writes: Vec<String> = fake
+                .calls()
+                .into_iter()
+                .filter(|c| c.method == "com.superlogical.terminal.write")
+                .map(|c| c.payload["args"]["data"].as_str().unwrap().to_owned())
+                .collect();
+            let total: usize = writes.iter().map(String::len).sum();
+            if total >= 2 + big.len() || Instant::now() > end {
+                break writes;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(written[0], "hi", "the refused bytes never reached rex");
+        assert!(written.iter().all(|w| w.len() <= WRITE_CHUNK));
+        assert_eq!(written[1..].concat(), big);
+    }
+
+    #[test]
+    fn a_wheel_is_dropped_without_mouse_mode_and_sgr_encoded_with_it() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        sender.send_mouse(MuxMouseKind::WheelUp, 3, 4).unwrap();
+        sender.send_input_chars("|").unwrap();
+        let first = fake
+            .wait_call(T, |c| c.method == "com.superlogical.terminal.write")
+            .unwrap();
+        assert_eq!(first.payload["args"]["data"], "|", "the wheel was dropped");
+        push_data(&fake.shared, None, b"\x1b[?1000h\x1b[?1006h\x1b[?2004h.");
+        assert!(pump.renders_until(T, |all| contains(all, b"h.")).2);
+        sender.send_mouse(MuxMouseKind::WheelUp, 3, 4).unwrap();
+        let wheel = fake
+            .wait_call(T, |c| {
+                c.method == "com.superlogical.terminal.write"
+                    && c.payload["args"]["data"] == "\x1b[<64;4;5M"
+            })
+            .is_some();
+        assert!(wheel);
+        sender.send_input_chars("ls\ncd\n").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.payload["args"]["data"]
+                == "\x1b[200~ls\ncd\n\x1b[201~")
+                .is_some(),
+            "bracketed paste"
+        );
+
+        // Mouse mode reported by `modes` at seed time counts too.
+        let fake = Fake::start(|shared, method, payload| {
+            if method == "com.superlogical.terminal.modes" {
+                return Answer::Ok(json!({"screen": "alternate", "modes": [
+                    {"name": "mouse_event_normal", "number": 1000, "set": true},
+                    {"name": "mouse_format_sgr", "number": 1006, "set": true}]}));
+            }
+            standard(shared, method, payload)
+        });
+        let (mut sender, _receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        sender.send_mouse(MuxMouseKind::WheelDown, 0, 0).unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.payload["args"]["data"] == "\x1b[<65;1;1M")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn teardown_runs_once_disowns_and_closes_both_connections() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let mut pump = pump(receiver);
+        pump.first_render();
+        let mut nudge = sender.box_clone();
+        sender.send_client_exited().unwrap();
+        nudge.send_client_exited().unwrap();
+        assert!(pump.ended_within(Duration::from_secs(2)));
+        drop(sender);
+        drop(nudge);
+        assert!(
+            fake.wait_call(T, |c| c.method == "data.close" && c.payload["code"] == 1000)
+                .is_some()
+        );
+        assert!(
+            fake.wait_call(T, |c| c.method == "control.closed")
+                .is_some()
+        );
+        let disowns: Vec<Call> = fake
+            .calls()
+            .into_iter()
+            .filter(|c| c.method == "session.disown_block")
+            .collect();
+        assert_eq!(disowns.len(), 1, "{disowns:?}");
+        assert_eq!(disowns[0].payload["block_ids"], json!(["block:a1"]));
+
+        // Dropping both halves tears down the same way.
+        let fake = Fake::start(standard);
+        let (sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        drop(receiver);
+        drop(sender);
+        assert!(
+            fake.wait_call(T, |c| c.method == "session.disown_block")
+                .is_some()
+        );
+        assert!(
+            fake.wait_call(T, |c| c.method == "control.closed")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_relay_ended_stream_is_not_a_pane_exit() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let mut pump = pump(receiver);
+        pump.first_render();
+        sender
+            .relay_teardown_flag()
+            .unwrap()
+            .store(true, Ordering::SeqCst);
+        close_data(&fake.shared, 4000, "block closed");
+        assert!(pump.ended_within(Duration::from_secs(2)));
+        assert!(pump.next_event(Duration::from_millis(50)).is_none());
+        assert_eq!(fake.count("session.list_blocks"), 0, "no probe");
+    }
+
+    #[test]
+    fn a_lost_control_connection_ends_as_a_session_exit() {
+        let fake = Fake::start(|shared, method, payload| {
+            if method == "session.view" {
+                return Answer::DropConn;
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (mut sender, receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning()).split();
+        let pump = pump(receiver);
+        pump.first_render();
+        assert!(sender.query_layout_result().unwrap().is_err());
+        assert_eq!(
+            pump.next_event(T),
+            Some(MuxEvent::Exit {
+                reason: CONTROL_LOST_REASON.into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_hung_server_blocks_neither_input_nor_teardown_past_their_deadlines() {
+        let fake = Fake::start(|shared, method, payload| match method {
+            "com.superlogical.terminal.write" | "session.disown_block" => Answer::Hang,
+            _ => standard(shared, method, payload),
+        });
+        let regs = Regs::new();
+        let wait = Duration::from_millis(200);
+        let tuning = Tuning {
+            input_wait: wait,
+            outbox_cap: 64,
+            ..tuning()
+        };
+        let (mut sender, _receiver) =
+            open(&fake, &regs, false, &ResumeTarget::default(), tuning).split();
+        let mut refused = false;
+        for _ in 0..6 {
+            let started = Instant::now();
+            let result = sender.send_input_chars(&"a".repeat(40));
+            let took = started.elapsed();
+            assert!(took < wait + Duration::from_millis(300), "took {took:?}");
+            refused |= result.is_err();
+        }
+        assert!(refused, "a full outbox refuses once its wait is over");
+        let started = Instant::now();
+        sender.send_client_exited().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn the_backend_opens_an_attach_and_resumes_a_hinted_pane() {
+        use super::super::backend::RexBackend;
+        use crate::multiplexer::MuxBackend;
+
+        let fake = Fake::start(|shared, method, payload| match method {
+            "session.list" => Answer::Ok(json!({"sessions": [{"session_id": S, "label": "w"}]})),
+            "com.superlogical.terminal.size" => Answer::Ok(json!({"columns": 100, "rows": 30})),
+            _ => standard(shared, method, payload),
+        });
+        let backend = RexBackend::new(fake.path.clone());
+        let snap = backend.query_layout(BARE).unwrap();
+        let tab = snap.tabs[0].tab_id;
+        let a2 = snap.tabs[0].panes[1].id;
+        let resume = ResumeTarget {
+            space_id: None,
+            tab_id: Some(tab),
+            pane_id: Some(a2),
+        };
+        let handle = backend
+            .open_attach_with_resume(BARE, 30, 100, false, &resume)
+            .unwrap();
+        assert_eq!(
+            handle.resumed_view,
+            Some(ResumedView {
+                space_id: String::new(),
+                tab_id: tab,
+                pane: PaneRef::terminal(a2),
+            })
+        );
+        let (_s, receiver) = handle.split();
+        let pump = pump(receiver);
+        assert!(contains(&pump.first_render(), b"SEED<block:a2>"));
+
+        // A session Rex does not know is an unknown session.
+        let fake = Fake::start(|_, method, _| match method {
+            "session.attach" => Answer::Fail("session_not_found", 404),
+            _ => Answer::Ok(json!({})),
+        });
+        let backend = RexBackend::new(fake.path.clone());
+        let Err(err) = backend.open_attach(BARE, 30, 100, false) else {
+            panic!("attached to a missing session");
+        };
+        assert!(UnknownSession::in_chain(&err), "{err:#}");
+    }
+
+    // ─── Live smoke ──────────────────────────────────────────────────────
+
+    /// A control client of the test's own, attached to the smoke session,
+    /// to read what Rex reports.
+    struct Probe {
+        client: ControlClient,
+        session: String,
+    }
+
+    impl Probe {
+        fn call(&self, method: &str, payload: Value) -> Value {
+            self.client
+                .call_timeout(method, payload, T)
+                .unwrap_or_else(|e| panic!("{method}: {e}"))
+        }
+
+        fn block_call(&self, method: &str, block: &str, args: Value) -> Value {
+            self.call(method, api::block_call_payload(&self.session, block, args))
+        }
+
+        fn view(&self) -> SessionView {
+            decode(
+                self.call(method::SESSION_VIEW, api::session_payload(&self.session)),
+                "view",
+            )
+            .unwrap()
+        }
+
+        fn blocks(&self) -> Vec<String> {
+            self.view()
+                .windows
+                .iter()
+                .flat_map(|w| &w.layers)
+                .flat_map(|l| &l.blocks)
+                .filter_map(|b| b.block_id.clone())
+                .collect()
+        }
+
+        /// The last 4 KiB of `block`'s screen as text.
+        fn text_tail(&self, block: &str) -> String {
+            let first = self.block_call(
+                method::TERMINAL_FORMAT,
+                block,
+                json!({"format": "text", "max_bytes": 4096}),
+            );
+            let first: FormatResult = decode(first, "format").unwrap();
+            let Some(id) = first.id else {
+                return first.content;
+            };
+            let total = first.total.unwrap_or(0);
+            let tail = self.block_call(
+                method::TERMINAL_BLOB_READ,
+                block,
+                json!({"id": id, "offset": total.saturating_sub(4096), "max_bytes": 8192}),
+            );
+            decode::<BlobReadResult>(tail, "blob_read").unwrap().data
+        }
+
+        fn wait_text(&self, block: &str, needle: &str) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < end {
+                if self.text_tail(block).contains(needle) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("{needle} never appeared in {block}");
+        }
+
+        fn size(&self, block: &str) -> (u32, u32) {
+            let v = self.block_call(method::TERMINAL_SIZE, block, json!({}));
+            let s: api::TerminalSize = decode(v, "size").unwrap();
+            (s.columns, s.rows)
+        }
+
+        fn wait_size(&self, block: &str, want: (u32, u32)) {
+            let end = Instant::now() + T;
+            while Instant::now() < end {
+                if self.size(block) == want {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            panic!("{block} never became {want:?}: {:?}", self.size(block));
+        }
+
+        fn owner(&self, block: &str) -> Option<String> {
+            let v = self.call(
+                method::SESSION_LIST_BLOCKS,
+                api::session_payload(&self.session),
+            );
+            let list: BlockList = decode(v, "list_blocks").unwrap();
+            list.blocks
+                .into_iter()
+                .find(|b| b.block_id.as_deref() == Some(block))
+                .and_then(|b| b.owner)
+        }
+    }
+
+    struct KillOnDrop<'a> {
+        backend: &'a super::super::backend::RexBackend,
+        bare: String,
+    }
+
+    impl Drop for KillOnDrop<'_> {
+        fn drop(&mut self) {
+            use crate::multiplexer::MuxBackend;
+            println!(
+                "cleanup kill_session {}: {:?}",
+                self.bare,
+                self.backend.kill_session(&self.bare).map(|a| a.ok)
+            );
+        }
+    }
+
+    fn pane_from_ack(ack: &crate::multiplexer::ActionAck) -> u32 {
+        ack.info
+            .as_deref()
+            .and_then(|i| i.strip_prefix("terminal_"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no pane in {ack:?}"))
+    }
+
+    /// The seed of a fresh attach: every render until the output is quiet.
+    fn seed_of(pump: &Pump) -> Vec<u8> {
+        let mut seed = Vec::new();
+        while let Ok(msg) = pump.rx.recv_timeout(Duration::from_millis(1500)) {
+            if let MuxServerMsg::Render(b) = msg {
+                seed.extend(b);
+            }
+        }
+        seed
+    }
+
+    /// Run against a live Rex server on devbox:
+    /// `MUXRD_REX_SOCKET=/path/to/server.sock cargo test -p muxrd live_attach_smoke -- --ignored --nocapture`
+    ///
+    /// Touches only the session it creates (label `muxr-smoke`) and destroys
+    /// it at the end, also when an assertion fails.
+    #[test]
+    #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
+    fn live_attach_smoke() {
+        use super::super::backend::{REX_ID_PREFIX, RexBackend};
+        use super::super::paths::RexSocket;
+        use crate::multiplexer::{MuxBackend, SplitDirection};
+
+        let socket = RexSocket::resolve_checked()
+            .expect("MUXRD_REX_SOCKET must name a rex socket that passes the ownership check");
+        let backend = RexBackend::connect(socket.path.clone()).expect("connect");
+        let created = backend.create_session("muxr-smoke", None).unwrap();
+        assert!(created.ok, "{created:?}");
+        let bare = created
+            .info
+            .as_deref()
+            .and_then(|i| i.strip_prefix(REX_ID_PREFIX))
+            .unwrap()
+            .to_owned();
+        let _guard = KillOnDrop {
+            backend: &backend,
+            bare: bare.clone(),
+        };
+        let probe = Probe {
+            client: ControlClient::connect(&socket.path, T).unwrap(),
+            session: format!("session:{bare}"),
+        };
+        probe.call(method::SESSION_ATTACH, api::session_payload(&probe.session));
+        let snap = backend.query_layout(&bare).unwrap();
+        let tab = snap.tabs[0].tab_id;
+        let p1 = snap.tabs[0].panes[0].id;
+        let block1 = probe.blocks()[0].clone();
+        println!("session {bare}: tab {tab}, pane {p1} = {block1}");
+
+        // (a) seed, size, input, no rex markers.
+        let ack = backend
+            .write_to_pane(
+                &bare,
+                PaneRef::terminal(p1),
+                b"echo seeded-$((40+2))\n".to_vec(),
+            )
+            .unwrap();
+        assert!(ack.ok);
+        probe.wait_text(&block1, "seeded-42");
+        let started = Instant::now();
+        let (mut rw, rw_rx) = backend.open_attach(&bare, 30, 100, false).unwrap().split();
+        let mut rw_pump = pump(rw_rx);
+        let first = rw_pump.first_render();
+        println!(
+            "(a) attached in {:?}; first render {} bytes",
+            started.elapsed(),
+            first.len()
+        );
+        assert!(first.starts_with(SEED_RESET));
+        assert!(
+            contains(&first, b"seeded-42"),
+            "{:?}",
+            String::from_utf8_lossy(&first)
+        );
+        probe.wait_size(&block1, (100, 30));
+        rw.send_input_chars("echo live-$((6*7))\n").unwrap();
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| contains(all, b"live-42"));
+        assert!(
+            found && exits.is_empty(),
+            "exits {exits:?}, output {:?}",
+            String::from_utf8_lossy(&chunks.concat())
+        );
+        assert!(!chunks.iter().any(|c| contains(c, b"\x1b_rex1;")));
+        println!("(a) ok: seed, 100x30, live-42 forwarded");
+
+        // (b) resize.
+        rw.send_resize(25, 90).unwrap();
+        probe.wait_size(&block1, (90, 25));
+        println!("(b) ok: 90x25");
+
+        // (c) layout at the current size.
+        let end = Instant::now() + T;
+        let pane = loop {
+            let snap = rw.query_layout_result().unwrap().unwrap();
+            assert_eq!(snap.tabs.len(), 1);
+            let p = snap.tabs[0]
+                .panes
+                .iter()
+                .find(|p| p.id == p1)
+                .unwrap()
+                .clone();
+            if (p.cols, p.rows) == (90, 25) || Instant::now() > end {
+                break p;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!((pane.cols, pane.rows), (90, 25));
+        println!("(c) ok: {pane:?}");
+
+        // (d) a second pane, a re-point to it, and back.
+        let ack = backend
+            .new_pane(&bare, false, None, Some(SplitDirection::Right))
+            .unwrap();
+        let p2 = pane_from_ack(&ack);
+        let block2 = probe.blocks().into_iter().find(|b| *b != block1).unwrap();
+        backend
+            .write_to_pane(
+                &bare,
+                PaneRef::terminal(p2),
+                b"echo pane-two-$((3*3))\n".to_vec(),
+            )
+            .unwrap();
+        probe.wait_text(&block2, "pane-two-9");
+        rw.focus_pane(PaneRef::terminal(p2)).unwrap();
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| {
+            let start = all.windows(SEED_RESET.len()).rposition(|w| w == SEED_RESET);
+            start.is_some_and(|s| contains(&all[s..], b"pane-two-9"))
+        });
+        assert!(found, "no re-seed with the marker: {} chunks", chunks.len());
+        assert!(exits.is_empty(), "{exits:?}");
+        rw.focus_pane(PaneRef::terminal(p1)).unwrap();
+        let (_, exits, found) = rw_pump.renders_until(T, |all| {
+            let start = all.windows(SEED_RESET.len()).rposition(|w| w == SEED_RESET);
+            start.is_some_and(|s| contains(&all[s..], b"live-42"))
+        });
+        assert!(found && exits.is_empty());
+        println!("(d) ok: re-pointed to pane {p2} and back, no exit");
+
+        // (e) a read-only attach to the first pane.
+        let resume = ResumeTarget {
+            space_id: None,
+            tab_id: Some(tab),
+            pane_id: Some(p1),
+        };
+        let (mut ro, ro_rx) = backend
+            .open_attach_with_resume(&bare, 30, 100, true, &resume)
+            .unwrap()
+            .split();
+        let mut ro_pump = pump(ro_rx);
+        let ro_first = ro_pump.first_render();
+        assert!(ro_first.starts_with(SEED_RESET) && contains(&ro_first, b"live-42"));
+        ro.send_input_chars("echo nope-$((1+1))\n").unwrap();
+        ro.send_resize(10, 40).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(probe.size(&block1), (90, 25));
+        assert!(!probe.text_tail(&block1).contains("nope-2"));
+        rw.send_input_chars("echo both-$((5*5))\n").unwrap();
+        let (_, exits, found) = ro_pump.renders_until(T, |all| contains(all, b"both-25"));
+        assert!(found && exits.is_empty());
+        println!("(e) ok: read-only attach saw both-25 and changed nothing");
+
+        // (f) teardown of both.
+        let started = Instant::now();
+        rw.send_client_exited().unwrap();
+        ro.send_client_exited().unwrap();
+        assert!(rw_pump.ended_within(Duration::from_secs(2)));
+        assert!(ro_pump.ended_within(Duration::from_secs(2)));
+        assert!(rw_pump.next_event(Duration::from_millis(10)).is_none());
+        assert!(ro_pump.next_event(Duration::from_millis(10)).is_none());
+        let end = Instant::now() + Duration::from_secs(2);
+        while probe.owner(&block1).is_some() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(probe.owner(&block1), None);
+        println!(
+            "(f) ok: both ended in {:?}, owner cleared",
+            started.elapsed()
+        );
+        drop((rw, ro));
+
+        // (g) deep scrollback.
+        let ack = backend
+            .new_pane(&bare, false, None, Some(SplitDirection::Down))
+            .unwrap();
+        let p3 = pane_from_ack(&ack);
+        println!("(g) pane {p3}");
+        let block3 = probe
+            .blocks()
+            .into_iter()
+            .find(|b| *b != block1 && *b != block2)
+            .unwrap();
+        backend
+            .write_to_pane(&bare, PaneRef::terminal(p3), b"seq 1 200000\n".to_vec())
+            .unwrap();
+        probe.wait_text(&block3, "\n200000");
+        // The new pane holds Rex focus, so a hint-less attach lands on it
+        // (each backend below numbers panes in its own registry).
+        assert_eq!(layout::focused_block(&probe.view()), Some(block3.as_str()));
+        for cap in [SEED_CAP, 256 * 1024] {
+            let mut b = RexBackend::new(socket.path.clone());
+            b.set_attach_tuning(Tuning {
+                seed_cap: cap,
+                ..Tuning::default()
+            });
+            let started = Instant::now();
+            let (mut deep, deep_rx) = b.open_attach(&bare, 30, 100, false).unwrap().split();
+            let took = started.elapsed();
+            let deep_pump = pump(deep_rx);
+            let seed = seed_of(&deep_pump);
+            println!(
+                "(g) cap {cap}: seed {} bytes, attach took {took:?}",
+                seed.len()
+            );
+            assert!(seed.len() <= cap + SEED_RESET.len() + 64, "{}", seed.len());
+            for n in 199_990..=200_000 {
+                assert!(
+                    contains(&seed, format!("{n}\r\n").as_bytes()),
+                    "{n} missing"
+                );
+            }
+            deep.send_client_exited().unwrap();
+        }
+        println!("(g) ok");
+    }
+}

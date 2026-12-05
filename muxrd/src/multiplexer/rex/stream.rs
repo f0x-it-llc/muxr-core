@@ -449,11 +449,13 @@ impl StreamParser {
     }
 
     /// True once the snapshot is behind.
+    #[cfg(test)]
     pub fn is_live(&self) -> bool {
         self.phase == Phase::Live
     }
 
     /// Bytes currently withheld as a possible Rex message.
+    #[cfg(test)]
     pub fn held_len(&self) -> usize {
         self.held.len()
     }
@@ -866,6 +868,7 @@ impl DataConnection {
     }
 
     /// The channel nonce.
+    #[cfg(test)]
     pub fn nonce(&self) -> u64 {
         self.parser.nonce()
     }
@@ -1031,8 +1034,10 @@ mod tests {
     /// A parser already past the snapshot.
     fn live_parser(nonce: u64) -> StreamParser {
         let mut p = StreamParser::new(nonce, DEFAULT_SNAPSHOT_CAP);
+        assert!(!p.is_live());
         let items = p.feed(&apc(nonce, &resize_json(1, 1))).unwrap();
         assert_eq!(items, [StreamItem::Message(resize(1, 1))]);
+        assert!(p.is_live());
         p
     }
 
