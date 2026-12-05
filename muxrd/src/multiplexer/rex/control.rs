@@ -41,7 +41,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -61,13 +61,9 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// muxrd's own bound on one message, whatever the server allows.
 pub const CLIENT_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Events queued for the owner before the connection is closed.
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub const EVENT_QUEUE_CAP: usize = 16 * 1024;
 /// Event bytes queued for the owner before the connection is closed: the
 /// server's own backlog limit.
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub const EVENT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Bytes of requests waiting for the socket before a send waits.
 const MAX_OUTBOX_BYTES: usize = 2 * 1024 * 1024;
@@ -158,18 +154,12 @@ impl std::error::Error for RexError {}
 // ─── Events ──────────────────────────────────────────────────────────────────
 
 struct Queued {
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     event: EventEnvelope,
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     bytes: usize,
 }
 
 /// The receiving end of a client's event channel. It disconnects when the
 /// connection ends.
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct EventReceiver {
     rx: Receiver<Queued>,
     queued_bytes: Arc<AtomicUsize>,
@@ -182,24 +172,19 @@ impl fmt::Debug for EventReceiver {
 }
 
 impl EventReceiver {
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     fn take(&self, queued: Queued) -> EventEnvelope {
         self.queued_bytes.fetch_sub(queued.bytes, Ordering::AcqRel);
         queued.event
     }
 
     /// The next event, waiting up to `timeout`.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn recv_timeout(&self, timeout: Duration) -> Result<EventEnvelope, RecvTimeoutError> {
         self.rx.recv_timeout(timeout).map(|q| self.take(q))
     }
 
     /// The next event if one is queued.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
-    pub fn try_recv(&self) -> Result<EventEnvelope, TryRecvError> {
+    #[cfg(test)]
+    pub fn try_recv(&self) -> Result<EventEnvelope, mpsc::TryRecvError> {
         self.rx.try_recv().map(|q| self.take(q))
     }
 }
@@ -213,22 +198,16 @@ struct EventSink {
 
 /// Bounds of the event channel; tests shrink them.
 #[derive(Debug, Clone, Copy)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 struct EventBounds {
     cap: usize,
     max_bytes: usize,
 }
 
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 const DEFAULT_EVENT_BOUNDS: EventBounds = EventBounds {
     cap: EVENT_QUEUE_CAP,
     max_bytes: EVENT_QUEUE_MAX_BYTES,
 };
 
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 fn event_channel(bounds: EventBounds) -> (EventSink, EventReceiver) {
     let (tx, rx) = mpsc::sync_channel(bounds.cap);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
@@ -326,32 +305,47 @@ impl ControlClient {
     /// `timeout`. Events are not delivered; the server sends few to a
     /// connection that attaches to nothing.
     pub fn connect(socket: &Path, timeout: Duration) -> Result<Self, RexError> {
-        Self::open(socket, timeout, None)
+        Self::open(socket, timeout, None, None)
     }
 
     /// [`Self::connect`], with every event of a known type delivered to the
     /// returned receiver.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn connect_with_events(
         socket: &Path,
         timeout: Duration,
     ) -> Result<(Self, EventReceiver), RexError> {
-        Self::connect_with_bounds(socket, timeout, DEFAULT_EVENT_BOUNDS)
+        Self::connect_with_bounds(socket, timeout, DEFAULT_EVENT_BOUNDS, None)
     }
 
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    /// [`Self::connect`], with every event of a known type delivered to the
+    /// returned receiver, and the connection declared dead once `idle` passes
+    /// without a single frame from the server (a ping counts). The server pings
+    /// every 120 s, so an idle bound above that only fires on a silent peer.
+    pub fn connect_with_events_idle(
+        socket: &Path,
+        timeout: Duration,
+        idle: Duration,
+    ) -> Result<(Self, EventReceiver), RexError> {
+        Self::connect_with_bounds(socket, timeout, DEFAULT_EVENT_BOUNDS, Some(idle))
+    }
+
     fn connect_with_bounds(
         socket: &Path,
         timeout: Duration,
         bounds: EventBounds,
+        idle: Option<Duration>,
     ) -> Result<(Self, EventReceiver), RexError> {
         let (sink, receiver) = event_channel(bounds);
-        Ok((Self::open(socket, timeout, Some(sink))?, receiver))
+        Ok((Self::open(socket, timeout, Some(sink), idle)?, receiver))
     }
 
-    fn open(socket: &Path, timeout: Duration, events: Option<EventSink>) -> Result<Self, RexError> {
+    fn open(
+        socket: &Path,
+        timeout: Duration,
+        events: Option<EventSink>,
+        idle: Option<Duration>,
+    ) -> Result<Self, RexError> {
         let deadline = Instant::now() + timeout;
         let shown = socket.display();
         let connect_err =
@@ -403,6 +397,13 @@ impl ControlClient {
         let (reader, writer) = conn
             .split(WRITE_STALL_TIMEOUT, MAX_OUTBOX_BYTES.max(max_message_bytes))
             .map_err(|e| connect_err("split", e))?;
+        if idle.is_some() {
+            // Every frame, pings included, is a socket read: a read that
+            // times out means the server has sent nothing for `idle`.
+            reader
+                .set_read_timeout(idle)
+                .map_err(|e| connect_err("configure", e))?;
+        }
 
         let inner = Arc::new(Inner {
             calls: Mutex::new(CallTable::default()),
@@ -411,7 +412,7 @@ impl ControlClient {
         let reader_inner = Arc::clone(&inner);
         let reader = thread::Builder::new()
             .name("rex-control-reader".into())
-            .spawn(move || reader_loop(reader, &reader_inner, events))
+            .spawn(move || reader_loop(reader, &reader_inner, events, idle))
             .map_err(|e| RexError::Connect(format!("{shown}: spawn reader thread: {e}")))?;
         let info = ConnectionInfo {
             client_id: welcome.client.map(|c| c.id),
@@ -441,7 +442,6 @@ impl ControlClient {
     }
 
     /// Why the connection ended, once it has.
-    #[cfg(test)]
     pub fn disconnect_reason(&self) -> Option<String> {
         self.inner.dead_reason()
     }
@@ -596,7 +596,12 @@ impl ClassifyName for serde_json::Error {
 
 // ─── The reader thread ───────────────────────────────────────────────────────
 
-fn reader_loop(mut reader: WsReader, inner: &Inner, events: Option<EventSink>) {
+fn reader_loop(
+    mut reader: WsReader,
+    inner: &Inner,
+    events: Option<EventSink>,
+    idle: Option<Duration>,
+) {
     let why = loop {
         let text = match reader.recv() {
             Ok(WsMessage::Text(text)) => text,
@@ -604,8 +609,16 @@ fn reader_loop(mut reader: WsReader, inner: &Inner, events: Option<EventSink>) {
                 log::debug!("rex: skipping a binary message on the control connection");
                 continue;
             }
-            // No read timeout is set; treat one as a spurious wake-up.
-            Err(WsError::Timeout) => continue,
+            Err(WsError::Timeout) => match idle {
+                // The idle bound passed without a frame: the server is gone.
+                Some(idle) => {
+                    let why = format!("no frame from the server for {}s", idle.as_secs_f32());
+                    reader.abort(&why);
+                    break why;
+                }
+                // No read timeout is set; treat one as a spurious wake-up.
+                None => continue,
+            },
             Err(e) => break e.to_string(),
         };
         match api::parse_server_message(&text) {
@@ -691,6 +704,8 @@ fn deliver_event(sink: &EventSink, event: EventEnvelope, bytes: usize) -> Result
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    use std::sync::mpsc::TryRecvError;
 
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
@@ -1006,11 +1021,10 @@ pub(crate) mod tests {
     fn a_close_frame_mid_call_reports_its_reason() {
         let fake = Fake::start(|ws| {
             let _req = next_json(ws);
-            ws.close(Some(CloseFrame {
+            let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::Policy,
                 reason: "event backlog exceeded".into(),
-            }))
-            .unwrap();
+            }));
             drain(ws);
         });
         let client = ControlClient::connect(&fake.path, T).unwrap();
@@ -1103,7 +1117,8 @@ pub(crate) mod tests {
             cap: 3,
             max_bytes: 1 << 20,
         };
-        let (client, events) = ControlClient::connect_with_bounds(&fake.path, T, bounds).unwrap();
+        let (client, events) =
+            ControlClient::connect_with_bounds(&fake.path, T, bounds, None).unwrap();
         let err = client.call_timeout("go", Value::Null, T).unwrap_err();
         assert!(err.is_disconnected(), "{err}");
         // The three queued events stay readable, in order, then the channel ends.
@@ -1148,7 +1163,8 @@ pub(crate) mod tests {
             cap: 100,
             max_bytes: 1024,
         };
-        let (client, events) = ControlClient::connect_with_bounds(&fake.path, T, bounds).unwrap();
+        let (client, events) =
+            ControlClient::connect_with_bounds(&fake.path, T, bounds, None).unwrap();
         assert_eq!(
             events.recv_timeout(T).unwrap_err(),
             RecvTimeoutError::Disconnected
@@ -1198,11 +1214,10 @@ pub(crate) mod tests {
         let handle = thread::spawn(move || {
             let mut ws = accept_ws(&listener, "/api/control", "rex.control.v1");
             let _hello = next_json(&mut ws);
-            ws.close(Some(CloseFrame {
+            let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::Policy,
                 reason: "no common API revision: update the server".into(),
-            }))
-            .unwrap();
+            }));
             drain(&mut ws);
         });
         let err = ControlClient::connect(&path, T).unwrap_err();
@@ -1242,6 +1257,55 @@ pub(crate) mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(2));
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_silent_server_is_declared_dead_after_the_idle_bound() {
+        let fake = Fake::start(drain);
+        let idle = Duration::from_millis(300);
+        let (client, events) =
+            ControlClient::connect_with_events_idle(&fake.path, T, idle).unwrap();
+        let started = Instant::now();
+        assert_eq!(
+            events.recv_timeout(T).unwrap_err(),
+            RecvTimeoutError::Disconnected
+        );
+        assert!(started.elapsed() >= idle, "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!client.is_alive());
+        assert!(
+            client.disconnect_reason().unwrap().contains("no frame"),
+            "{:?}",
+            client.disconnect_reason()
+        );
+        drop(client);
+        fake.join();
+    }
+
+    #[test]
+    fn pings_keep_an_idle_bounded_connection_alive() {
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let fake = Fake::start(move |ws| {
+            while stop_rx.recv_timeout(Duration::from_millis(100)).is_err() {
+                if ws.send(Message::Ping(vec![1].into())).is_err() {
+                    return;
+                }
+            }
+            drain(ws);
+        });
+        let idle = Duration::from_millis(400);
+        let (client, events) =
+            ControlClient::connect_with_events_idle(&fake.path, T, idle).unwrap();
+        assert_eq!(
+            events
+                .recv_timeout(Duration::from_millis(1200))
+                .unwrap_err(),
+            RecvTimeoutError::Timeout
+        );
+        assert!(client.is_alive());
+        stop_tx.send(()).unwrap();
+        drop(client);
+        fake.join();
     }
 
     #[test]

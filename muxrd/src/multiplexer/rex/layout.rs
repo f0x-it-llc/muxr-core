@@ -30,7 +30,9 @@
 
 use std::collections::HashMap;
 
-use crate::multiplexer::types::{LayoutSnapshot, PaneSnapshot, ResizeDir, ResizeKind, TabSnapshot};
+use crate::multiplexer::types::{
+    AgentMark, LayoutSnapshot, PaneSnapshot, ResizeDir, ResizeKind, TabSnapshot,
+};
 
 use super::api::{Layer, LayoutNode, Rect, SessionView, Split, Window};
 use super::registry::{BlockRegistry, WindowRegistry};
@@ -299,6 +301,54 @@ pub fn unlabelled_terminals(view: &SessionView) -> Vec<&str> {
         .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
         .filter_map(|b| b.block_id.as_deref())
         .collect()
+}
+
+/// A terminal block placed in a window of a view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalPlace<'a> {
+    pub block: &'a str,
+    pub window: &'a str,
+    /// The window's label, empty when it has none.
+    pub window_label: &'a str,
+    /// The block's label, when it has a non-empty one.
+    pub label: Option<&'a str>,
+    /// Focused in its window, and that window is the active one.
+    pub focused: bool,
+}
+
+/// Every terminal block placed in `view`, window by window, back to front
+/// and in layout order.
+pub fn terminal_places(view: &SessionView) -> Vec<TerminalPlace<'_>> {
+    let mut places = Vec::new();
+    for window in &view.windows {
+        let Some(window_id) = window.window_id.as_deref() else {
+            continue;
+        };
+        let active = view.active_window_id.as_deref() == Some(window_id);
+        for block in window.layers.iter().flat_map(|l| &l.blocks) {
+            let Some(block_id) = block.block_id.as_deref() else {
+                continue;
+            };
+            if block.creator_name.as_deref() != Some(TERMINAL_CREATOR) {
+                continue;
+            }
+            places.push(TerminalPlace {
+                block: block_id,
+                window: window_id,
+                window_label: window.label.as_deref().unwrap_or_default(),
+                label: block.label.as_deref().filter(|l| !l.is_empty()),
+                focused: active && window.focused_block_id.as_deref() == Some(block_id),
+            });
+        }
+    }
+    places
+}
+
+/// Set each pane's `agent` from `mark`; plugin panes never carry one.
+pub fn stamp_agents(snapshot: &mut LayoutSnapshot, mark: impl Fn(u32) -> Option<AgentMark>) {
+    for pane in snapshot.tabs.iter_mut().flat_map(|t| &mut t.panes) {
+        pane.agent = if pane.is_plugin { None } else { mark(pane.id) };
+    }
 }
 
 /// Whether `block_id` is a terminal block placed in `window`.
@@ -760,6 +810,69 @@ mod tests {
             (1, "logs")
         );
         assert_eq!(focused_block(&v), Some("block:9"));
+    }
+
+    #[test]
+    fn terminal_places_skip_other_creators_and_mark_the_active_focus() {
+        let mut v = one_window(json!({
+            "window_id": "window:w", "label": "main", "focused_block_id": "block:1",
+            "layers": [tiled(json!({"rect": [0, 0, 1, 1], "split": {
+                "split_id": "split:s", "direction": "horizontal", "ratio": 0.5,
+                "before": {"rect": [0, 0, 0.5, 1], "block_id": "block:1"},
+                "after": {"rect": [0.5, 0, 0.5, 1], "block_id": "block:2"}}}),
+                vec![json!({"block_id": "block:1", "creator_name": "com.superlogical.terminal"}),
+                     json!({"block_id": "block:2", "label": "fs",
+                            "creator_name": "com.superlogical.fs"})])]
+        }));
+        let second = json!({
+            "window_id": "window:x", "focused_block_id": "block:9",
+            "layers": [tiled(json!({"rect": [0, 0, 1, 1], "block_id": "block:9"}),
+                             vec![term("block:9", "tail")])]
+        });
+        v.windows.push(serde_json::from_value(second).unwrap());
+        let places = terminal_places(&v);
+        assert_eq!(
+            places,
+            [
+                TerminalPlace {
+                    block: "block:1",
+                    window: "window:w",
+                    window_label: "main",
+                    label: None,
+                    focused: true,
+                },
+                TerminalPlace {
+                    block: "block:9",
+                    window: "window:x",
+                    window_label: "",
+                    label: Some("tail"),
+                    focused: false,
+                },
+            ]
+        );
+
+        let blocks = BlockRegistry::new();
+        let mut snap = transcode(
+            &v,
+            S,
+            DEFAULT_GRID,
+            &HashMap::new(),
+            &blocks,
+            &WindowRegistry::new(),
+        );
+        let one = blocks.pane_of("block:1").unwrap();
+        let fs = blocks.pane_of("block:2").unwrap();
+        stamp_agents(&mut snap, |pane| {
+            (pane == one || pane == fs).then(|| AgentMark {
+                kind: "claude".into(),
+                name: None,
+                status: crate::multiplexer::types::AgentStatus::Working,
+            })
+        });
+        let panes: Vec<_> = snap.tabs.iter().flat_map(|t| &t.panes).collect();
+        assert_eq!(panes[0].agent.as_ref().unwrap().kind, "claude");
+        assert!(panes[1].agent.is_none(), "a plugin pane carries no agent");
+        assert!(panes[2].agent.is_none());
     }
 
     #[test]

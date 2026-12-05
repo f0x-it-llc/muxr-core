@@ -75,10 +75,6 @@ pub enum WsError {
     Closed { code: Option<u16>, reason: String },
     /// The upgrade failed: refused, malformed, or not finished in time.
     Handshake(String),
-    /// A message to send is larger than the limit.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
-    TooLarge { bytes: usize, limit: usize },
     /// Any other I/O or protocol failure; the connection is unusable.
     Broken(String),
 }
@@ -99,9 +95,6 @@ impl fmt::Display for WsError {
             } => write!(f, "closed with status {code}: {reason}"),
             Self::Closed { code: None, reason } => write!(f, "closed: {reason}"),
             Self::Handshake(why) => write!(f, "websocket upgrade failed: {why}"),
-            Self::TooLarge { bytes, limit } => {
-                write!(f, "message of {bytes} bytes exceeds the {limit}-byte limit")
-            }
             Self::Broken(why) => write!(f, "websocket failed: {why}"),
         }
     }
@@ -691,8 +684,6 @@ impl fmt::Debug for WsReader {
 impl WsReader {
     /// Bound each socket read; `None` blocks until data arrives or the
     /// connection is shut down.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<(), WsError> {
         self.sock
             .set_read_timeout(socket_timeout(timeout))
@@ -791,15 +782,6 @@ impl WsWriter {
             .enqueue(frame, self.max_outbox_bytes, Some(deadline), false)
     }
 
-    /// Queue one binary message, waiting for outbox room until `deadline`.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
-    pub fn send_binary(&self, bytes: &[u8], deadline: Instant) -> Result<(), WsError> {
-        let frame = self.encode(Message::binary(bytes.to_vec()))?;
-        self.shared
-            .enqueue(frame, self.max_outbox_bytes, Some(deadline), false)
-    }
-
     fn encode(&self, message: Message) -> Result<Vec<u8>, WsError> {
         let mut ctx = lock(&self.shared.ctx);
         let mut feed = Feed::new(&[]);
@@ -810,8 +792,7 @@ impl WsWriter {
     }
 
     /// Fail the connection with `why` and shut the socket down.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn abort(&self, why: &str) {
         self.shared.abort(why);
     }
@@ -918,6 +899,17 @@ pub(crate) mod tests {
         subprotocol: &'static str,
     ) -> WebSocket<UnixStream> {
         let (stream, _) = listener.accept().unwrap();
+        accept_ws_stream(stream, endpoint, subprotocol)
+    }
+
+    /// [`accept_ws`] on a connection already accepted.
+    // tungstenite fixes the callback's error type (an HTTP response).
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn accept_ws_stream(
+        stream: UnixStream,
+        endpoint: &'static str,
+        subprotocol: &'static str,
+    ) -> WebSocket<UnixStream> {
         let callback = move |req: &Request, mut resp: Response| {
             let asked = req
                 .headers()

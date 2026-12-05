@@ -47,12 +47,11 @@ pub mod method {
     pub const TERMINAL_FORMAT: &str = "com.superlogical.terminal.format";
     pub const TERMINAL_BLOB_READ: &str = "com.superlogical.terminal.blob_read";
     pub const TERMINAL_RESIZE: &str = "com.superlogical.terminal.resize";
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub const TERMINAL_PROGRAM_STATUS: &str = "com.superlogical.terminal.program_status";
     pub const TERMINAL_TITLE: &str = "com.superlogical.terminal.title";
     pub const TERMINAL_WRITE: &str = "com.superlogical.terminal.write";
     pub const SESSION_ATTACH: &str = "session.attach";
+    pub const SESSION_ATTACH_ALL: &str = "session.attach_all";
     pub const SESSION_CREATE: &str = "session.create";
     pub const SESSION_DESTROY: &str = "session.destroy";
     pub const SESSION_SET_LABEL: &str = "session.set_label";
@@ -117,8 +116,6 @@ macro_rules! wire_enum {
 
         impl $name {
             /// The value as the wire spells it.
-            // used by the rex attach/event cards (Phase 2)
-            #[allow(dead_code)]
             pub fn as_str(&self) -> &str {
                 match self {
                     $(Self::$variant => $wire,)+
@@ -127,8 +124,6 @@ macro_rules! wire_enum {
             }
 
             /// Decode a wire value; an unknown one lands in the fallback arm.
-            // used by the rex attach/event cards (Phase 2)
-            #[allow(dead_code)]
             pub fn from_wire(value: &str) -> Self {
                 match value {
                     $($wire => Self::$variant,)+
@@ -262,8 +257,6 @@ impl SplitDirection {
 
 wire_enum! {
     /// Whether a block is in a window. Treat an unknown value as detached.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub enum Placement fallback Unknown {
         Placed => "placed",
         Detached => "detached",
@@ -271,8 +264,7 @@ wire_enum! {
 }
 
 impl Placement {
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_placed(&self) -> bool {
         matches!(self, Self::Placed)
     }
@@ -280,8 +272,6 @@ impl Placement {
 
 wire_enum! {
     /// Which screen a terminal shows. Treat an unknown value as primary.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub enum Screen fallback Unknown {
         Primary => "primary",
         Alternate => "alternate",
@@ -289,8 +279,7 @@ wire_enum! {
 }
 
 impl Screen {
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_alternate(&self) -> bool {
         matches!(self, Self::Alternate)
     }
@@ -298,8 +287,6 @@ impl Screen {
 
 wire_enum! {
     /// A program status record's state. Treat an unknown value as idle.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub enum ProgramState fallback Unknown {
         Idle => "idle",
         Working => "working",
@@ -311,8 +298,6 @@ wire_enum! {
 
 impl ProgramState {
     /// The state with the spec's rule applied: unknown is idle.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn effective(&self) -> Self {
         match self {
             Self::Unknown(_) => Self::Idle,
@@ -323,8 +308,6 @@ impl ProgramState {
 
 wire_enum! {
     /// What a blocked program waits for. Treat an unknown value as absent.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub enum BlockedKind fallback Unknown {
         Permission => "permission",
         Question => "question",
@@ -334,8 +317,6 @@ wire_enum! {
 
 impl BlockedKind {
     /// `None` for an unknown kind, as if the program had not said.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
     pub fn known(&self) -> Option<&Self> {
         match self {
             Self::Unknown(_) => None,
@@ -1088,8 +1069,7 @@ pub struct TerminalModes {
 
 impl TerminalModes {
     /// Whether the mode named `name` is on; an unlisted mode is off.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn is_set(&self, name: &str) -> bool {
         self.modes.iter().any(|m| m.name == name && m.set)
     }
@@ -1145,8 +1125,6 @@ pub struct LastExit {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct ProcessInfo {
     #[serde(default)]
     pub pid: i64,
@@ -1170,8 +1148,7 @@ pub struct ProcessInfo {
 
 impl ProcessInfo {
     /// The label the spec recommends: the first of script, argv0 and name.
-    // used by the rex attach/event cards (Phase 2)
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn label(&self) -> &str {
         self.script
             .as_deref()
@@ -1182,8 +1159,6 @@ impl ProcessInfo {
 
 /// `com.superlogical.terminal.program_status`: OSC 7501 reports.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct ProgramStatus {
     /// Sorted by id; the root record first, parents before children.
     #[serde(default, deserialize_with = "null_default")]
@@ -1191,8 +1166,6 @@ pub struct ProgramStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct StatusRecord {
     /// Absent for the root record.
     #[serde(default)]
@@ -1213,20 +1186,78 @@ pub struct StatusRecord {
     /// Program-supplied: show as plain text.
     #[serde(default)]
     pub msg: Option<String>,
-    #[serde(default)]
-    pub updated_at: String,
+    /// The terminal's foreground process when the report arrived.
     #[serde(default)]
     pub owner: Option<StatusOwner>,
 }
 
+impl StatusRecord {
+    /// True for the root record: no `id`, or an empty one.
+    pub fn is_root(&self) -> bool {
+        self.id.as_deref().is_none_or(str::is_empty)
+    }
+}
+
+/// The process that made a report; only its name is read.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
-// used by the rex attach/event cards (Phase 2)
-#[allow(dead_code)]
 pub struct StatusOwner {
     #[serde(default)]
-    pub pid: i64,
-    #[serde(default)]
     pub name: String,
+}
+
+/// The terminal block events muxrd reads, by the `name` of their
+/// `block_event`.
+pub mod terminal_event {
+    /// A program reported or updated a status record.
+    pub const PROGRAM_STATUS_CHANGED: &str = "program_status_changed";
+    /// Status records were removed.
+    pub const PROGRAM_STATUS_REMOVED: &str = "program_status_removed";
+}
+
+/// A terminal `block_event`'s name without the `terminal.` or
+/// `com.superlogical.terminal.` prefix a server may spell it with.
+pub fn terminal_event_name(name: &str) -> &str {
+    name.strip_prefix("com.superlogical.terminal.")
+        .or_else(|| name.strip_prefix("terminal."))
+        .unwrap_or(name)
+}
+
+/// The payload of `program_status_changed`: the record's id (absent or empty
+/// for the root) and the record as it now stands.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ProgramStatusChanged {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub record: Option<StatusRecord>,
+}
+
+impl ProgramStatusChanged {
+    /// True when the event is about the root record.
+    pub fn is_root(&self) -> bool {
+        self.id.as_deref().is_none_or(str::is_empty)
+            && self.record.as_ref().is_none_or(StatusRecord::is_root)
+    }
+}
+
+/// The payload of `program_status_removed`: the ids of the removed records,
+/// the root's absent or empty.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct ProgramStatusRemoved {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ids: Vec<Option<String>>,
+}
+
+impl ProgramStatusRemoved {
+    /// True when the root record may be among the removed: an empty or
+    /// absent id, or no list at all.
+    pub fn may_include_root(&self) -> bool {
+        self.ids.is_empty()
+            || self
+                .ids
+                .iter()
+                .any(|id| id.as_deref().is_none_or(str::is_empty))
+    }
 }
 
 #[cfg(test)]
@@ -1602,5 +1633,50 @@ mod tests {
             None
         );
         assert_eq!(status.records[2].state.effective(), ProgramState::Idle);
+        assert!(status.records[0].is_root());
+        assert!(!status.records[1].is_root());
+    }
+
+    #[test]
+    fn program_status_events_decode_and_find_the_root() {
+        let root: ProgramStatusChanged = serde_json::from_value(json!({
+            "record": {"state": "blocked", "kind": "permission", "app": "claude",
+                       "owner": {"pid": 7, "name": "node"}, "updated_at": "t"},
+            "reason": "report", "later": 1
+        }))
+        .unwrap();
+        assert!(root.is_root());
+        let record = root.record.unwrap();
+        assert_eq!(record.state, ProgramState::Blocked);
+        assert_eq!(record.kind, Some(BlockedKind::Permission));
+        assert_eq!(record.owner.unwrap().name, "node");
+        let empty_id: ProgramStatusChanged =
+            serde_json::from_value(json!({"id": "", "record": {"state": "idle"}})).unwrap();
+        assert!(empty_id.is_root());
+        let child: ProgramStatusChanged = serde_json::from_value(
+            json!({"id": "build/test", "record": {"id": "build/test", "state": "working"}}),
+        )
+        .unwrap();
+        assert!(!child.is_root());
+
+        let removed: ProgramStatusRemoved =
+            serde_json::from_value(json!({"ids": ["a", null], "reason": "clear"})).unwrap();
+        assert!(removed.may_include_root());
+        let children: ProgramStatusRemoved =
+            serde_json::from_value(json!({"ids": ["a", "a/b"]})).unwrap();
+        assert!(!children.may_include_root());
+        let bare: ProgramStatusRemoved = serde_json::from_value(json!({})).unwrap();
+        assert!(bare.may_include_root());
+
+        for name in [
+            "program_status_changed",
+            "terminal.program_status_changed",
+            "com.superlogical.terminal.program_status_changed",
+        ] {
+            assert_eq!(
+                terminal_event_name(name),
+                terminal_event::PROGRAM_STATUS_CHANGED
+            );
+        }
     }
 }

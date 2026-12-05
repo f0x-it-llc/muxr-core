@@ -483,14 +483,16 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     }
 
     // ── Construct each detected backend into the ordered BackendSet ──────────
-    // The concrete `Arc<HerdrBackend>` and `Arc<TmuxBackend>` are retained (when
-    // present) so `serve()` can start their event kernels: herdr's shares the
-    // backend's id registries, tmux's writes the backend's own agent state. The
-    // same `Arc`s are also stored in the set as `Arc<dyn MuxBackend>`.
+    // The concrete `Arc<HerdrBackend>`, `Arc<TmuxBackend>` and `Arc<RexBackend>`
+    // are retained (when present) so `serve()` can start their event kernels:
+    // herdr's shares the backend's id registries, tmux's writes the backend's
+    // own agent state, rex's both. The same `Arc`s are also stored in the set as
+    // `Arc<dyn MuxBackend>`.
     let mut backend_entries: Vec<(BackendKind, Arc<dyn MuxBackend>)> =
         Vec::with_capacity(resolved_kinds.len());
     let mut herdr_backend: Option<Arc<HerdrBackend>> = None;
     let mut tmux_backend: Option<Arc<TmuxBackend>> = None;
+    let mut rex_backend: Option<Arc<RexBackend>> = None;
     for kind in &resolved_kinds {
         match kind {
             BackendKind::Zellij => {
@@ -512,9 +514,7 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
             BackendKind::Rex => {
                 let b = Arc::new(RexBackend::from_env()?);
                 log::info!("backend: rex ({})", b.backend_version());
-                // The concrete Arc is kept for the Phase 2 event kernel, which
-                // nothing spawns yet.
-                let _rex = Arc::clone(&b);
+                rex_backend = Some(Arc::clone(&b));
                 backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
             }
         }
@@ -654,6 +654,7 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
         backends,
         herdr_backend,
         tmux_backend,
+        rex_backend,
         cfg.notify_relay_url.clone(),
         cfg.notify_verbosity.clone(),
         cfg.update_check,
@@ -714,10 +715,10 @@ fn cert_identity(
 ///
 /// `backends` is the resolved [`BackendSet`] (every detected backend: zellij,
 /// herdr and/or tmux), constructed and logged by [`cmd_start`] before the
-/// runtime is entered. `herdr_backend` and `tmux_backend` are the concrete
-/// backends when they are in the set (else `None`); they are used only to start
-/// their event kernels, herdr's sharing the backend's id registries and tmux's
-/// writing the backend's agent state.
+/// runtime is entered. `herdr_backend`, `tmux_backend` and `rex_backend` are the
+/// concrete backends when they are in the set (else `None`); they are used only
+/// to start their event kernels, herdr's sharing the backend's id registries,
+/// tmux's writing the backend's agent state, and rex's doing both.
 ///
 /// `notify_relay_url` is the resolved push-notification relay URL (or `None`
 /// when disabled); it is advertised via `GetVersion`
@@ -738,6 +739,7 @@ async fn serve(
     backends: BackendSet,
     herdr_backend: Option<Arc<HerdrBackend>>,
     tmux_backend: Option<Arc<TmuxBackend>>,
+    rex_backend: Option<Arc<RexBackend>>,
     notify_relay_url: Option<String>,
     notify_verbosity: String,
     update_check: bool,
@@ -786,7 +788,7 @@ async fn serve(
     let push_devices = muxrd::notify::devices::PushDeviceStore::new();
 
     // The internal agent-event bus exists only when an event kernel will feed
-    // it: herdr is present, or tmux is present with its watcher enabled
+    // it: herdr or rex is present, or tmux is present with its watcher enabled
     // (`MUXRD_TMUX_WATCH_MAX` above 0). A tmux backend whose watcher is off
     // has no kernel, so its handle is dropped here (it stays served through
     // `backends`) and it creates no bus. The bus is built
@@ -803,7 +805,8 @@ async fn serve(
         enabled
     });
     let event_bus: Option<muxrd::multiplexer::events::EventBus> = (herdr_backend.is_some()
-        || tmux_backend.is_some())
+        || tmux_backend.is_some()
+        || rex_backend.is_some())
     .then(|| tokio::sync::broadcast::channel(muxrd::multiplexer::events::EVENT_BUS_CAPACITY).0);
 
     // One update state, shared by GetVersion, the control socket and the
@@ -887,7 +890,8 @@ async fn serve(
     // ── Event kernels ────────────────────────────────────────────────────────
     // Each kernel publishes agent-status transitions onto the one bus created
     // above: herdr's consumes its `events.subscribe` stream, tmux's runs one
-    // control-mode watcher per session. Their consumers are the outbound
+    // control-mode watcher per session, rex's follows every session on one
+    // control connection (a thread of its own). Their consumers are the outbound
     // notifier (below) and every live `WatchAgents` stream (through the
     // service). A server without a bus spawns neither.
     if let Some(bus) = &event_bus {
@@ -905,6 +909,11 @@ async fn serve(
                 bus.clone(),
                 kernel_shutdown_tx.subscribe(),
             );
+        }
+        if let Some(backend) = &rex_backend
+            && let Err(e) = backend.spawn_event_kernel(bus.clone(), kernel_shutdown_tx.subscribe())
+        {
+            log::warn!("rex event kernel: failed to start: {e}; no live agent status");
         }
 
         // ── Outbound push notifier ──────────────────────────────────────

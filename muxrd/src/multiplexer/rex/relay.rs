@@ -103,6 +103,7 @@ use super::registry::{BlockRegistry, WindowRegistry};
 use super::stream::{
     self, Chunk, CloseReason, DataConnection, HANDSHAKE_TIMEOUT, RexStreamMsg, StreamResize,
 };
+use super::subscribe::RexAgents;
 
 /// The seed's default bound: a larger `format` output is cut to its tail.
 pub const SEED_CAP: usize = 2 * 1024 * 1024;
@@ -759,6 +760,8 @@ struct Core {
     client: Mutex<Option<Arc<ControlClient>>>,
     blocks: Arc<BlockRegistry>,
     windows: Arc<WindowRegistry>,
+    /// The event kernel's agent rows, which mark the layout's panes.
+    agents: Arc<RexAgents>,
     view: Mutex<AttachView>,
     modes: ModeState,
     /// Raised by the relay when it ends the attach.
@@ -1601,6 +1604,7 @@ fn attach_layout(core: &Core) -> Result<LayoutSnapshot> {
         &core.blocks,
         &core.windows,
     );
+    core.agents.stamp(&mut snapshot);
     let pane = core.blocks.assign(&core.current().block, &core.session_id);
     mark_attached(&mut snapshot, pane);
     Ok(snapshot)
@@ -1638,6 +1642,8 @@ pub struct AttachParams<'a> {
     pub resume: &'a ResumeTarget,
     pub blocks: Arc<BlockRegistry>,
     pub windows: Arc<WindowRegistry>,
+    /// The event kernel's agent rows.
+    pub agents: Arc<RexAgents>,
     pub tuning: Tuning,
 }
 
@@ -1672,6 +1678,7 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
         client: Mutex::new(Some(Arc::new(client))),
         blocks: p.blocks,
         windows: p.windows,
+        agents: p.agents,
         view: Mutex::new(AttachView {
             block: target.block.clone(),
             window: target.window.clone(),
@@ -1794,6 +1801,7 @@ mod tests {
     struct Regs {
         blocks: Arc<BlockRegistry>,
         windows: Arc<WindowRegistry>,
+        agents: Arc<RexAgents>,
     }
 
     impl Regs {
@@ -1801,6 +1809,7 @@ mod tests {
             let regs = Self {
                 blocks: Arc::new(BlockRegistry::new()),
                 windows: Arc::new(WindowRegistry::new()),
+                agents: Arc::new(RexAgents::new()),
             };
             for b in ["block:a1", "block:a2", "block:p1", "block:t3"] {
                 regs.blocks.assign(b, S);
@@ -2452,6 +2461,7 @@ mod tests {
             resume,
             blocks: Arc::clone(&regs.blocks),
             windows: Arc::clone(&regs.windows),
+            agents: Arc::clone(&regs.agents),
             tuning,
         })
         .expect("open_attach")
@@ -2673,6 +2683,23 @@ mod tests {
         let p = pane(&snap);
         assert_eq!((p.cols, p.rows), (30, 14));
         assert!(snap.tabs[0].active && !snap.tabs[1].active);
+        assert!(p.agent.is_none(), "no kernel rows, no marks");
+
+        // The kernel's rows mark the attach's layout too.
+        let root = super::super::subscribe::RootStatus {
+            status: crate::multiplexer::AgentStatus::Blocked,
+            kind: "claude".into(),
+            title: None,
+            summary: Some("permission".into()),
+        };
+        let row = super::super::subscribe::agent_row(&root, BARE, 1, "main", None);
+        regs.agents.set_row_for_test(a1, row);
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let mark = pane(&snap).agent.expect("a1 carries its agent");
+        assert_eq!(
+            (mark.kind.as_str(), mark.status),
+            ("claude", crate::multiplexer::AgentStatus::Blocked)
+        );
     }
 
     #[test]

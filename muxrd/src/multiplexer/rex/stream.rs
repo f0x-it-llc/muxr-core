@@ -1544,11 +1544,10 @@ mod tests {
                 }
             }
             send_bin(ws, &third);
-            ws.close(Some(CloseFrame {
+            let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::Normal,
                 reason: "".into(),
-            }))
-            .unwrap();
+            }));
             while ws.read().is_ok() {}
         });
         let fake = FakeData::start(vec![script]);
@@ -1580,11 +1579,10 @@ mod tests {
         let script: Script = Box::new(|ws| {
             let _hello = read_binary(ws);
             send_bin(ws, &[REJECT, 0x01]);
-            ws.close(Some(CloseFrame {
+            let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::Policy,
                 reason: "data handshake rejected".into(),
-            }))
-            .unwrap();
+            }));
             while ws.read().is_ok() {}
         });
         let fake = FakeData::start(vec![script]);
@@ -1630,11 +1628,10 @@ mod tests {
             assert_eq!(resume, encode_resume(&ReconnectToken([1; 16]), sent));
             send_bin(ws, &welcome_bytes([2; 16], 30_000, NONCE));
             send_bin(ws, b"set\x1b[0m three");
-            ws.close(Some(CloseFrame {
+            let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::from(4000),
                 reason: "block closed".into(),
-            }))
-            .unwrap();
+            }));
             while ws.read().is_ok() {}
         });
         let fake = FakeData::start(vec![opening, resumed]);

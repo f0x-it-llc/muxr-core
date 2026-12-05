@@ -1,8 +1,9 @@
 //! [`RexBackend`]: the [`MuxBackend`] control surface over one shared Rex
-//! control connection. Agents and events come in later cards; this one lists,
-//! creates and mutates sessions, windows and blocks, answers layout, and
-//! opens attaches through [`relay`](super::relay), each on a control
-//! connection of its own.
+//! control connection. It lists, creates and mutates sessions, windows and
+//! blocks, answers layout and the agent inventory, and opens attaches through
+//! [`relay`](super::relay), each on a control connection of its own. The
+//! agent rows are the event kernel's ([`super::subscribe`]), which the backend
+//! starts with [`RexBackend::spawn_event_kernel`].
 //!
 //! ## Sessions
 //! A muxr session is a Rex session. Its bare name is the session's uuid (the
@@ -28,6 +29,14 @@
 //! against the session the request names before Rex is called; an id from
 //! another session is refused without a call.
 //!
+//! ## Agents
+//! `list_agents` joins the kernel's rows with the session's current view: the
+//! pane and tab ids, the tab name, the focus and the titles come from the
+//! view, the status, kind and summary from the row; a row whose block is no
+//! longer placed is left out. While the kernel is not live (not started, or
+//! reconnecting) it reads every placed terminal's `program_status` itself.
+//! `query_layout` marks a pane's `agent` from the kernel's rows only.
+//!
 //! ## Errors
 //! A Rex refusal (any server error code, such as `conflict` or `not_found`)
 //! and a request over the message limit are a failed [`ActionAck`]; `Err` is
@@ -49,6 +58,7 @@
 //! | `scroll_pane` | failed ack: scrollback is the client's |
 //! | `new_tab` / `close_tab` / `go_to_tab` / `rename_tab` | `session.new_window` / `close_window` / `focus_window` / `set_window_label` |
 //! | `query_layout` | `session.view`, at the focused terminal's size |
+//! | `list_agents` | kernel rows + `session.view` (fallback: terminal `program_status` per block) |
 //! | `backend_version` | `server.version` |
 //! | `open_attach` / `open_attach_with_resume` | one block per attach: [`super::relay`] |
 
@@ -56,27 +66,31 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::multiplexer::events::EventBus;
 use crate::multiplexer::types::{
-    ActionAck, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir, ResizeKind, ResumeTarget,
-    ScrollDir, SplitDirection, UnknownSession,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir,
+    ResizeKind, ResumeTarget, ScrollDir, SplitDirection, UnknownSession, sort_agents,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
 use super::api::{
     self, CreateSessionResult, CreatedWindow, ErrorCode, NewLayerResult, NewSplitResult,
-    SHELL_FLAVOR, ServerVersion, SessionList, SessionView, TerminalSize, TerminalTitle, method,
+    ProgramStatus, SHELL_FLAVOR, ServerVersion, SessionList, SessionView, TerminalSize,
+    TerminalTitle, method,
 };
 use super::control::{ControlClient, DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, RexError};
 use super::layout::{self, DEFAULT_GRID, Grid};
 use super::paths::RexSocket;
 use super::registry::{BlockRegistry, WindowRegistry};
 use super::relay::{self, AttachParams, Tuning};
+use super::subscribe::{self, KernelParts, RexAgents, RootStatus};
 
 /// The prefix of a canonical muxr id for a Rex session: `rex:<uuid>`.
 pub const REX_ID_PREFIX: &str = "rex:";
@@ -168,6 +182,13 @@ fn is_uuid(s: &str) -> bool {
         })
 }
 
+/// The bare name of a Rex session id, if muxr can address it.
+pub(super) fn bare_of(session_id: &str) -> Option<&str> {
+    session_id
+        .strip_prefix(SESSION_PREFIX)
+        .filter(|bare| is_uuid(bare))
+}
+
 /// The Rex session id for a bare name, if it is a uuid.
 fn session_id_of(bare: &str) -> Op<String> {
     if is_uuid(bare) {
@@ -222,6 +243,8 @@ pub struct RexBackend {
     windows: Arc<WindowRegistry>,
     /// Session uuid to label, as of the last `session.list`.
     labels: Mutex<HashMap<String, String>>,
+    /// The event kernel's agent rows, shared with every attach.
+    agents: Arc<RexAgents>,
     call_timeout: Duration,
     /// The bounds and deadlines each attach gets.
     attach_tuning: Tuning,
@@ -257,6 +280,7 @@ impl RexBackend {
             blocks: Arc::new(BlockRegistry::new()),
             windows: Arc::new(WindowRegistry::new()),
             labels: Mutex::new(HashMap::new()),
+            agents: Arc::new(RexAgents::new()),
             call_timeout: DEFAULT_CALL_TIMEOUT,
             attach_tuning: Tuning::default(),
         }
@@ -271,6 +295,27 @@ impl RexBackend {
     /// The socket this backend talks to.
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// Start the event kernel ([`super::subscribe`]) on a thread of its own:
+    /// it writes this backend's agent rows and publishes on `bus` until
+    /// `shutdown` turns true.
+    pub fn spawn_event_kernel(
+        &self,
+        bus: EventBus,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<JoinHandle<()>> {
+        subscribe::spawn_rex_event_kernel(self, bus, shutdown)
+    }
+
+    /// What the event kernel shares with this backend.
+    pub(super) fn kernel_parts(&self) -> KernelParts {
+        KernelParts {
+            socket: self.socket.clone(),
+            blocks: Arc::clone(&self.blocks),
+            windows: Arc::clone(&self.windows),
+            agents: Arc::clone(&self.agents),
+        }
     }
 
     /// The label of the session with this bare name, as of the last list.
@@ -480,14 +525,89 @@ impl RexBackend {
         let view = self.view(&s)?;
         let grid = self.grid(&s, &view)?;
         let titles = self.fallback_titles(&s, &view)?;
-        Ok(layout::transcode(
-            &view,
-            &s.id,
-            grid,
-            &titles,
-            &self.blocks,
-            &self.windows,
-        ))
+        let mut snapshot =
+            layout::transcode(&view, &s.id, grid, &titles, &self.blocks, &self.windows);
+        self.agents.stamp(&mut snapshot);
+        Ok(snapshot)
+    }
+
+    /// `block`'s root status record as an agent; a refusal is none.
+    fn read_root(&self, s: &Session, block: &str) -> Op<Option<RootStatus>> {
+        let payload = api::block_call_payload(&s.id, block, json!({}));
+        match self.call(s, method::TERMINAL_PROGRAM_STATUS, payload) {
+            Ok(value) => {
+                let status: ProgramStatus = decode(value, method::TERMINAL_PROGRAM_STATUS)?;
+                Ok(subscribe::root_status(&status.records))
+            }
+            Err(Fail::Refused(_)) => Ok(None),
+            Err(fatal) => Err(fatal),
+        }
+    }
+
+    /// `block`'s terminal title, when it has one.
+    fn terminal_title(&self, s: &Session, block: &str) -> Op<Option<String>> {
+        let payload = api::block_call_payload(&s.id, block, json!({}));
+        match self.call(s, method::TERMINAL_TITLE, payload) {
+            Ok(value) => {
+                let title: TerminalTitle = decode(value, method::TERMINAL_TITLE)?;
+                Ok(Some(title.title).filter(|t| !t.is_empty()))
+            }
+            Err(Fail::Refused(_)) => Ok(None),
+            Err(fatal) => Err(fatal),
+        }
+    }
+
+    /// The agent inventory of `bare` (see the module docs).
+    fn agents_of(&self, bare: &str) -> Op<Vec<AgentSnapshot>> {
+        let s = self.session(bare)?;
+        let view = self.view(&s)?;
+        let live = self.agents.is_live();
+        let rows: HashMap<u32, _> = if live {
+            self.agents.rows_for_session(bare).into_iter().collect()
+        } else {
+            HashMap::new()
+        };
+        let mut agents = Vec::new();
+        for place in layout::terminal_places(&view) {
+            let pane = self.blocks.assign(place.block, &s.id);
+            let tab_id = self.windows.assign(place.window, &s.id);
+            let row = if live {
+                match rows.get(&pane) {
+                    Some(row) => row.clone(),
+                    None => continue,
+                }
+            } else {
+                match self.read_root(&s, place.block)? {
+                    Some(root) => {
+                        subscribe::agent_row(&root, bare, tab_id, place.window_label, place.label)
+                    }
+                    None => continue,
+                }
+            };
+            let title = match row.title.clone().or(place.label.map(str::to_owned)) {
+                Some(title) => Some(title),
+                None => self.terminal_title(&s, place.block)?,
+            };
+            agents.push(AgentSnapshot {
+                pane,
+                tab_id,
+                space_id: String::new(),
+                space_name: String::new(),
+                tab_name: place.window_label.to_owned(),
+                kind: row.kind,
+                name: None,
+                display_kind: row.display_kind,
+                status: row.status,
+                title,
+                summary: row.summary,
+                cwd: None,
+                focused: place.focused,
+                change_seq: row.change_seq,
+                completion_seq: row.completion_seq,
+            });
+        }
+        sort_agents(&mut agents);
+        Ok(agents)
     }
 
     /// Register a created block and answer with its pane id as
@@ -764,6 +884,14 @@ impl MuxBackend for RexBackend {
         true
     }
 
+    fn supports_agents(&self) -> bool {
+        true
+    }
+
+    fn list_agents(&self, session: &str) -> Result<Vec<AgentSnapshot>> {
+        into_result(self.agents_of(session))
+    }
+
     fn query_layout(&self, session: &str) -> Result<LayoutSnapshot> {
         into_result(self.layout(session))
     }
@@ -816,6 +944,7 @@ impl MuxBackend for RexBackend {
             resume,
             blocks: Arc::clone(&self.blocks),
             windows: Arc::clone(&self.windows),
+            agents: Arc::clone(&self.agents),
             tuning: self.attach_tuning,
         })
     }

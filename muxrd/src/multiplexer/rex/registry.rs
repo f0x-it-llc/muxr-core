@@ -94,7 +94,6 @@ impl IdRegistry {
             .map(|e| (e.rex_id.clone(), e.session_id.clone()))
     }
 
-    #[cfg(test)]
     fn number_of(&self, rex_id: &str) -> Option<u64> {
         self.lock().by_rex.get(rex_id).copied()
     }
@@ -128,7 +127,6 @@ impl BlockRegistry {
     }
 
     /// The pane id already assigned to `block_id`, without assigning one.
-    #[cfg(test)]
     pub fn pane_of(&self, block_id: &str) -> Option<u32> {
         self.0
             .number_of(block_id)
