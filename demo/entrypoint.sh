@@ -5,7 +5,7 @@
 # `USER demo`). Provisions a TLS cert + two stable named auth tokens (minted
 # ONCE and reused across restarts — see below), starts a bar-less zellij
 # session, a headless herdr space, a tmux session and (when DEMO_REX=1 and the
-# rex binary could be fetched from its publisher) a rex session, so every
+# publisher's rex tarball matched its pinned SHA-256) a rex session, so every
 # backend shows up in the app's session list, prints the pairing URI(s) + an
 # ANSI QR (to the container log AND to $HOME/pairing.txt), then runs muxrd in
 # the foreground.
@@ -92,9 +92,12 @@ fi
 # tokens are unaffected). Same syntax as `muxrd create-token --expires-in`:
 # `<n>s`/`m`/`h`/`d`, bare seconds, or unset (never expires).
 DEMO_TOKEN_EXPIRES_IN="${DEMO_TOKEN_EXPIRES_IN:-}"
-# DEMO_REX=1 (default) fetches the rex binary from its publisher at start (once;
-# it is kept on the persisted volume), starts a rex server and seeds a session.
-# 0 skips rex entirely. See start_rex_backend below.
+# DEMO_REX=1 (default) runs rex from its publisher's tarball, checked against
+# a pinned SHA-256 on every start (downloaded only when no verified copy is
+# cached on the persisted volume), starts a rex server and seeds a session.
+# 0 skips rex entirely. See start_rex_backend below. DEMO_REX_SHA256, when
+# set, replaces the image's pin (REX_SHA256_AMD64 / REX_SHA256_ARM64) for the
+# running architecture.
 REX_ENABLED="${DEMO_REX:-1}"
 
 # Fixed image-layout paths (the shared contract with the sibling Dockerfile —
@@ -487,12 +490,31 @@ start_tmux_backend() {
 # ── rex (fourth backend, fetched at START, never part of the image) ──────────
 # The rex binary (Rex by Superlogical) is NOT in the image and must never be:
 # its publisher states no licence or redistribution terms. It is downloaded
-# from the publisher's own server the first time a container starts with
-# DEMO_REX=1, into demo-rex/bin on the persisted volume so a restart does not
-# download it again (delete that directory to fetch a newer release). The
-# publisher gives no checksum for the tarball, so there is nothing to verify it
-# against beyond HTTPS to the publisher's host and an ELF check. The
+# from the publisher's own server at container start with DEMO_REX=1. The
 # publisher's install script is deliberately not used (no curl | sh).
+#
+# Pinned and verified on EVERY start; nothing on the volume is trusted. The
+# publisher serves only a "latest" address per architecture and publishes no
+# checksum, so the image pins the SHA-256 of each architecture's TARBALL
+# (REX_SHA256_AMD64 / REX_SHA256_ARM64, build arguments exported into the
+# image environment; DEMO_REX_SHA256, when set, replaces the pin for the
+# running architecture). Every start, in this order:
+#   (a) everything in demo-rex/ on the volume except the cached tarball is
+#       removed — the extracted binary from the last start included;
+#   (b) a cached tarball is hashed; one that does not match the pin is deleted;
+#   (c) with no verified tarball left, it is downloaded to a temporary name,
+#       hashed, and only a match is moved into the cache — a mismatch (the
+#       publisher shipped a new Rex, so the pin must be bumped) prints a
+#       WARNING with both hashes and the demo carries on without rex;
+#   (d) exactly the member `rex` is extracted from the verified tarball into a
+#       fresh demo-rex/bin (mode 0700) and checked to be an ELF executable;
+#   (e) the server is run from that absolute path.
+# So a session that replaces the extracted binary loses the change at the
+# next start, and one that alters the cached tarball fails the hash. The
+# binary runs from the volume because the /tmp mount is noexec. No directory
+# of the volume is ever put on PATH: muxrd reaches rex only through its
+# socket, every rex call below uses the absolute path, and the programs
+# seeded into rex panes start with the image's normal PATH.
 #
 # Rex needs no account or licence key and, with default settings, makes no
 # outbound connections; its optional built-in network node stays off (never
@@ -510,21 +532,30 @@ start_tmux_backend() {
 # `rex server start` runs a persistent, detached server (a personal server
 # started implicitly stops ~10 s after its last session closes). Every seed
 # command runs with REX_AUTOSTART=0, so a server that failed to start is not
-# masked by an auto-started short-lived one. Every failure — no network,
-# download refused, server not up, a seed command failing — prints a WARNING
-# and the container carries on without rex.
+# masked by an auto-started short-lived one. Every failure — no network, a
+# refused download, a hash mismatch, a server that is not up, a seed command
+# failing — prints a WARNING and the container carries on without rex.
 readonly REX_SESSION="demo-rex"
 readonly REX_HOME_DIR="${XDG_DATA_HOME}/demo-rex"
 readonly REX_BIN_DIR="${REX_HOME_DIR}/bin"
+readonly REX_BIN="${REX_BIN_DIR}/rex"
 readonly REX_SOCKET="${XDG_RUNTIME_DIR}/rex/server.sock"
 readonly REX_LOG="${XDG_RUNTIME_DIR}/rex.log"
+# Why rex was skipped this start (repeated under the banner).
+REX_SKIP_REASON=""
 
-# Run the downloaded rex with the demo's rex environment, no stdin, and a
-# deadline so a command that unexpectedly waits for a terminal cannot hang the
-# boot.
+# Print the WARNING for a skipped rex and keep its reason for the banner.
+rex_skip() {
+  REX_SKIP_REASON="$1"
+  echo "[demo] WARNING: $1 — continuing without rex" >&2
+}
+
+# Run the extracted rex by its absolute path with the demo's rex environment,
+# no stdin, and a deadline so a command that unexpectedly waits for a terminal
+# cannot hang the boot.
 rex_cmd() {
   REX_AUTOSTART=0 XDG_DATA_HOME="${HOME}/.local/share" \
-    timeout 30 "${REX_BIN_DIR}/rex" "$@" </dev/null
+    timeout 30 "${REX_BIN}" "$@" </dev/null
 }
 
 # Does `rex ls` list REX_SESSION? Output captured first, so `grep -q` exiting
@@ -535,93 +566,180 @@ rex_has_session() {
   printf '%s\n' "${sessions}" | grep -qw -- "${REX_SESSION}"
 }
 
-# Download and unpack the publisher's server tarball for this architecture into
-# REX_BIN_DIR. Returns non-zero (after a WARNING) on any failure.
-fetch_rex() {
-  local arch url staging found
+# The publisher's name for this machine's architecture; fails on any other.
+rex_arch() {
   case "$(uname -m)" in
-    x86_64|amd64) arch=amd64 ;;
-    aarch64|arm64) arch=arm64 ;;
-    *)
-      echo "[demo] WARNING: no rex download for architecture '$(uname -m)' — continuing without rex" >&2
-      return 1
-      ;;
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) return 1 ;;
   esac
+}
+
+# The pinned tarball SHA-256 for architecture `$1`, lowercased: DEMO_REX_SHA256
+# when set, else the image's REX_SHA256_AMD64 / REX_SHA256_ARM64. Fails unless
+# it is 64 hex digits.
+rex_pin() {
+  local pin=""
+  if [ -n "${DEMO_REX_SHA256:-}" ]; then
+    pin="${DEMO_REX_SHA256}"
+  else
+    case "$1" in
+      amd64) pin="${REX_SHA256_AMD64:-}" ;;
+      arm64) pin="${REX_SHA256_ARM64:-}" ;;
+    esac
+  fi
+  pin="$(printf '%s' "${pin}" | tr 'A-F' 'a-f')"
+  [[ "${pin}" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "${pin}"
+}
+
+sha256_of() {
+  sha256sum -- "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# Step (a): leave REX_HOME_DIR as a real directory holding nothing but the
+# cached tarball named `$1` (a plain file; anything else under that name goes
+# too). An empty `$1` empties the directory.
+reset_rex_dir() {
+  local keep="$1"
+  if [ -L "${REX_HOME_DIR}" ] || { [ -e "${REX_HOME_DIR}" ] && [ ! -d "${REX_HOME_DIR}" ]; }; then
+    rm -f "${REX_HOME_DIR}" || return 1
+  fi
+  mkdir -p "${REX_HOME_DIR}" || return 1
+  chmod 0700 "${REX_HOME_DIR}" || return 1
+  find "${REX_HOME_DIR}" -mindepth 1 -maxdepth 1 ! -name "${keep}" -exec rm -rf {} + || return 1
+  # A symlink (dangling ones included) or a non-file under the kept name goes.
+  if [ -n "${keep}" ] && { [ -L "${REX_HOME_DIR}/${keep}" ] \
+       || { [ -e "${REX_HOME_DIR}/${keep}" ] && [ ! -f "${REX_HOME_DIR}/${keep}" ]; }; }; then
+    rm -rf "${REX_HOME_DIR:?}/${keep}" || return 1
+  fi
+}
+
+# Step (c): download the publisher's tarball for architecture `$1` to a
+# temporary name, and move it to `$3` only when its SHA-256 is the pin `$2`.
+# Returns non-zero (after a WARNING) on any failure.
+fetch_rex() {
+  local arch="$1" pin="$2" tarball="$3" url part found
   url="https://blob.superlogical.com/download/rex/stable/latest/rex-linux-${arch}.tar.gz"
-  staging="${REX_HOME_DIR}/download.part"
-  rm -rf "${staging}"
-  mkdir -p "${staging}" || {
-    echo "[demo] WARNING: cannot create ${staging} — continuing without rex" >&2
-    return 1
-  }
+  part="${tarball}.part"
+  rm -f "${part}"
 
   echo "[demo] fetching rex from its publisher: ${url}"
   if ! curl --fail --silent --show-error --location \
          --proto '=https' --proto-redir '=https' \
          --connect-timeout 10 --max-time 120 \
-         -o "${staging}/rex.tar.gz" "${url}"; then
-    echo "[demo] WARNING: rex download failed (no outbound network, or refused) — continuing without rex" >&2
-    rm -rf "${staging}"
+         -o "${part}" "${url}"; then
+    rm -f "${part}"
+    rex_skip "rex download failed (no outbound network, or refused)"
     return 1
   fi
-  if ! tar -xzf "${staging}/rex.tar.gz" -C "${staging}"; then
-    echo "[demo] WARNING: could not unpack the rex tarball — continuing without rex" >&2
-    rm -rf "${staging}"
+  found="$(sha256_of "${part}")"
+  if [ "${found}" != "${pin}" ]; then
+    rm -f "${part}"
+    rex_skip "the downloaded rex tarball does not match the pin (expected SHA-256 ${pin}, found ${found:-<none>}); the publisher has most likely shipped a new Rex, and the pin must be bumped (build argument REX_SHA256_${arch^^}, or DEMO_REX_SHA256) before the demo will run it"
     return 1
   fi
-  rm -f "${staging}/rex.tar.gz"
-  found="$(find "${staging}" -type f -name rex 2>/dev/null | head -n 1)"
-  if [ -z "${found}" ] || ! head -c 4 "${found}" | grep -q ELF; then
-    echo "[demo] WARNING: the rex tarball holds no 'rex' executable — continuing without rex" >&2
-    rm -rf "${staging}"
+  if ! mv -f "${part}" "${tarball}"; then
+    rm -f "${part}"
+    rex_skip "could not move the verified rex tarball to ${tarball}"
     return 1
   fi
-  # Move the directory that holds `rex` (with anything shipped beside it) into
-  # place, then drop whatever else the tarball held.
+  echo "[demo] rex tarball verified against the pin and cached at ${tarball}"
+}
+
+# Step (d): extract exactly the member `rex` from the verified tarball `$1`
+# into a fresh REX_BIN_DIR (mode 0700) and check it is an ELF executable.
+extract_rex() {
+  local tarball="$1" magic
   rm -rf "${REX_BIN_DIR}"
-  if ! mv "$(dirname "${found}")" "${REX_BIN_DIR}"; then
-    echo "[demo] WARNING: could not install rex into ${REX_BIN_DIR} — continuing without rex" >&2
-    rm -rf "${staging}"
+  if ! mkdir -m 0700 "${REX_BIN_DIR}"; then
+    rex_skip "cannot create ${REX_BIN_DIR}"
     return 1
   fi
-  rm -rf "${staging}"
-  chmod 0755 "${REX_BIN_DIR}/rex"
-  echo "[demo] rex installed into ${REX_BIN_DIR} (kept on the persisted volume)"
+  if ! tar -xzf "${tarball}" -C "${REX_BIN_DIR}" rex; then
+    rm -rf "${REX_BIN_DIR}"
+    rex_skip "could not extract the member 'rex' from ${tarball}"
+    return 1
+  fi
+  if [ -L "${REX_BIN}" ] || [ ! -f "${REX_BIN}" ]; then
+    rm -rf "${REX_BIN_DIR}"
+    rex_skip "the member 'rex' of ${tarball} is not a regular file"
+    return 1
+  fi
+  chmod 0700 "${REX_BIN}"
+  magic="$(head -c 4 "${REX_BIN}" | od -An -tx1 | tr -d ' \n')"
+  if [ "${magic}" != "7f454c46" ] || [ ! -x "${REX_BIN}" ]; then
+    rm -rf "${REX_BIN_DIR}"
+    rex_skip "the member 'rex' of ${tarball} is not an ELF executable"
+    return 1
+  fi
+  echo "[demo] rex extracted to ${REX_BIN} from the verified tarball"
 }
 
 start_rex_backend() {
-  local rt_owner rt_mode
+  local arch="" tarball_name="" tarball pin found reset_ok=1 rt_owner rt_mode
+  arch="$(rex_arch)" || arch=""
+  [ -n "${arch}" ] && tarball_name="rex-linux-${arch}.tar.gz"
+
+  # (a) On every start, whatever DEMO_REX says, so anything a session wrote
+  # under demo-rex/ is gone after a restart.
+  reset_rex_dir "${tarball_name}" || reset_ok=0
+
   case "${REX_ENABLED}" in
     1) ;;
     0) echo "[demo] rex disabled (DEMO_REX=0)"; return 0 ;;
     *)
-      echo "[demo] WARNING: DEMO_REX must be 0 or 1 (got '${REX_ENABLED}') — continuing without rex" >&2
+      rex_skip "DEMO_REX must be 0 or 1 (got '${REX_ENABLED}')"
       return 0
       ;;
   esac
-
-  if [ -x "${REX_BIN_DIR}/rex" ]; then
-    echo "[demo] rex already present in ${REX_BIN_DIR} — not downloading again"
-  else
-    fetch_rex || return 0
+  if [ -z "${arch}" ]; then
+    rex_skip "no rex download for architecture '$(uname -m)'"
+    return 0
   fi
-  export PATH="${REX_BIN_DIR}:${PATH}"
+  if [ "${reset_ok}" != 1 ]; then
+    rex_skip "could not reset ${REX_HOME_DIR} on the volume"
+    return 0
+  fi
+  if ! pin="$(rex_pin "${arch}")"; then
+    rex_skip "no valid rex SHA-256 pin for ${arch} (REX_SHA256_${arch^^} in the image, or DEMO_REX_SHA256; 64 hex digits)"
+    return 0
+  fi
+  tarball="${REX_HOME_DIR}/${tarball_name}"
+
+  # (b) Never trust the cache: hash it against the pin on every start.
+  if [ -f "${tarball}" ]; then
+    found="$(sha256_of "${tarball}")"
+    if [ "${found}" = "${pin}" ]; then
+      echo "[demo] cached rex tarball matches the pin — not downloading again"
+    else
+      echo "[demo] cached rex tarball does not match the pin (expected SHA-256 ${pin}, found ${found:-<none>}) — deleting it"
+      rm -f "${tarball}"
+    fi
+  fi
+  # (c) Download only when no verified tarball is left.
+  if [ ! -f "${tarball}" ]; then
+    fetch_rex "${arch}" "${pin}" "${tarball}" || return 0
+  fi
+  # (d) A fresh binary from the verified tarball, every start.
+  extract_rex "${tarball}" || return 0
 
   # Same socket for rex and muxrd: this user's XDG_RUNTIME_DIR, mode 0700.
   rt_owner="$(stat -c %u "${XDG_RUNTIME_DIR}" 2>/dev/null || true)"
   rt_mode="$(stat -c %a "${XDG_RUNTIME_DIR}" 2>/dev/null || true)"
   if [ "${rt_owner}" != "$(id -u)" ] || [ "${rt_mode}" != "700" ]; then
-    echo "[demo] WARNING: XDG_RUNTIME_DIR ${XDG_RUNTIME_DIR} is not owned by uid $(id -u) with mode 0700 (owner '${rt_owner}', mode '${rt_mode}') — muxrd would refuse the rex socket; continuing without rex" >&2
+    rex_skip "XDG_RUNTIME_DIR ${XDG_RUNTIME_DIR} is not owned by uid $(id -u) with mode 0700 (owner '${rt_owner}', mode '${rt_mode}'), so muxrd would refuse the rex socket"
     return 0
   fi
   export XDG_RUNTIME_DIR
 
+  # (e) The server runs from the absolute path of the binary extracted above.
   if rex_cmd server status >/dev/null 2>&1; then
     echo "[demo] rex server already running"
   else
     echo "[demo] starting rex server…"
     if ! rex_cmd server start >>"${REX_LOG}" 2>&1; then
-      echo "[demo] WARNING: 'rex server start' failed — see ${REX_LOG}; continuing without rex" >&2
+      rex_skip "'rex server start' failed (see ${REX_LOG})"
       return 0
     fi
     for _ in $(seq 1 50); do
@@ -629,12 +747,12 @@ start_rex_backend() {
       sleep 0.2
     done
     if ! rex_cmd server status >>"${REX_LOG}" 2>&1; then
-      echo "[demo] WARNING: rex server did not answer 'rex server status' within 10 s — see ${REX_LOG}; continuing without rex" >&2
+      rex_skip "the rex server did not answer 'rex server status' within 10 s (see ${REX_LOG})"
       return 0
     fi
   fi
   if [ ! -S "${REX_SOCKET}" ]; then
-    echo "[demo] WARNING: rex server is up but ${REX_SOCKET} is missing — muxrd would not find it; continuing without rex" >&2
+    rex_skip "the rex server is up but ${REX_SOCKET} is missing, so muxrd would not find it"
     return 0
   fi
   REX_UP=1
@@ -649,7 +767,9 @@ start_rex_backend() {
     echo "[demo] WARNING: could not create the rex session '${REX_SESSION}' — see ${REX_LOG}; rex is served without a seeded session" >&2
     return 0
   fi
-  rex_cmd split --split=below -- htop >>"${REX_LOG}" 2>&1 \
+  # `-s` names the session, as `window new -s` does below; with no `-b` the
+  # anchor is that session's focused block, the btop block `rex new` made.
+  rex_cmd split -s "${REX_SESSION}" --split=below -- htop >>"${REX_LOG}" 2>&1 \
     || echo "[demo] WARNING: rex split failed — 'main' keeps only btop" >&2
   rex_cmd window new -s "${REX_SESSION}" logs -- bash -c "${LOG_LOOP_SCRIPT}" >>"${REX_LOG}" 2>&1 \
     || echo "[demo] WARNING: rex window 'logs' failed — that window is missing this boot" >&2
@@ -668,9 +788,13 @@ start_rex_backend || echo "[demo] WARNING: rex start failed — continuing witho
 
 # ── 6. Banner + QR to the container log ──────────────────────────────────────
 BACKENDS_LINE="zellij:$([ "${ZELLIJ_UP}" = 1 ] && echo up || echo DOWN) herdr:$([ "${HERDR_UP}" = 1 ] && echo up || echo DOWN) tmux:$([ "${TMUX_UP}" = 1 ] && echo up || echo DOWN)"
-# rex is listed only when its server answered (it is optional: DEMO_REX, and
-# the download at start may fail).
-[ "${REX_UP}" = 1 ] && BACKENDS_LINE="${BACKENDS_LINE} rex:up"
+# rex is optional: up when its server answered, skipped when it was wanted
+# (DEMO_REX other than 0) and is not up, and not mentioned with DEMO_REX=0.
+if [ "${REX_UP}" = 1 ]; then
+  BACKENDS_LINE="${BACKENDS_LINE} rex:up"
+elif [ "${REX_ENABLED}" != 0 ]; then
+  BACKENDS_LINE="${BACKENDS_LINE} rex:skipped"
+fi
 POSTURE_LINE="demo-public $([ "${READ_ONLY}" = 1 ] && echo "read-only (view)" || echo "read-write (interactive)")"
 [ "${REVIEWER_ENABLED}" = "1" ] && POSTURE_LINE="${POSTURE_LINE}, demo-reviewer read-write"
 
@@ -695,6 +819,9 @@ if [ "${PROXIED}" = "1" ]; then
   !! reverse proxy MUST be the only thing that can reach that port. Do NOT publish
   !! it to the internet. The QR below points at the PROXY's public hostname/port.
 WARN
+fi
+if [ "${REX_UP}" != 1 ] && [ "${REX_ENABLED}" != 0 ]; then
+  echo "  !! rex skipped: ${REX_SKIP_REASON:-see the [demo] WARNING lines above}"
 fi
 
 if [ -n "${PUBLIC_URI}" ]; then

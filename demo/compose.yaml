@@ -17,9 +17,11 @@
 # Dockerfile's own ZELLIJ_VERSION default and follows MUXR_VERSION).
 #
 # Backends: zellij, herdr and tmux are in the image. rex is NOT: with
-# DEMO_REX=1 (default) the entrypoint downloads it from its publisher at the
-# first start and keeps it on the volume; if that download fails (for
-# example under the egress block below) the demo starts without rex.
+# DEMO_REX=1 (default) the entrypoint downloads the publisher's tarball,
+# checks it against the SHA-256 pinned in the image, keeps the verified
+# tarball on the volume and extracts a fresh binary from it at every start;
+# if the download fails (for example under the egress block below) or does
+# not match the pin, the demo starts without rex.
 #
 # Retrieve the pairing URI / QR for the review notes:
 #   docker logs muxr-demo                       # banner + ANSI QR
@@ -38,8 +40,9 @@
 # (XDG_DATA_HOME). It holds muxrd's TLS cert/key/SAN sidecar
 # ($XDG_DATA_HOME/zellij/muxrd/) and zellij's auth token DB
 # ($XDG_DATA_HOME/zellij/tokens.db), so a published pairing QR keeps working
-# across container restarts, plus the rex binary fetched at first start
-# ($XDG_DATA_HOME/demo-rex/bin/). This DELIBERATELY narrows the old
+# across container restarts, plus the verified rex tarball
+# ($XDG_DATA_HOME/demo-rex/; the binary beside it is recreated at every
+# start). This DELIBERATELY narrows the old
 # "everything resets on restart" property: only this volume survives.
 # Everything else (session buffers, /run/demo, /tmp) is tmpfs and still wipes
 # on every restart. `docker compose -f demo/compose.yaml down -v` resets the
@@ -48,8 +51,9 @@
 # IMPORTANT: this container hardens the *workload*. You MUST still firewall
 # the VM so the ONLY inbound port is the gRPC port and there is NO outbound
 # egress from the container network (see README.md "VM firewall"). The one
-# outbound fetch the demo makes on its own is the rex download at first start;
-# allow it once (or set DEMO_REX=0) — the binary then persists on the volume.
+# outbound fetch the demo makes on its own is the rex download, on the first
+# start with a fresh volume or after the cached tarball is rejected; allow it
+# then (or set DEMO_REX=0) — the verified tarball then persists on the volume.
 services:
   demo:
     build:
@@ -85,9 +89,14 @@ services:
       # 1 = fetch rex from its publisher at start and seed a rex session
       # (never baked into the image); 0 = no rex.
       DEMO_REX: "${DEMO_REX:-1}"
+      # Optional: the SHA-256 of the rex tarball to accept instead of the pin
+      # in the image, for the architecture the container runs on. Empty =
+      # use the image's pin, which is bumped on purpose, like the other pins,
+      # when the publisher ships a new Rex.
+      DEMO_REX_SHA256: "${DEMO_REX_SHA256:-}"
 
     # Persisted identity: TLS cert/key/SAN sidecar + zellij auth token DB,
-    # plus the rex binary fetched at first start. This is the ONE thing that
+    # plus the verified rex tarball. This is the ONE thing that
     # survives a restart — everything else below is tmpfs. `down -v` wipes
     # this too.
     volumes:
@@ -119,7 +128,7 @@ services:
 
     # Single-tenant, no inter-container reachability. Egress is blocked at the
     # VM firewall (this container needs no outbound traffic once built, apart
-    # from the one-time rex download at first start — see above).
+    # from the rex download when no verified tarball is cached — see above).
     networks:
       - demo
 

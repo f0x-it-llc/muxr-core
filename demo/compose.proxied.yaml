@@ -55,9 +55,16 @@ services:
       # WITHOUT command lines and cannot send signals.
       MUXRD_MONITORING: "${DEMO_MONITORING:-1}"
       # 1 = fetch rex from its publisher at start and seed a rex session
-      # (never baked into the image; kept on the volume after the first
-      # download, and skipped with a warning when the fetch fails); 0 = no rex.
+      # (never baked into the image; the tarball is checked against the
+      # SHA-256 pinned in the image on every start and kept on the volume
+      # once verified; skipped with a warning when the fetch fails or does
+      # not match); 0 = no rex.
       DEMO_REX: "${DEMO_REX:-1}"
+      # Optional: the SHA-256 of the rex tarball to accept instead of the pin
+      # in the image, for the architecture the container runs on. Empty =
+      # use the image's pin, which is bumped on purpose, like the other pins,
+      # when the publisher ships a new Rex.
+      DEMO_REX_SHA256: "${DEMO_REX_SHA256:-}"
 
     labels:
       traefik.enable: "true"
@@ -76,8 +83,8 @@ services:
 
     # Persisted identity. In proxied mode only the token DB matters (there is
     # no pinned cert), but the volume layout is the same as PIN mode so an
-    # operator can switch modes without losing the token. The rex binary
-    # fetched at first start is kept here too.
+    # operator can switch modes without losing the token. The verified rex
+    # tarball is kept here too (the binary is extracted afresh every start).
     volumes:
       - demo-data:/var/lib/demo
 

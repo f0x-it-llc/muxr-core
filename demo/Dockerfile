@@ -85,6 +85,19 @@ ARG TREE_SITTER_VERSION="0.27.0"
 # ~60MB binary that embeds Bun — no node/bun needed.
 ARG OPENCODE_VERSION="1.18.29"
 
+# Pin the rex download: the SHA-256 of the publisher's server TARBALL for each
+# architecture, for Rex 1.0.1 (control API revision 31). Nothing is downloaded
+# at build time — the image stays free of the rex binary; both values are
+# exported into the image environment below and the entrypoint picks the one
+# for the architecture it runs on, then checks the tarball against it on every
+# start. The publisher serves only a "latest" address, so when it ships a new
+# Rex the download stops matching and the demo runs without rex until this pin
+# is bumped on purpose, like the other pins (a tarball already cached and
+# verified on the volume keeps working). DEMO_REX_SHA256 in the compose files
+# overrides the pin for the running architecture.
+ARG REX_SHA256_AMD64="5edbd023e837b88cc376b547ac0c8408091930ba61cb941e5b429da1e22a19ac"
+ARG REX_SHA256_ARM64="8668f9a895c444e18c6df83094e290cdb920c5ae7cbc92eb4d3e12fc10d05cea"
+
 # ── Curated VIEW-ONLY toolset (permanent) ────────────────────────────────────
 # Deliberately EXCLUDED (attack-surface reduction): openssh-server, sudo,
 # build-essential, python3-pip, nodejs, npm, wget. Neovim is installed
@@ -322,8 +335,8 @@ RUN printf '%s\n' \
 # honours the container-wide $XDG_DATA_HOME (/var/lib/demo) and writes to it
 # immediately, verified empirically: even a bare `opencode --version` creates
 # /var/lib/demo/opencode/{log,repos}. /var/lib/demo is the persisted volume
-# documented to hold ONLY muxrd's cert, zellij's token DB and the downloaded
-# rex binary (see below) — anything else
+# documented to hold ONLY muxrd's cert, zellij's token DB and the verified rex
+# tarball (see below) — anything else
 # there accumulates across restarts and reintroduces the same
 # stale-across-upgrade class of problem the nvim fix above closes.
 #
@@ -415,9 +428,9 @@ RUN apt-get purge -y xz-utils build-essential \
 
 # $XDG_DATA_HOME (/var/lib/demo, set in the ENV block below) is the ONE
 # writable-by-demo PERSISTED path — muxrd's cert + zellij's token DB, both
-# minted by the entrypoint as the demo user, plus the rex binary the
-# entrypoint downloads at first start (demo-rex/, so a restart does not fetch
-# it again), and NOTHING else (see the nvim
+# minted by the entrypoint as the demo user, plus the rex tarball the
+# entrypoint downloads and checks against REX_SHA256_* (demo-rex/; the binary
+# is extracted from it afresh at every start), and NOTHING else (see the nvim
 # wrapper comment above for why NvChad's data deliberately does not live
 # here). Nothing bakes content into it at build time any more, so create it
 # empty and hand it to the demo user; compose's named volume mounts here and
@@ -447,7 +460,7 @@ RUN chmod -R a-w /opt/demo \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
 
 # XDG_DATA_HOME is the persisted named volume mountpoint (compose.yaml) —
-# cert + token DB + the downloaded rex binary ONLY, see above. HOME + the
+# cert + token DB + the verified rex tarball ONLY, see above. HOME + the
 # remaining XDG paths point under the tmpfs mount so a read-only rootfs is
 # possible. XDG_RUNTIME_DIR is created 0700 by the entrypoint; the rex server
 # and muxrd meet on its rex/server.sock.
@@ -458,6 +471,9 @@ RUN chmod -R a-w /opt/demo \
 # process list WITHOUT command lines and cannot send signals (SignalProcess is
 # refused with PERMISSION_DENIED); inside a container the process list holds
 # only the container's own processes.
+#
+# REX_SHA256_AMD64 / REX_SHA256_ARM64 carry the rex tarball pins (the build
+# arguments above) to the entrypoint.
 ENV HOME=/run/demo \
     XDG_DATA_HOME=/var/lib/demo \
     XDG_CONFIG_HOME=/run/demo/.config \
@@ -467,6 +483,8 @@ ENV HOME=/run/demo \
     DEMO_SESSION=demo \
     DEMO_READ_ONLY=1 \
     DEMO_REX=1 \
+    REX_SHA256_AMD64=${REX_SHA256_AMD64} \
+    REX_SHA256_ARM64=${REX_SHA256_ARM64} \
     MUXRD_UPDATE_CHECK=0 \
     MUXRD_MONITORING=1
 
