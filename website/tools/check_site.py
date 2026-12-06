@@ -74,8 +74,8 @@ OTHER_PRODUCTS = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in [
 OPEN_SOURCE_EXCEPTIONS = {
     "compare/blink-shell.html": {
         "Blink Shell is a general SSH and Mosh terminal for iPhone and iPad, "
-        "and it is open source under GPL-3.0; Muxr is a zellij and herdr "
-        "client for iOS and Android that needs a daemon on the server.",
+        "and it is open source under GPL-3.0; Muxr is a zellij, herdr, tmux "
+        "and rex client for iOS and Android that needs a daemon on the server.",
     },
     "compare/index.html": {
         "An open-source SSH and Mosh terminal for iOS against Muxr.",

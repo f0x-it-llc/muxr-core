@@ -141,8 +141,9 @@ Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
 - Sessions screen: backend version chips under the app bar; sessions grouped
   by multiplexer in collapsible cards; one row per session, with an agents
   count chip where the backend reports agents. An info button opens the
-  session's layout, clients, agents and a pane map, with attach, view-only
-  attach, rename and kill. Each multiplexer has a create button, except herdr,
+  session's layout, clients, agents and a pane map, with attach (view only with a
+  read-only token), and rename and kill where the session allows them (not on
+  herdr, not with a read-only token). Each multiplexer has a create button, except herdr,
   which is one session. Tablets show the list and the detail side by side.
   (muxr-app CHANGELOG.md, 1.0.4)
 - tmux and rex sessions appear in the app when the server lists that backend.
@@ -189,6 +190,8 @@ Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
 - Themes: 97 colour schemes, dark and light, applied to the app and the
   terminal. Muxr Dark, Muxr Light and Gruvbox Dark are free; the rest need Muxr
   Pro. A theme credits page names the authors. (muxr-app CHANGELOG.md, 1.0.4)
+- The theme picker is in app settings, under theme. (muxr-app CHANGELOG.md,
+  1.0.4)
 - On zellij there is no agents list: zellij reports no agents. A coding agent
   running in a zellij pane appears as a terminal like any other pane.
   (README.md: `ListAgents` "answers an empty list on a backend that reports no
@@ -367,7 +370,7 @@ Format: claim — source — fetched — status.
   diff viewer. — https://getmoshi.app/ — 15 Nov 2026 — verified
 - Account required: no. — https://getmoshi.app/pricing — 15 Nov 2026 — verified
 - Source code and licence: not stated.
-- Our judgement — better pick than Muxr when: you need tmux today, push notifications, voice
+- Our judgement — better pick than Muxr when: you need push notifications, voice
   input, Apple Watch, or you do not want to install anything on the server.
 
 ### Zelmux
@@ -396,7 +399,7 @@ Format: claim — source — fetched — status.
   the shell session.
 - One-time purchase: not stated (plans are per month). Source code: not stated.
 - Our judgement — better pick than Muxr when: you manage many servers over SSH, need desktop
-  apps and sync, SFTP or port forwarding, or use tmux.
+  apps and sync, SFTP or port forwarding.
 
 ### Blink Shell
 
@@ -409,7 +412,7 @@ Format: claim — source — fetched — status.
 - Our judgement — no Android app: its own site describes it as a terminal for iOS.
 - zellij or herdr-specific features: not stated.
 - Our judgement — better pick than Muxr when: you want a full SSH and Mosh terminal on iPad
-  with a hardware keyboard, open-source code, or tmux.
+  with a hardware keyboard, or open-source code.
 
 ### Prompt 3
 

@@ -1,6 +1,6 @@
 # Muxr Website
 
-A static HTML website for Muxr, the [Frust](https://frust.dev)-native mobile and tablet client for controlling remote herdr and zellij terminal-multiplexer sessions. The site provides an interactive introduction, getting-started documentation, usage guides, and the legal/support pages required for app-store submission — plus the Nerd Font catalog the app downloads from.
+A static HTML website for Muxr, the [Frust](https://frust.dev)-native mobile and tablet client for controlling remote zellij, herdr, tmux and rex terminal-multiplexer sessions. The site provides an interactive introduction, getting-started documentation, usage guides, and the legal/support pages required for app-store submission — plus the Nerd Font catalog the app downloads from.
 
 ## Local Preview (No Docker)
 
@@ -35,8 +35,8 @@ Design: **Glyph** — a single stylesheet (`assets/css/glyph.css`) shared by eve
 
 - **`index.html`** — Landing page with features, how-it-works, a coding-agent section, a short comparison, an FAQ teaser and CTAs.
 - **`docs.html`** — Quick start in five steps: get the app, install the server, reach it over a tailnet, run the `muxrctl` wizard, scan the pairing QR.
-- **`advanced.html`** — Advanced setup: the `muxrctl` dashboard keys, the `muxrd` command-line route, LAN, a public domain, and the Docker dev rig. Linked from `docs.html`, not from the top nav.
-- **`guide.html`** — Usage Guide: gestures, command center, keyboard bar, fullscreen modes, tablet differences, and settings.
+- **`advanced.html`** — Advanced setup: the `muxrctl` dashboard keys, the `muxrd` command-line route, host monitoring, tmux and rex, LAN, a public domain, and the Docker dev rig. Linked from `docs.html`, not from the top nav.
+- **`guide.html`** — Usage Guide: gestures, command center, key rail, fullscreen modes, server monitor, themes, tablet differences, and settings.
 - **`privacy.html`** — Privacy Policy: what the app, site, and optional Muxr Push relay do (and don't) collect. Serves as the Privacy Policy URL required by the Apple App Store and Google Play listings.
 - **`terms.html`** — Terms of Use / End User License Agreement (custom EULA) covering licence, purchase terms, and disclaimers. Required by the App Store and Play Store as the app's terms/EULA link.
 - **`support.html`** — Support page: contact info, bug reporting, and an FAQ. Serves as the Support URL required by both app stores.

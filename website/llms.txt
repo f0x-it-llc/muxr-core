@@ -5,7 +5,7 @@
 - Platforms: iPhone, iPad, Android phones and tablets
 - Supported multiplexers: zellij 0.45.1 and 0.46.x; the herdr 0.9.x server (0.9.0 to 0.9.5, not herdr-core); tmux 3.5a or newer (muxrd 0.5.6 or later; floating panes need tmux 3.7); a running Rex server 1.0.1 or newer (muxrd 0.5.7 or later, 0.5.8 or later on macOS; one pane at a time)
 - How it connects: the app talks to muxrd, a self-hosted server daemon, over TLS with token authentication and QR pairing
-- Sessions screen: sessions grouped by multiplexer, with agents counts, a pane map, and attach, view-only attach, rename and kill
+- Sessions screen: sessions grouped by multiplexer, with agents counts, a pane map, and attach (view only with a read-only token), and rename and kill where the session allows them (not on herdr, not with a read-only token)
 - Terminal key rail on phones: esc, ctrl, alt and tab with swipe-up alternates, an arrow nub, and a panel with tabs and pane actions (split right and split down need muxrd 0.5.7)
 - Hardware and Bluetooth keyboards: arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with their Ctrl, Alt and Shift forms, reach the terminal
 - Server monitor (Muxr Pro): cpu, load, memory, disks, disk IO, network and a process list with signals, read over the existing connection to your own muxrd (monitoring is off by default in muxrd 0.5.6 or later)
@@ -30,7 +30,7 @@
 
 - [Quick start](https://muxr.app/docs.html.md): install muxrd and pair your phone
 - [Advanced setup](https://muxr.app/advanced.html.md): LAN, public domain, command line and Docker
-- [Usage guide](https://muxr.app/guide.html.md): gestures, tabs, panes and the key bar
+- [Usage guide](https://muxr.app/guide.html.md): using the app: sessions, key rail, monitor and themes
 
 ## How-to
 
