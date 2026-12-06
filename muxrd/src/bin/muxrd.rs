@@ -33,6 +33,12 @@
 //! has not exec'd cannot use the system frameworks (CoreFoundation and
 //! everything above it: the disk sampler's volume queries, TLS roots, sensors,
 //! the user list); the first use crashes it.  One path serves every Unix.
+//!
+//! Every start (foreground, launcher, launched daemon) holds an exclusive lock
+//! on `start.lock` in the data dir from the live-daemon check until the pidfile
+//! names the process that will serve, so overlapping starts cannot both pass
+//! the check and strip each other's pidfile and control socket.
+//!
 //! `main` still runs without `#[tokio::main]`: `start` owns runtime
 //! construction so no runtime or worker thread exists before the launch.
 
@@ -59,6 +65,9 @@ use tonic::transport::{Identity, Server, ServerTlsConfig};
 
 /// Pidfile name inside the data dir.
 const PIDFILE_NAME: &str = "muxrd.pid";
+
+/// Start-lock file name inside the data dir (see [`lock_start`]).
+const START_LOCK_NAME: &str = "start.lock";
 
 /// HTTP/2 PING interval. Parity with the app's keep-alive interval (10 s), so a
 /// vanished client is detected on the same cadence from both ends. Behind an
@@ -129,6 +138,34 @@ fn install_crypto_provider() {
 /// Path to the pidfile inside the data dir.
 fn pidfile_path() -> Result<PathBuf> {
     Ok(config::data_dir()?.join(PIDFILE_NAME))
+}
+
+/// Take the start lock: an exclusive advisory lock on `<data_dir>/start.lock`
+/// (created `0600` when absent, never deleted), blocking until it is free.
+/// The lock is released when the returned file is dropped.
+///
+/// `start` holds it from the live-daemon check until the pidfile names the
+/// process that will serve, so two overlapping starts cannot both conclude
+/// that no daemon is alive.  `status` and `stop` never take it.
+///
+/// The file is opened through [`std::fs::OpenOptions`], which opens with
+/// `O_CLOEXEC`: the daemon a launcher spawns must not inherit the launcher's
+/// lock descriptor, or the lock would stay held for as long as the daemon
+/// lives and the daemon's own acquisition would wait forever.
+fn lock_start() -> Result<std::fs::File> {
+    use fs4::fs_std::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = config::data_dir()?.join(START_LOCK_NAME);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("open start lock {}", path.display()))?;
+    FileExt::lock_exclusive(&file).with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
 }
 
 /// Env var that bypasses the supported-zellij-version check (review Major F).
@@ -603,9 +640,15 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     // The daemon process `--daemonize` launched runs these checks too, so a
     // mistaken launch refuses here like any other start.  A pidfile naming this
     // very process is the launcher's hand-off, never another daemon.
+    //
+    // The start lock is held from here until the pidfile names the process
+    // that will serve (see `lock_start`): a start that overlaps this one waits
+    // here and then sees that pidfile, so it refuses instead of deleting this
+    // start's files.  Every early return below releases it by dropping it.
+    let start_lock = lock_start()?;
     let control_responsive = control::query(&ControlRequest::Status).is_ok();
     let own_pid = std::process::id() as libc::pid_t;
-    let pidfile_pid = read_pidfile().filter(|&pid| pid != own_pid);
+    let pidfile_pid = foreign_pidfile_pid(read_pidfile(), own_pid);
     let pid_alive = pidfile_pid.is_some_and(pid_is_alive);
     match start_staleness_decision(control_responsive, pidfile_pid, pid_alive) {
         StartDecision::RefuseSocketResponsive => anyhow::bail!(
@@ -636,24 +679,41 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
         let _ = std::fs::remove_file(&pidfile);
         control::cleanup();
 
-        let pid = launch_daemon(bind_override, &args, &cfg.log_path)?;
+        let mut child = launch_daemon(bind_override, &args, &cfg.log_path)?;
+        let pid = child.id();
         // Record the daemon's pid now, so a `status` or `stop` run right after
         // this command returns already finds it (`status` reports "starting"
         // until the control socket answers).  The daemon writes the same pid
         // again once it has passed its own checks.
+        //
+        // The start lock must not be released before the pidfile names the
+        // daemon: in between, another start would see neither pidfile nor
+        // control socket while the daemon is alive.  So a failed write is
+        // fatal.  The daemon cannot have touched the pidfile or the control
+        // socket yet (it blocks on the start lock this process still holds),
+        // so it is stopped and reaped, a partially written pidfile is removed,
+        // and the error is reported; nothing is left running.
         if let Err(e) = std::fs::write(&pidfile, pid.to_string()) {
-            log::warn!(
-                "could not record daemon pid {pid} in {} ({e}); the daemon writes it itself",
-                pidfile.display()
-            );
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&pidfile);
+            return Err(e).with_context(|| {
+                format!(
+                    "record daemon pid {pid} in {} (the launched daemon was stopped)",
+                    pidfile.display()
+                )
+            });
         }
+        drop(start_lock);
         return Ok(());
     }
 
     // Foreground, or the daemon `--daemonize` launched: write our own pidfile
-    // (removed on clean exit below in foreground mode only).
+    // (removed on clean exit below in foreground mode only), then release the
+    // start lock before the runtime is built; it is never held while serving.
     std::fs::write(&pidfile, std::process::id().to_string())
         .with_context(|| format!("write pidfile {}", pidfile.display()))?;
+    drop(start_lock);
     if args.daemon_child {
         // stdout/stderr are the log file (set up by the launcher), so this and
         // every later log line land there.
@@ -697,7 +757,8 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
 /// ([`std::env::current_exe`]) with [`muxrd::cli::daemon_child_args`], detached
 /// in its own session with umask `0o027`, stdin on `/dev/null`, stdout and
 /// stderr appended to `log_path`, the data dir as working directory and this
-/// process's environment.  Returns the daemon's pid without waiting for it.
+/// process's environment.  Returns the daemon's process handle without waiting
+/// for it; the caller only waits on it to reap a daemon it had to stop.
 ///
 /// The spawn forks only to exec at once, so nothing but `setsid` and `umask`
 /// runs in the forked image; the daemon then starts as a new process image,
@@ -707,7 +768,7 @@ fn launch_daemon(
     bind_override: Option<&str>,
     args: &StartArgs,
     log_path: &std::path::Path,
-) -> Result<u32> {
+) -> Result<std::process::Child> {
     use std::os::unix::process::CommandExt;
 
     let exe = std::env::current_exe().context("locate the muxrd binary to launch")?;
@@ -745,7 +806,7 @@ fn launch_daemon(
         .spawn()
         .with_context(|| format!("launch daemon {}", exe.display()))?;
     log::debug!("launched daemon {} (pid {})", exe.display(), child.id());
-    Ok(child.id())
+    Ok(child)
 }
 
 /// Resolve a TLS identity from the given [`CertSource`].
@@ -1130,8 +1191,8 @@ fn cmd_status(_bind_override: Option<&str>) -> Result<()> {
             // --daemonize` where the pidfile already exists (the launcher
             // recorded the daemon's pid) but the control socket isn't bound
             // yet.  Cross-check the pid before declaring the daemon dead —
-            // `status` must never delete a live
-            // daemon's pidfile (review Major C).
+            // `status` must never delete a live daemon's pidfile (review
+            // Major C).
             match read_pidfile() {
                 Some(pid) if pid_is_alive(pid) => {
                     // Pidfile present + pid alive but socket not answering →
@@ -1209,6 +1270,16 @@ fn read_pidfile() -> Option<libc::pid_t> {
     let path = pidfile_path().ok()?;
     let raw = std::fs::read_to_string(&path).ok()?;
     raw.trim().parse::<libc::pid_t>().ok()
+}
+
+/// The pidfile's pid as `start` must weigh it: a pid naming this very process
+/// is ignored, because the daemon `--daemonize` launched finds its own pid
+/// there (the launcher's hand-off), which is never another daemon.
+fn foreign_pidfile_pid(
+    pidfile_pid: Option<libc::pid_t>,
+    own_pid: libc::pid_t,
+) -> Option<libc::pid_t> {
+    pidfile_pid.filter(|&pid| pid != own_pid)
 }
 
 /// Is the given pid alive?  Uses `kill(pid, 0)`, which performs the permission
@@ -1411,6 +1482,26 @@ mod tests {
             start_staleness_decision(false, None, false),
             StartDecision::Stale
         );
+    }
+
+    // ── launcher hand-off pid filter ────────────────────────────────────────
+
+    /// The launched daemon finds its own pid in the pidfile: not another daemon.
+    #[test]
+    fn foreign_pidfile_pid_ignores_own_pid() {
+        assert_eq!(foreign_pidfile_pid(Some(4321), 4321), None);
+    }
+
+    /// Any other pid in the pidfile is kept for the liveness check.
+    #[test]
+    fn foreign_pidfile_pid_keeps_another_pid() {
+        assert_eq!(foreign_pidfile_pid(Some(1234), 4321), Some(1234));
+    }
+
+    /// No pidfile stays no pid.
+    #[test]
+    fn foreign_pidfile_pid_without_pidfile_is_none() {
+        assert_eq!(foreign_pidfile_pid(None, 4321), None);
     }
 
     // ── pre-flight bind probe ────────────────────────────────────────────────
