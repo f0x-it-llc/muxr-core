@@ -50,6 +50,21 @@ services:
       DEMO_SESSION: "${DEMO_SESSION:-demo}"
       DEMO_READ_ONLY: "${DEMO_READ_ONLY:-1}"
       DEMO_REVIEWER_TOKEN: "${DEMO_REVIEWER_TOKEN:-0}"
+      # Host monitoring, on by default (DEMO_MONITORING=0 turns it off). Safe
+      # on a public demo: a read-only token sees vitals and the process list
+      # WITHOUT command lines and cannot send signals.
+      MUXRD_MONITORING: "${DEMO_MONITORING:-1}"
+      # 1 = fetch rex from its publisher at start and seed a rex session
+      # (never baked into the image; the tarball is checked against the
+      # SHA-256 pinned in the image on every start and kept on the volume
+      # once verified; skipped with a warning when the fetch fails or does
+      # not match); 0 = no rex.
+      DEMO_REX: "${DEMO_REX:-1}"
+      # Optional: the SHA-256 of the rex tarball to accept instead of the pin
+      # in the image, for the architecture the container runs on. Empty =
+      # use the image's pin, which is bumped on purpose, like the other pins,
+      # when the publisher ships a new Rex.
+      DEMO_REX_SHA256: "${DEMO_REX_SHA256:-}"
 
     labels:
       traefik.enable: "true"
@@ -68,7 +83,8 @@ services:
 
     # Persisted identity. In proxied mode only the token DB matters (there is
     # no pinned cert), but the volume layout is the same as PIN mode so an
-    # operator can switch modes without losing the token.
+    # operator can switch modes without losing the token. The verified rex
+    # tarball is kept here too (the binary is extracted afresh every start).
     volumes:
       - demo-data:/var/lib/demo
 
