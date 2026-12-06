@@ -129,8 +129,10 @@ For the **rex** backend, requires a running Rex server 1.0.1 or newer (control A
 revision 31 or newer), a separate user-installed program; see the
 [Rex installation guide](https://www.superlogical.com/rex/docs/linux/installation).
 muxrd auto-detects rex when the Rex server socket is present, and `--backend rex`
-forces it. muxrd never starts a Rex server, and it drives Rex only over its socket,
-never through the `rex` CLI. Set `MUXRD_REX_SOCKET` to an absolute socket path when
+forces it. It looks at `$XDG_RUNTIME_DIR/rex/server.sock` when that variable is
+set, then on macOS at `~/Library/Application Support/rex/server.sock`, then at
+`~/.local/state/rex/run/server.sock`. muxrd never starts a Rex server, and it
+drives Rex only over its socket, never through the `rex` CLI. Set `MUXRD_REX_SOCKET` to an absolute socket path when
 the socket is not at Rex's default location. Attaching on rex shows one pane at a
 time, like herdr. Rex has no spaces, and muxrd cannot scroll a rex pane over RPC.
 

@@ -3,7 +3,9 @@
 //! code is linked and the `rex` CLI is never spawned.
 //!
 //! - [`paths`] — resolves the server socket (`MUXRD_REX_SOCKET`, then
-//!   `$XDG_RUNTIME_DIR/rex/server.sock`, then `~/.local/state/rex/run/server.sock`)
+//!   `$XDG_RUNTIME_DIR/rex/server.sock`, then on macOS
+//!   `~/Library/Application Support/rex/server.sock`, then
+//!   `~/.local/state/rex/run/server.sock`)
 //!   and refuses one another user could have planted.
 //! - [`ws`] — a blocking WebSocket over a `UnixStream`: the HTTP upgrade with a
 //!   required subprotocol, no compression, settable timeouts, pings answered;

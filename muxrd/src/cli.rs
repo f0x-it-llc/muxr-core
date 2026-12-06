@@ -3,6 +3,8 @@
 //! All subcommands are defined here; the `src/bin/muxrd.rs` entrypoint
 //! parses these and dispatches to the appropriate handler.
 
+use std::ffi::OsString;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 // ── BackendKind ───────────────────────────────────────────────────────────────
@@ -88,9 +90,10 @@ pub enum Command {
     /// Start the TLS gRPC server.
     ///
     /// The server reads the effective config (flags > env > file > defaults).
-    /// Without `--daemonize` it runs in the foreground; with it, the process
-    /// detaches (pidfile + logfile under the data dir) and the command returns
-    /// immediately.  Either way a control socket is opened for `status`/`stop`.
+    /// Without `--daemonize` it runs in the foreground; with it, a detached
+    /// muxrd process serves (pidfile + logfile under the data dir) and the
+    /// command returns immediately.  Either way a control socket is opened for
+    /// `status`/`stop`.
     Start(StartArgs),
 
     /// Report whether a server is running (via the control socket).
@@ -156,12 +159,20 @@ pub struct InitArgs {
 
 // ── start ─────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, PartialEq, Eq, Args)]
 pub struct StartArgs {
-    /// Detach into the background (write a pidfile, redirect logs to the
-    /// configured log file) and return immediately.
+    /// Detach into the background (launch a detached muxrd process that writes
+    /// a pidfile and logs to the configured log file) and return immediately.
     #[arg(long)]
     pub daemonize: bool,
+
+    // Internal, not part of the public interface (hidden from `--help`): marks
+    // the process `start --daemonize` launched as the daemon itself, so it
+    // serves instead of launching again. Only [`daemon_child_args`] produces
+    // it, always beside `--daemonize`; launched by hand it still goes through
+    // the live-daemon refusal, so it cannot clobber a running daemon.
+    #[arg(long = "daemon-child", hide = true, requires = "daemonize")]
+    pub daemon_child: bool,
 
     /// Extra Subject Alternative Name(s) to include in the TLS cert.
     ///
@@ -236,6 +247,62 @@ pub struct StartArgs {
     pub backend: Option<BackendKind>,
 }
 
+/// The command line (after the program name) for the daemon process that
+/// `start --daemonize` launches: the global `--bind` override when one was
+/// given, then `start --daemonize --daemon-child` and every other start option
+/// exactly as the launcher received it. Environment-derived settings are not
+/// repeated here: the daemon inherits the launcher's environment and resolves
+/// them the same way.
+///
+/// Values are passed in `--flag=value` form so a value that begins with `-`
+/// cannot be read as a flag.
+pub fn daemon_child_args(bind_override: Option<&str>, args: &StartArgs) -> Vec<OsString> {
+    // Exhaustive on purpose: a new `StartArgs` field fails to compile here
+    // until it is forwarded to the daemon too.
+    let StartArgs {
+        daemonize: _,
+        daemon_child: _,
+        san,
+        tls_cert,
+        tls_key,
+        insecure_h2c,
+        h2c_allow_public,
+        backend,
+    } = args;
+
+    let with_value = |flag: &str, value: &std::ffi::OsStr| {
+        let mut arg = OsString::from(flag);
+        arg.push("=");
+        arg.push(value);
+        arg
+    };
+
+    let mut out: Vec<OsString> = Vec::new();
+    if let Some(bind) = bind_override {
+        out.push(with_value("--bind", bind.as_ref()));
+    }
+    out.extend(["start", "--daemonize", "--daemon-child"].map(OsString::from));
+    for value in san {
+        out.push(with_value("--san", value.as_ref()));
+    }
+    if let Some(path) = tls_cert {
+        out.push(with_value("--tls-cert", path.as_os_str()));
+    }
+    if let Some(path) = tls_key {
+        out.push(with_value("--tls-key", path.as_os_str()));
+    }
+    if *insecure_h2c {
+        out.push("--insecure-h2c".into());
+    }
+    if *h2c_allow_public {
+        out.push("--i-know-this-is-behind-a-proxy".into());
+    }
+    if let Some(kind) = backend {
+        out.push(with_value("--backend", kind.to_string().as_ref()));
+    }
+    out
+}
+
 // ── create-token ────────────────────────────────────────────────────────────
 
 #[derive(Debug, Args)]
@@ -273,4 +340,110 @@ pub struct ConfigArgs {
     /// Print the effective configuration (after env + CLI flag overrides).
     #[arg(long)]
     pub show: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn argv(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
+
+    /// Parse a full `muxrd` command line (program name excluded) that must be
+    /// a `start`, returning the global bind override and the start options.
+    fn parse_start(args: &[OsString]) -> (Option<String>, StartArgs) {
+        let full = std::iter::once(OsString::from("muxrd")).chain(args.iter().cloned());
+        let cli = Cli::try_parse_from(full).expect("parses");
+        match cli.command {
+            Command::Start(start) => (cli.bind, start),
+            other => panic!("expected start, got {other:?}"),
+        }
+    }
+
+    /// The daemon's arguments parse back to the launcher's start options, with
+    /// daemon mode and the internal marker both set.
+    fn assert_round_trips(words: &[&str]) {
+        let (bind, original) = parse_start(&argv(words));
+        let (child_bind, child) = parse_start(&daemon_child_args(bind.as_deref(), &original));
+        assert_eq!(child_bind, bind, "bind override for {words:?}");
+        let expected = StartArgs {
+            daemonize: true,
+            daemon_child: true,
+            ..original
+        };
+        assert_eq!(child, expected, "start options for {words:?}");
+    }
+
+    #[test]
+    fn daemon_child_args_with_no_options_only_mark_daemon_mode() {
+        assert_round_trips(&["start", "--daemonize"]);
+        let (_, start) = parse_start(&argv(&["start", "--daemonize"]));
+        assert_eq!(
+            daemon_child_args(None, &start),
+            argv(&["start", "--daemonize", "--daemon-child"])
+        );
+    }
+
+    #[test]
+    fn daemon_child_args_forward_the_bind_override() {
+        assert_round_trips(&["--bind", "127.0.0.1:50999", "start", "--daemonize"]);
+        assert_round_trips(&["start", "--daemonize", "--bind", "[::1]:50999"]);
+    }
+
+    #[test]
+    fn daemon_child_args_forward_every_san_in_order() {
+        assert_round_trips(&[
+            "start",
+            "--daemonize",
+            "--san",
+            "100.64.0.5",
+            "--san",
+            "host.example.com",
+        ]);
+    }
+
+    #[test]
+    fn daemon_child_args_forward_each_backend() {
+        for backend in ["zellij", "herdr", "tmux", "rex"] {
+            assert_round_trips(&["start", "--daemonize", "--backend", backend]);
+        }
+    }
+
+    #[test]
+    fn daemon_child_args_forward_tls_and_h2c_options() {
+        assert_round_trips(&[
+            "start",
+            "--daemonize",
+            "--tls-cert",
+            "/etc/muxr/cert.pem",
+            "--tls-key=-dash-leading-key.pem",
+        ]);
+        assert_round_trips(&[
+            "--bind",
+            "0.0.0.0:50051",
+            "start",
+            "--daemonize",
+            "--insecure-h2c",
+            "--i-know-this-is-behind-a-proxy",
+            "--san",
+            "a",
+            "--backend",
+            "tmux",
+        ]);
+    }
+
+    #[test]
+    fn the_daemon_child_marker_is_hidden_and_needs_daemonize() {
+        let mut cmd = Cli::command();
+        let start = cmd.find_subcommand_mut("start").expect("start subcommand");
+        let help = start.render_long_help().to_string();
+        assert!(
+            !help.contains("daemon-child"),
+            "marker leaked into --help:\n{help}"
+        );
+        assert!(Cli::try_parse_from(["muxrd", "start", "--daemon-child"]).is_err());
+        assert!(Cli::try_parse_from(["muxrd", "start", "--daemonize", "--daemon-child"]).is_ok());
+    }
 }

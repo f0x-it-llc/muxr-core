@@ -1,11 +1,14 @@
 //! Resolution and safety check of the Rex server socket.
 //!
-//! A personal Rex server listens on `$XDG_RUNTIME_DIR/rex/server.sock`, or on
+//! A personal Rex server listens on `$XDG_RUNTIME_DIR/rex/server.sock`, on
+//! macOS on `~/Library/Application Support/rex/server.sock`, or on
 //! `~/.local/state/rex/run/server.sock` where there is no runtime directory
 //! (FreeBSD, many containers). `MUXRD_REX_SOCKET` names any other socket by
-//! absolute path and wins over both. Of the two defaults the first whose
-//! socket exists is used; when neither exists the first one is reported, so
-//! the error names where muxrd looked.
+//! absolute path and wins over all of them. The order is the environment
+//! variable, the runtime directory, the Application Support path (macOS
+//! only), then the state directory. Of the defaults the first whose socket
+//! exists is used; when none exists the first one is reported, so the error
+//! names where muxrd looked.
 //!
 //! [`check_socket`] refuses a socket another user could have planted or could
 //! reach: the socket and its parent directory must belong to the effective
@@ -34,6 +37,8 @@ pub enum SocketSource {
     Env,
     /// `$XDG_RUNTIME_DIR/rex/server.sock`.
     RuntimeDir,
+    /// `$HOME/Library/Application Support/rex/server.sock`, tried on macOS only.
+    AppSupportDir,
     /// `$HOME/.local/state/rex/run/server.sock`.
     StateDir,
 }
@@ -52,6 +57,7 @@ impl RexSocket {
             non_empty_env(REX_SOCKET_ENV),
             non_empty_env("XDG_RUNTIME_DIR"),
             non_empty_env("HOME"),
+            cfg!(target_os = "macos"),
             |p| std::fs::symlink_metadata(p).is_ok(),
         )
     }
@@ -71,13 +77,15 @@ fn non_empty_env(name: &str) -> Option<OsString> {
 /// Resolve the socket from the given environment values.
 ///
 /// `socket_env` is `MUXRD_REX_SOCKET`, `runtime_dir` `XDG_RUNTIME_DIR` and
-/// `home` `HOME`, each already filtered to non-empty; `exists` says whether a
-/// path names something on disk. A relative `MUXRD_REX_SOCKET` is an error;
+/// `home` `HOME`, each already filtered to non-empty; `macos` says whether the
+/// macOS default location is a candidate; `exists` says whether a path names
+/// something on disk. A relative `MUXRD_REX_SOCKET` is an error;
 /// a relative `XDG_RUNTIME_DIR` or `HOME` is ignored, as the XDG spec asks.
 pub fn resolve_from(
     socket_env: Option<OsString>,
     runtime_dir: Option<OsString>,
     home: Option<OsString>,
+    macos: bool,
     exists: impl Fn(&Path) -> bool,
 ) -> Result<RexSocket> {
     if let Some(value) = socket_env {
@@ -93,7 +101,7 @@ pub fn resolve_from(
             source: SocketSource::Env,
         });
     }
-    let mut candidates = Vec::with_capacity(2);
+    let mut candidates = Vec::with_capacity(3);
     if let Some(dir) = runtime_dir.map(PathBuf::from).filter(|p| p.is_absolute()) {
         candidates.push(RexSocket {
             path: dir.join("rex").join("server.sock"),
@@ -101,6 +109,12 @@ pub fn resolve_from(
         });
     }
     if let Some(dir) = home.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        if macos {
+            candidates.push(RexSocket {
+                path: dir.join("Library/Application Support/rex/server.sock"),
+                source: SocketSource::AppSupportDir,
+            });
+        }
         candidates.push(RexSocket {
             path: dir.join(".local/state/rex/run/server.sock"),
             source: SocketSource::StateDir,
@@ -206,10 +220,22 @@ mod tests {
         home: Option<OsString>,
         existing: &[&str],
     ) -> Result<RexSocket> {
-        resolve_from(env, xdg, home, |p| {
+        resolve_on(false, env, xdg, home, existing)
+    }
+
+    fn resolve_on(
+        macos: bool,
+        env: Option<OsString>,
+        xdg: Option<OsString>,
+        home: Option<OsString>,
+        existing: &[&str],
+    ) -> Result<RexSocket> {
+        resolve_from(env, xdg, home, macos, |p| {
             existing.iter().any(|e| Path::new(e) == p)
         })
     }
+
+    const APP_SUPPORT: &str = "/Users/u/Library/Application Support/rex/server.sock";
 
     // ── resolution order ─────────────────────────────────────────────────────
 
@@ -284,6 +310,52 @@ mod tests {
         let err = resolve(None, os("run"), os("home"), &[]).unwrap_err();
         assert!(format!("{err:#}").contains(REX_SOCKET_ENV), "{err:#}");
         assert!(resolve(None, None, None, &[]).is_err());
+    }
+
+    #[test]
+    fn macos_uses_application_support_when_only_it_exists() {
+        let s = resolve_on(true, None, None, os("/Users/u"), &[APP_SUPPORT]).unwrap();
+        assert_eq!(s.path, Path::new(APP_SUPPORT));
+        assert_eq!(s.source, SocketSource::AppSupportDir);
+    }
+
+    #[test]
+    fn macos_runtime_dir_wins_over_application_support() {
+        let both = ["/run/user/7/rex/server.sock", APP_SUPPORT];
+        let s = resolve_on(true, None, os("/run/user/7"), os("/Users/u"), &both).unwrap();
+        assert_eq!(s.path, Path::new("/run/user/7/rex/server.sock"));
+        assert_eq!(s.source, SocketSource::RuntimeDir);
+    }
+
+    #[test]
+    fn macos_with_nothing_existing_reports_application_support() {
+        let s = resolve_on(true, None, None, os("/Users/u"), &[]).unwrap();
+        assert_eq!(s.path, Path::new(APP_SUPPORT));
+        assert_eq!(s.source, SocketSource::AppSupportDir);
+    }
+
+    #[test]
+    fn non_macos_never_yields_application_support() {
+        let s = resolve_on(false, None, None, os("/Users/u"), &[APP_SUPPORT]).unwrap();
+        assert_eq!(s.source, SocketSource::StateDir);
+        assert_ne!(s.path, Path::new(APP_SUPPORT));
+    }
+
+    #[test]
+    fn macos_uses_the_state_dir_when_only_it_exists() {
+        let state = "/Users/u/.local/state/rex/run/server.sock";
+        let s = resolve_on(true, None, None, os("/Users/u"), &[state]).unwrap();
+        assert_eq!(s.path, Path::new(state));
+        assert_eq!(s.source, SocketSource::StateDir);
+    }
+
+    #[test]
+    fn a_relative_home_yields_no_home_candidate_on_either_platform() {
+        for macos in [false, true] {
+            assert!(resolve_on(macos, None, None, os("home"), &[]).is_err());
+            let s = resolve_on(macos, None, os("/run/user/7"), os("home"), &[]).unwrap();
+            assert_eq!(s.source, SocketSource::RuntimeDir);
+        }
     }
 
     // ── check_socket ─────────────────────────────────────────────────────────

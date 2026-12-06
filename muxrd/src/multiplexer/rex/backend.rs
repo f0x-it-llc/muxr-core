@@ -267,11 +267,10 @@ impl fmt::Debug for RexBackend {
 
 impl RexBackend {
     /// Resolve the socket from the environment (refusing one another user
-    /// could reach). It does not connect: `muxrd start` builds its backends
-    /// before `--daemonize` forks, and a control connection's reader and
-    /// writer threads would not exist in the forked child, leaving a
-    /// connection that looks alive and never answers. The first call
-    /// connects, after the fork.
+    /// could reach). It does not connect: `muxrd start --daemonize` builds
+    /// its backends in a launcher that only checks and exits, and the daemon
+    /// it launches builds its own. The first call connects, in the process
+    /// that serves.
     pub fn from_env() -> Result<Self> {
         Ok(Self::new(RexSocket::resolve_checked()?.path))
     }
@@ -1683,9 +1682,9 @@ mod tests {
 
     #[test]
     fn building_a_backend_opens_no_connection() {
-        // `muxrd start` builds its backends before `--daemonize` forks: a
-        // backend that dialled here would carry a connection whose threads
-        // the forked child does not have.
+        // `muxrd start --daemonize` builds its backends in a launcher that
+        // only checks and exits: a backend that dialled here would open a
+        // connection, and its threads, in a process that never serves.
         let scratch = Scratch::new("lazy");
         let listener = scratch.listen();
         listener.set_nonblocking(true).unwrap();
