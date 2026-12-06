@@ -41,10 +41,10 @@ Design: **Glyph** — a single stylesheet (`assets/css/glyph.css`) shared by eve
 - **`terms.html`** — Terms of Use / End User License Agreement (custom EULA) covering licence, purchase terms, and disclaimers. Required by the App Store and Play Store as the app's terms/EULA link.
 - **`support.html`** — Support page: contact info, bug reporting, and an FAQ. Serves as the Support URL required by both app stores.
 - **`about.html`, `faq.html`, `pricing.html`, `security.html`, `roadmap.html`** — Root-level answer pages: what Muxr is, the FAQ, pricing, security, and the roadmap.
-- **`how-to/`** — `index.html` plus four guides: zellij on iPhone and iPad, zellij on Android, herdr on your phone, Claude Code and Codex on your phone.
+- **`how-to/`** — `index.html` plus seven guides: zellij on Android, zellij on iPhone and iPad, herdr on your phone, tmux on your phone, Rex on your phone, Rex on Android, Claude Code and Codex on your phone.
 - **`compare/`** — `index.html` plus eight comparisons: Moshi, Zelmux, Termius, Blink Shell, the zellij web client, an SSH app running zellij, the Herdr mobile app, Claude Code Remote Control.
 - **`alternatives/`** — Moshi and Termius alternatives.
-- **`best/`** — Best-of lists: zellij clients, herdr clients, apps for coding agents.
+- **`best/`** — Best-of lists: zellij clients, herdr clients, Rex mobile clients, apps for coding agents.
 - **`robots.txt`**, **`sitemap.xml`**, **`llms.txt`**, **`indexnow-key.txt`** — Crawler, AI-agent and IndexNow files served from the web root (`favicon.png` sits beside them). `llms.txt` links the markdown mirror of every page; `llms-full.txt` (generated, see below) holds the whole site. Keep each `<lastmod>` in `sitemap.xml` in step with page changes.
 - **`tools/`** — `build_md.py` (markdown mirrors), `check_site.py` (site checks) and `indexnow.sh` (IndexNow ping).
 - **`CLAIMS.md`**, **`PAGE_RULES.md`** — Internal; see "Facts and claims". Never shipped.

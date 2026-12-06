@@ -5,6 +5,9 @@ use this file and nothing else: if a fact is not here, it is not published.
 
 - Fetched and verified: **15 November 2026**. Show that date on any page that
   cites another product ("as published on 15 November 2026").
+- Exception: the Rex and rexpocket sections were fetched and verified on
+  **6 December 2026**. A page that cites them shows "as published on
+  6 December 2026", and their "not stated" lines refer to that date.
 - This file is never served. The Dockerfile does not copy it into the image.
 - To update a claim: re-open its source URL, change the line and its date here,
   then search the site for the old wording and fix every page that used it.
@@ -109,6 +112,9 @@ Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
   `~/Library/Application Support/rex/server.sock`, then
   `~/.local/state/rex/run/server.sock`; of the defaults the first whose socket
   exists is used. (muxrd/src/multiplexer/rex/paths.rs)
+- Search phrasing rule: a page that mentions Rex says "Rex by Superlogical" or
+  "Rex terminal" at least once, because other products are also called Rex.
+  Facts about Rex itself come from the "Rex (Superlogical)" section below.
 - muxrd auto-detects whichever of zellij, herdr, tmux and rex is available and
   serves all of them; `--backend` restricts it to one.
   (muxrd/src/multiplexer/detect.rs; README.md)
@@ -583,6 +589,51 @@ own sections.
   "open source and always free"; connects over the local network, SSH or QR
   pairing. — https://kittylitter.app/ — 15 Nov 2026 — verified
 - Terminal or conversation view: not stated.
+
+### Rex (Superlogical)
+
+Fetched and verified 6 December 2026. Pages show "as published on
+6 December 2026" for every line here.
+
+- A terminal app and multiplexer by Superlogical, Inc. —
+  https://www.superlogical.com/rex — 6 Dec 2026 — verified
+- Available to everyone since 3 December 2026. —
+  https://www.superlogical.com/updates/rex-available-to-everyone —
+  6 Dec 2026 — verified
+- Apps for Mac and for iPhone and iPad, and a Windows alpha; Rex Server runs
+  on Linux, FreeBSD and Windows. — https://www.superlogical.com/rex/download —
+  6 Dec 2026 — verified
+- The iPhone and iPad app is "Rex by Superlogical" on the App Store and needs
+  iOS or iPadOS 26 or later. — https://apps.apple.com/app/id6813649254 —
+  6 Dec 2026 — verified
+- Android app: listed as coming soon on its download page. —
+  https://www.superlogical.com/rex/download — 6 Dec 2026 — verified
+- Google Play: a web search of Google Play on 6 December 2026 found no Android
+  app from Superlogical. Write "Not found on Google Play when we looked on
+  6 December 2026"; never write that it does not exist. — web search of Google
+  Play — 6 Dec 2026 — verified
+- Connects over SSH, Unix sockets or Tailscale. —
+  https://www.superlogical.com/rex — 6 Dec 2026 — verified
+- The Rex server the publisher serves today is 1.0.1 and reports control API
+  revision 31 (measured against a running server). muxrd requires revision 31
+  or newer (see Muxr, "What it works with"). — measured — 6 Dec 2026 — verified
+- Price of the iPhone and iPad app: not stated. Licence: not stated. Push
+  notifications: not stated.
+- Our judgement — better pick than Muxr when: you use only Rex and are on
+  iPhone or iPad. It is Rex's own app, made by Superlogical.
+
+### rexpocket
+
+- An open-source Android client for Rex that connects over the local network, a
+  built-in Tailscale node or the host's SSH daemon. —
+  https://github.com/leizhiyuan/rexpocket — 6 Dec 2026 — verified
+- Google Play: a web search of Google Play on 6 December 2026 found no listing.
+  Write "Not found on Google Play when we looked on 6 December 2026"; never
+  write that it is absent. — web search of Google Play — 6 Dec 2026 — verified
+- Licence name, price and an iPhone app: not stated.
+- Our judgement — better pick than Muxr when: you want an open-source Android
+  client for Rex, or one that reaches the host over the local network, a
+  Tailscale node built into the app or the host's SSH daemon.
 
 ## Products we do not cite
 

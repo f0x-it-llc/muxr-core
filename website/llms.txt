@@ -4,6 +4,7 @@
 
 - Platforms: iPhone, iPad, Android phones and tablets
 - Supported multiplexers: zellij 0.45.1 and 0.46.x; the herdr 0.9.x server (0.9.0 to 0.9.5, not herdr-core); tmux 3.5a or newer (muxrd 0.5.6 or later; floating panes need tmux 3.7); a running Rex server 1.0.1 or newer (muxrd 0.5.7 or later, 0.5.8 or later on macOS; one pane at a time)
+- Rex: Muxr works with Rex by Superlogical on Android, iPhone and iPad through muxrd
 - How it connects: the app talks to muxrd, a self-hosted server daemon, over TLS with token authentication and QR pairing
 - Sessions screen: sessions grouped by multiplexer, with agents counts, a pane map, and attach (view only with a read-only token), and rename and kill where the session allows them (not on herdr, not with a read-only token)
 - Terminal key rail on phones: esc, ctrl, alt and tab with swipe-up alternates, an arrow nub, and a panel with tabs and pane actions (split right and split down need muxrd 0.5.7)
@@ -40,6 +41,7 @@
 - [herdr on your phone](https://muxr.app/how-to/herdr-on-your-phone.html.md): the ways to reach herdr sessions from a phone
 - [tmux on your phone](https://muxr.app/how-to/tmux-on-your-phone.html.md): attach to tmux sessions from iPhone, iPad or Android
 - [Rex on your phone](https://muxr.app/how-to/rex-on-your-phone.html.md): attach to a running Rex server from iPhone, iPad or Android
+- [Rex on Android](https://muxr.app/how-to/rex-on-android.html.md): use Rex by Superlogical from an Android phone or tablet with Muxr and muxrd
 - [Claude Code and Codex on your phone](https://muxr.app/how-to/claude-code-and-codex-on-your-phone.html.md): run terminal coding agents in zellij, herdr, tmux or rex and watch them from a phone
 
 ## Comparisons
@@ -63,6 +65,7 @@
 
 - [Best zellij clients](https://muxr.app/best/zellij-mobile-clients.html.md): for iPhone, iPad and Android
 - [Best herdr mobile clients](https://muxr.app/best/herdr-mobile-clients.html.md): for iPhone and Android
+- [Rex mobile clients](https://muxr.app/best/rex-mobile-clients.html.md): the phone apps that connect to Rex by Superlogical, for iPhone, iPad and Android
 - [Apps for coding agents on your phone](https://muxr.app/best/apps-for-coding-agents-on-your-phone.html.md): control terminal coding agents from a phone
 
 ## Get the app

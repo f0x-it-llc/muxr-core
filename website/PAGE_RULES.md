@@ -147,6 +147,9 @@ Fixed, so pages can link to siblings before they exist.
   zellij-on-iphone-and-ipad.html
   zellij-on-android.html
   herdr-on-your-phone.html
+  tmux-on-your-phone.html
+  rex-on-your-phone.html
+  rex-on-android.html
   claude-code-and-codex-on-your-phone.html
 
 /compare/
@@ -167,6 +170,7 @@ Fixed, so pages can link to siblings before they exist.
 /best/
   zellij-mobile-clients.html
   herdr-mobile-clients.html
+  rex-mobile-clients.html
   apps-for-coding-agents-on-your-phone.html
 ```
 
