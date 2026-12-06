@@ -17,7 +17,7 @@
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -32,7 +32,7 @@
         "headline": "How to use zellij on iPhone and iPad",
         "description": "Attach to a zellij session from an iPhone or iPad with Muxr, the zellij web client or an SSH app. Setup steps, iPad layout, gestures and fixes.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {
           "@id": "https://muxr.app/#organization"
         },
@@ -121,13 +121,13 @@
     </nav>
 
     <h1>How to use zellij on iPhone and iPad</h1>
-    <p class="updated">Last updated: 15 November 2026</p>
+    <p class="updated">Last updated: 6 December 2026</p>
 
     <p class="article-lead">You can attach to a zellij session running on a Linux or Mac machine from an iPhone or iPad in three ways: Muxr, zellij's own web client in a browser, or an SSH app running <code>zellij attach</code>. Muxr fits when you want a purpose-built zellij client with panes and tabs; the web client fits when you want no app, and an SSH app fits when you cannot install anything on the server.</p>
 
     <h2>What do I need?</h2>
     <ul>
-      <li>A Linux or Mac machine running zellij (or herdr), with a session you want to reach. The server, <code>muxrd</code>, works with zellij 0.45.1 and 0.46.0 and refuses other versions. Windows is not supported for the server.</li>
+      <li>A Linux or Mac machine running zellij (or herdr), with a session you want to reach. The server, <code>muxrd</code>, works with zellij 0.45.1 and 0.46.x (any 0.45.x from 0.45.1 and any 0.46.x) and refuses other versions. Windows is not supported for the server.</li>
       <li>The Muxr app on your iPhone or iPad, which needs iOS 15.0 or iPadOS 15.0 or later.</li>
       <li>A network path from the phone to the machine. A tailnet such as Tailscale is the recommended one; a LAN address or a public domain also work.</li>
     </ul>
@@ -143,10 +143,10 @@
       <li>Run <code>muxrctl</code> on the machine. The setup wizard opens on first run and ends with a QR code.</li>
       <li>In the app, tap the QR scan button on the Connect screen and point the camera at the code. Scan before you press Done, because the token secret is shown once.</li>
     </ol>
-    <p>Your sessions appear in the app. The free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
+    <p>Your sessions appear in the app. Muxr is free to download, with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
 
     <h2>What is different on an iPad?</h2>
-    <p>On a tablet, the app shows a persistent pane rail beside the terminal instead of the phone's floating button and bottom sheet. The rail lists your tabs and panes, so you can switch between them while the terminal stays on screen. In immersive mode it collapses to a narrow icon rail.</p>
+    <p>On a tablet, the app shows a persistent pane rail beside the terminal. The pane rail lists your tabs and panes, so you can switch between them while the terminal stays on screen. In immersive mode it collapses to a narrow icon rail. On a phone the same tabs and pane actions are in the key rail's panel.</p>
     <p>If you type on a hardware keyboard, Settings has a toggle called mac-option-as-meta that sets how the Option key behaves. The <a href="/guide.html#tablet-differences">usage guide</a> covers the tablet layout in full.</p>
 
     <h2>Can I do this without installing a server daemon?</h2>
@@ -159,9 +159,10 @@
       <li>Tap a pane to focus it; tap the focused pane again to open the keyboard.</li>
       <li>Double-tap a pane to toggle server-side pane fullscreen.</li>
       <li>Long-press text to select it, then tap the Copy chip.</li>
-      <li>The key bar adds Ctrl and Alt as one-shot latches, plus Esc, Tab, the arrows, PgUp, PgDn and Del.</li>
+      <li>On phones, the key rail has esc, ctrl, alt and tab keys with swipe-up alternates, an arrow nub (drag for arrows, hold for Home, Page Up, Page Down, End and Delete), a context key and a panel with tabs and pane actions.</li>
+      <li>On a hardware or Bluetooth keyboard, arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with their Ctrl, Alt and Shift forms, reach the terminal.</li>
       <li>The back gesture leaves immersive mode first, then asks whether to detach.</li>
-      <li>A read-only token disables the key bar and sends nothing to the server.</li>
+      <li>A read-only token can navigate and scroll but cannot type or change the session.</li>
     </ul>
     <p>The full list is in the <a href="/guide.html#terminal-gestures">usage guide</a>.</p>
 

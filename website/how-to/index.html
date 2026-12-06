@@ -3,21 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>How-to guides: zellij, herdr and coding agents · Muxr</title>
-  <meta name="description" content="Guides for using zellij, herdr, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.">
+  <title>How-to guides: zellij, herdr, tmux, rex and agents · Muxr</title>
+  <meta name="description" content="Guides for using zellij, herdr, tmux, rex, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.">
   <link rel="icon" type="image/svg+xml" href="/assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
   <link rel="canonical" href="https://muxr.app/how-to/">
   <link rel="alternate" type="text/markdown" href="/how-to/index.html.md">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Muxr">
-  <meta property="og:title" content="How-to guides: zellij, herdr and coding agents on your phone">
-  <meta property="og:description" content="Guides for using zellij, herdr, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.">
+  <meta property="og:title" content="How-to guides: zellij, herdr, tmux, rex and coding agents on your phone">
+  <meta property="og:description" content="Guides for using zellij, herdr, tmux, rex, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.">
   <meta property="og:url" content="https://muxr.app/how-to/">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -29,11 +29,11 @@
     "@graph": [
       {
         "@type": "CollectionPage",
-        "name": "How-to guides: zellij, herdr and coding agents on your phone",
-        "description": "Guides for using zellij, herdr, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.",
+        "name": "How-to guides: zellij, herdr, tmux, rex and coding agents on your phone",
+        "description": "Guides for using zellij, herdr, tmux, rex, Claude Code and Codex from an iPhone, iPad or Android phone with Muxr, with links to setup, usage and the FAQ.",
         "url": "https://muxr.app/how-to/",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {"@id": "https://muxr.app/#organization"},
         "publisher": {"@id": "https://muxr.app/#organization"},
         "mainEntity": {
@@ -42,7 +42,9 @@
             {"@type": "ListItem", "position": 1, "name": "How to use zellij on iPhone and iPad", "url": "https://muxr.app/how-to/zellij-on-iphone-and-ipad.html"},
             {"@type": "ListItem", "position": 2, "name": "How to use zellij on an Android phone or tablet", "url": "https://muxr.app/how-to/zellij-on-android.html"},
             {"@type": "ListItem", "position": 3, "name": "How to use herdr from your phone or tablet", "url": "https://muxr.app/how-to/herdr-on-your-phone.html"},
-            {"@type": "ListItem", "position": 4, "name": "Run Claude Code or Codex from your phone with zellij", "url": "https://muxr.app/how-to/claude-code-and-codex-on-your-phone.html"}
+            {"@type": "ListItem", "position": 4, "name": "How to use tmux on Android, iPhone and iPad", "url": "https://muxr.app/how-to/tmux-on-your-phone.html"},
+            {"@type": "ListItem", "position": 5, "name": "How to use Rex on Android, iPhone and iPad", "url": "https://muxr.app/how-to/rex-on-your-phone.html"},
+            {"@type": "ListItem", "position": 6, "name": "Run Claude Code or Codex from your phone with zellij, herdr, tmux or rex", "url": "https://muxr.app/how-to/claude-code-and-codex-on-your-phone.html"}
           ]
         }
       },
@@ -105,10 +107,10 @@
       </ol>
     </nav>
 
-    <h1>How-to guides: zellij, herdr and coding agents on your phone</h1>
-    <p class="updated">Last updated: 15 November 2026</p>
+    <h1>How-to guides: zellij, herdr, tmux, rex and coding agents on your phone</h1>
+    <p class="updated">Last updated: 6 December 2026</p>
 
-    <p class="article-lead">Four guides cover reaching zellij, herdr and terminal coding agents from an iPhone, iPad or Android phone.</p>
+    <p class="article-lead">Six guides cover reaching zellij, herdr, tmux, rex and terminal coding agents from an iPhone, iPad or Android phone.</p>
 
     <ul class="hub-grid">
       <li><a class="hub-card" href="/how-to/zellij-on-iphone-and-ipad.html">
@@ -123,9 +125,17 @@
         <span class="hub-card-title">How to use herdr from your phone or tablet</span>
         <span class="hub-card-desc">Reach herdr sessions from a phone with the herdr project's own mobile app, with Muxr, or with a community client.</span>
       </a></li>
+      <li><a class="hub-card" href="/how-to/tmux-on-your-phone.html">
+        <span class="hub-card-title">How to use tmux on Android, iPhone and iPad</span>
+        <span class="hub-card-desc">Attach to tmux 3.5a or newer from a phone or tablet with Muxr and muxrd 0.5.6 or later; the phone attaches as a normal tmux client.</span>
+      </a></li>
+      <li><a class="hub-card" href="/how-to/rex-on-your-phone.html">
+        <span class="hub-card-title">How to use Rex on Android, iPhone and iPad</span>
+        <span class="hub-card-desc">Attach to a running Rex server 1.0.1 or newer with Muxr and muxrd 0.5.7 or later (0.5.8 or later on macOS), one pane at a time.</span>
+      </a></li>
       <li><a class="hub-card" href="/how-to/claude-code-and-codex-on-your-phone.html">
-        <span class="hub-card-title">Run Claude Code or Codex from your phone with zellij</span>
-        <span class="hub-card-desc">A coding agent in a terminal keeps running in a zellij or herdr session, and a phone client that attaches lets you watch and type to it.</span>
+        <span class="hub-card-title">Run Claude Code or Codex from your phone with zellij, herdr, tmux or rex</span>
+        <span class="hub-card-desc">A coding agent in a terminal keeps running in a zellij, herdr, tmux or rex session, and a phone client that attaches lets you watch and type to it.</span>
       </a></li>
     </ul>
 
