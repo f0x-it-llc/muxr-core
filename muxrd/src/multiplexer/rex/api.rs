@@ -1023,6 +1023,34 @@ pub struct AttachResult {
     pub view: SessionView,
 }
 
+/// `session.own_block`: each claimed block and its owner after the call.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct OwnBlockResult {
+    #[serde(default, deserialize_with = "null_default")]
+    pub blocks: Vec<BlockOwner>,
+}
+
+/// One block of an [`OwnBlockResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct BlockOwner {
+    #[serde(default)]
+    pub block_id: Option<String>,
+    /// Absent when the block has no owner.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+impl OwnBlockResult {
+    /// `Some(owner)` of `block` when the result lists it (the owner itself
+    /// `None` when the block has none), `None` when it does not.
+    pub fn owner_of(&self, block: &str) -> Option<Option<&str>> {
+        self.blocks
+            .iter()
+            .find(|b| b.block_id.as_deref() == Some(block))
+            .map(|b| b.owner.as_deref())
+    }
+}
+
 /// The largest page `format` and `blob_read` return, measured as a JSON
 /// string; a larger `max_bytes` is lowered to it.
 pub const MAX_PAGE_BYTES: u64 = 983_040;
@@ -1580,6 +1608,20 @@ mod tests {
         .unwrap();
         assert!(l.blocks[0].placement.is_placed());
         assert!(!l.blocks[1].placement.is_placed());
+    }
+
+    #[test]
+    fn own_block_result_names_each_blocks_owner() {
+        let r: OwnBlockResult = serde_json::from_value(json!({"blocks": [
+            {"block_id": "block:1", "owner": "client:c"},
+            {"block_id": "block:2"}
+        ]}))
+        .unwrap();
+        assert_eq!(r.owner_of("block:1"), Some(Some("client:c")));
+        assert_eq!(r.owner_of("block:2"), Some(None));
+        assert_eq!(r.owner_of("block:3"), None);
+        let none: OwnBlockResult = serde_json::from_value(json!({"blocks": null})).unwrap();
+        assert!(none.blocks.is_empty());
     }
 
     #[test]

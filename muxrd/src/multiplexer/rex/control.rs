@@ -183,9 +183,14 @@ impl EventReceiver {
     }
 
     /// The next event if one is queued.
-    #[cfg(test)]
     pub fn try_recv(&self) -> Result<EventEnvelope, mpsc::TryRecvError> {
         self.rx.try_recv().map(|q| self.take(q))
+    }
+
+    /// Bytes of events queued and not yet taken.
+    #[cfg(test)]
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Acquire)
     }
 }
 
@@ -310,7 +315,6 @@ impl ControlClient {
 
     /// [`Self::connect`], with every event of a known type delivered to the
     /// returned receiver.
-    #[cfg(test)]
     pub fn connect_with_events(
         socket: &Path,
         timeout: Duration,
@@ -434,6 +438,11 @@ impl ControlClient {
     #[cfg(test)]
     pub fn info(&self) -> &ConnectionInfo {
         &self.info
+    }
+
+    /// The server-side client id the welcome gave this connection.
+    pub fn client_id(&self) -> Option<&str> {
+        self.info.client_id.as_deref()
     }
 
     /// False once the connection has ended.
