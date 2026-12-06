@@ -77,6 +77,38 @@ error() {
 }
 
 # ---------------------------------------------------------------------------
+# Archive download
+# ---------------------------------------------------------------------------
+
+# Download the release archive to a file. The archive is tens of megabytes, so
+# on a slow link a silent curl looks like a hang: show a progress bar when
+# stderr is a terminal, give up on a transfer that stalls, and resume the
+# partial file on the next attempt instead of starting over.
+download_archive() {
+    local url="$1"
+    local dest="$2"
+    local progress="-sS"
+    if [ -t 2 ]; then
+        progress="--progress-bar"
+    fi
+
+    local attempt=1
+    local max_attempts=5
+    while :; do
+        if curl -fL "$progress" -A "$USER_AGENT" --connect-timeout 15 \
+            --speed-limit 1024 --speed-time 30 -C - --output "$dest" "$url"; then
+            return 0
+        fi
+        if [ "$attempt" -ge "$max_attempts" ]; then
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        warn "Download interrupted; resuming (attempt ${attempt} of ${max_attempts})..."
+        sleep 2
+    done
+}
+
+# ---------------------------------------------------------------------------
 # Temp dir + cleanup
 # ---------------------------------------------------------------------------
 
@@ -289,8 +321,8 @@ main() {
     local archive_path="${TMPDIR_WORK}/${archive_name}"
 
     # Download archive
-    if ! curl -fsSL -A "$USER_AGENT" --retry 2 --retry-delay 1 --output "$archive_path" "$url"; then
-        error "Download failed. Check that version ${version} exists for target ${target}: https://github.com/${REPO}/releases"
+    if ! download_archive "$url" "$archive_path"; then
+        error "Download failed. Check your connection and that version ${version} exists for target ${target}: https://github.com/${REPO}/releases"
     fi
 
     # Verify download is non-empty
