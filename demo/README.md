@@ -15,10 +15,17 @@ context is just this directory and no Rust toolchain is needed.
 ## What someone can do
 
 - Pair the app by scanning the QR (or entering the pairing URI).
-- Attach to a live, bar-less zellij session with an editor / monitors / logs,
-  **or** a comparable herdr space (editor / shell / logs tabs, one of them
-  split) — the demo serves **both backends**, so both session types appear in
-  the app's session list with something to explore either way.
+- Attach to a seeded session on every backend the demo serves, each with
+  something to explore:
+  - **zellij** — a live, bar-less session with an editor / monitors / logs;
+  - **herdr** — a comparable space (editor / shell / logs tabs, one of them
+    split);
+  - **tmux** — session `demo-tmux` (a `monitor` window with btop above htop,
+    and a `logs` window);
+  - **rex** — session `demo-rex` (the same shape), **only when** the rex
+    download at container start succeeded (see [Rex](#rex)).
+- Watch the host's vitals and process list (host monitoring is on — see
+  [Host monitoring](#host-monitoring)).
 - Read a real, read-only clone of this repository at `/opt/demo/muxr-core`:
   `git log`, `git show`, `rg`, `bat` and `nvim` all work against actual source.
 
@@ -35,6 +42,7 @@ context is just this directory and no Rust toolchain is needed.
 | Fork-bomb / exhaust the host | `pids_limit: 256`, `mem_limit`/`memswap_limit: 512m`, `cpus: 1.0`, `nproc: 256`, `nofile: 1024/2048` |
 | See host processes | Container PID namespace |
 | Reach an admin surface | No `sshd`, no `muxrctl` in the image; provisioning is headless |
+| Signal or inspect others' processes | Read-only tokens get process rows without command lines, and `SignalProcess` is refused for them |
 | Pivot / exfiltrate over the network | Read-only visitors cannot run a command at all; an optional VM firewall rule (below) blocks egress for read-write tokens too |
 
 ## One token, many people
@@ -73,8 +81,10 @@ transaction. Restart afterwards to mint a fresh token, then republish the QR.
 Exactly one named volume (`demo-data` at `/var/lib/demo`) survives a restart:
 
 - **Persists** — the TLS cert, key and SAN sidecar
-  (`/var/lib/demo/zellij/muxrd/`), and the auth token DB
-  (`/var/lib/demo/zellij/tokens.db`).
+  (`/var/lib/demo/zellij/muxrd/`), the auth token DB
+  (`/var/lib/demo/zellij/tokens.db`), and the rex binary downloaded at the
+  first start (`/var/lib/demo/demo-rex/bin/`), so a restart does not fetch it
+  again.
 - **Resets** — all session state, `$HOME` (`/run/demo`), `/tmp`, and every edit
   anyone made.
 
@@ -120,6 +130,54 @@ this reason.
 **`opencode` is installed but cannot reach a model.** The demo ships no API key
 and makes no egress exception, so its onboarding screen is deliberate
 sandboxing, not a broken product.
+
+## Host monitoring
+
+The image sets `MUXRD_MONITORING=1`, and both compose files pass
+`DEMO_MONITORING` (default `1`) through to it; `DEMO_MONITORING=0` turns
+monitoring off. Any value other than `0`/`false`/`off`/`no` or
+`1`/`true`/`on`/`yes` makes `muxrd` refuse to start.
+
+It is on for a public demo because a read-only visitor gets little from it: the
+CPU, memory, disk and network vitals and the process list, **without command
+lines**, and no way to signal a process (`SignalProcess` is refused with
+`PERMISSION_DENIED`). Inside a container the CPU and memory figures are the
+host's, while the process list shows only the container's own processes. A
+read-write token (`demo-reviewer`) sees command lines of the demo user's
+processes and may signal them, like any shell it could open.
+
+## Rex
+
+The demo serves [rex](https://www.superlogical.com/rex/docs/linux/installation)
+(Rex by Superlogical) as a fourth backend, but **the rex binary is not part of
+the image**: its publisher states no licence or redistribution terms, so the
+image does not contain it. Instead, with `DEMO_REX=1` (the default in the image
+and both compose files), the entrypoint at container start:
+
+1. downloads the publisher's server tarball for the container's architecture
+   (`rex-linux-amd64.tar.gz` or `rex-linux-arm64.tar.gz`) with `curl` over
+   HTTPS, unless `/var/lib/demo/demo-rex/bin/rex` is already there from an
+   earlier start — the publisher gives no checksum, so there is nothing to
+   verify beyond HTTPS and an ELF check, and the publisher's install script is
+   not used;
+2. starts a persistent `rex server` under the demo user's `XDG_RUNTIME_DIR`
+   (`/run/demo/xdg`, mode `0700`), whose `rex/server.sock` is where `muxrd`
+   looks first;
+3. seeds session `demo-rex` unless `rex ls` already lists it.
+
+Any failure — no outbound network, a refused download, a server that does not
+answer — prints a `[demo] WARNING` line and the demo starts without rex; the
+banner lists `rex:up` only when the server answered. Rex needs no account or
+licence key and, with default settings, makes no outbound connections; the
+demo does not enable its optional built-in network node.
+
+The first start therefore needs outbound HTTPS to the publisher. Under the
+egress block below, either allow that one start, or accept a demo without rex
+(`DEMO_REX=0` skips the attempt and its connect timeout). To pick up a newer
+rex release, delete `/var/lib/demo/demo-rex/` and restart. A read-write token
+can write to that directory (it belongs to the demo user), so on a host that
+hands out read-write tokens, `docker compose down -v` before republishing also
+discards anything placed there.
 
 ## Two TLS modes
 
@@ -180,31 +238,40 @@ QR of it) wherever people will scan it.
 | `DEMO_READ_ONLY` | `1` | `1` = read-only public posture. `0` = interactive (store reviewers). |
 | `DEMO_REVIEWER_TOKEN` | `0` | `1` also mints the read-write `demo-reviewer` token. |
 | `DEMO_SESSION` | `demo` | zellij session name. |
-| `MUXR_VERSION` | `0.4.3` | muxr-core release installed. **Minimum 0.4.3** — see below. |
-| `HERDR_VERSION` | `0.9.0` | herdr release; muxrd is tested against its wire protocol. |
+| `DEMO_MONITORING` | `1` | Host monitoring (passed to `muxrd` as `MUXRD_MONITORING`). `0` turns it off. See [Host monitoring](#host-monitoring). |
+| `DEMO_REX` | `1` | `1` fetches rex from its publisher at start and seeds a rex session; `0` skips rex. See [Rex](#rex). |
+| `MUXR_VERSION` | `0.5.8` | muxr-core release installed — see below. |
+| `HERDR_VERSION` | `0.9.5` | herdr release; the newest muxrd is tested against. |
 
-> **`MUXR_VERSION` must be ≥ 0.4.3.** `muxrd` refuses to drive a zellij whose
-> version differs from the `zellij-utils` it was linked against, and **silently
-> drops the backend rather than failing** — the symptom is
-> `backend: zellij not in served set` and a demo that serves herdr only. v0.4.1
-> predates the zellij 0.45.1 rebaseline, so it links `zellij-utils` 0.44.3 and
-> cannot drive this image's zellij. Below 0.4.3, a read-only viewer is pinned to
-> a single fixed-size tab, so a public demo visitor has nothing to explore.
+> **`MUXR_VERSION` is 0.5.8, the release this image is built for.** The demo
+> shows what arrived up to it: the tmux backend and host monitoring (0.5.6),
+> split direction and the rex backend (0.5.7). An older muxrd silently leaves
+> out what it does not know — no tmux or rex session, no vitals — and up to
+> 0.5.3 it cannot drive the image's zellij either: `muxrd` refuses a zellij it
+> does not support and **silently drops the backend rather than failing** (the
+> symptom is `backend: zellij not in served set`).
 
 > **`ZELLIJ_VERSION` follows `MUXR_VERSION`.** muxrd releases up to and
-> including 0.5.3 require zellij exactly 0.45.1; releases after 0.5.3 support
-> zellij 0.45.x (from 0.45.1) and 0.46.x. The image installs a *released*
-> muxrd, so the zellij version may move to 0.46.0 only together with a
-> `MUXR_VERSION` that supports it; with an older muxrd the demo would serve
-> herdr only. `ZELLIJ_VERSION` is an image build argument (default `0.45.1`)
-> that the compose files do not pass; to build with another version:
-> `docker build --build-arg ZELLIJ_VERSION=0.46.0 --build-arg MUXR_VERSION=<a release after 0.5.3> …`
+> including 0.5.3 require zellij exactly 0.45.1; later releases, 0.5.8
+> included, accept zellij 0.45.1 (and newer 0.45.x) and 0.46.x. The image
+> installs a *released* muxrd, so change the zellij version only to one the
+> pinned muxrd accepts. `ZELLIJ_VERSION` is an image build argument (default
+> `0.46.1`) that the compose files do not pass; to build with another version:
+> `docker build --build-arg ZELLIJ_VERSION=0.45.1 …`
+
+> **Why these three pins.** muxrd **0.5.8** is the current release and the
+> release that brings every backend and monitoring; zellij **0.46.1**
+> (released 2026-11-24) is a 0.46.x release 0.5.8 accepts; herdr **0.9.5** is the newest herdr
+> release muxrd is tested against (wire protocol 22, unchanged across 0.9.x).
 
 ### What's inside
 
-zellij **0.45.1** (the default `ZELLIJ_VERSION`) and herdr **0.9.0** (both backends served), Neovim **0.12.5**
-with NvChad and pre-built treesitter parsers, `opencode` **1.18.29**, plus btop,
-htop, ripgrep, fd, fzf, bat, tree, jq, ncdu, git, and a few toys.
+zellij **0.46.1** (the default `ZELLIJ_VERSION`), herdr **0.9.5** and tmux
+(Debian trixie's **3.5a**, the oldest muxrd accepts; the build fails on an
+older one) — all served — plus Neovim **0.12.5** with NvChad and pre-built
+treesitter parsers, `opencode` **1.18.29**, `curl` (the entrypoint fetches rex
+with it), btop, htop, ripgrep, fd, fzf, bat, tree, jq, ncdu, git, and a few
+toys. **rex is not inside** — it is fetched at start; see [Rex](#rex).
 
 > Neovim is installed from the official release tarball, **not apt**: NvChad
 > needs ≥ 0.12 (its pinned branch pulls nvim-treesitter's rewritten `main`),
@@ -227,7 +294,9 @@ sudo ufw allow 50051/tcp
 sudo ufw allow OpenSSH            # your admin access only
 
 # Outbound egress from the demo bridge: drop everything (the container needs no
-# outbound traffic once the image is built). Adjust to your network.
+# outbound traffic once the image is built, except the one-time rex download at
+# first start — add this rule after that start, or run without rex; see "Rex").
+# Adjust to your network.
 DEMO_NET=$(docker network inspect demo_demo -f '{{(index .IPAM.Config 0).Subnet}}')
 sudo iptables -I DOCKER-USER -s "$DEMO_NET" -m conntrack --ctstate NEW -j DROP
 ```
@@ -285,8 +354,9 @@ learns the IP walks around it.
 
 **Egress block — optional, and only worth it when someone untrusted can type.**
 With the shipped defaults nobody can: the public token is read-only, so no
-visitor can run a command, and nothing in the image initiates outbound
-connections on its own (the image sets `MUXRD_UPDATE_CHECK=0`, which turns
+visitor can run a command, and the only outbound connection the demo initiates
+on its own is the one-time rex download at the first start with `DEMO_REX=1`
+(see [Rex](#rex); the image sets `MUXRD_UPDATE_CHECK=0`, which turns
 off muxrd's daily update check for that reason). The rule only buys something once a read-write token is
 held by someone you would not want probing the proxy's network. When that
 applies, drop every connection the demo *initiates* — internet, its neighbours

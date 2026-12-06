@@ -4,9 +4,11 @@
 # Runs as the unprivileged `demo` user (uid 10001; see the sibling Dockerfile's
 # `USER demo`). Provisions a TLS cert + two stable named auth tokens (minted
 # ONCE and reused across restarts — see below), starts a bar-less zellij
-# session AND a headless herdr space so both backends show up in the app's
-# session list, prints the pairing URI(s) + an ANSI QR (to the container log
-# AND to $HOME/pairing.txt), then runs muxrd in the foreground.
+# session, a headless herdr space, a tmux session and (when DEMO_REX=1 and the
+# rex binary could be fetched from its publisher) a rex session, so every
+# backend shows up in the app's session list, prints the pairing URI(s) + an
+# ANSI QR (to the container log AND to $HOME/pairing.txt), then runs muxrd in
+# the foreground.
 #
 # There is NO interactive control surface (no muxrctl, no SSH). Everything the
 # reviewer/checkout user can reach is the sandboxed terminal(s) the app
@@ -90,6 +92,10 @@ fi
 # tokens are unaffected). Same syntax as `muxrd create-token --expires-in`:
 # `<n>s`/`m`/`h`/`d`, bare seconds, or unset (never expires).
 DEMO_TOKEN_EXPIRES_IN="${DEMO_TOKEN_EXPIRES_IN:-}"
+# DEMO_REX=1 (default) fetches the rex binary from its publisher at start (once;
+# it is kept on the persisted volume), starts a rex server and seeds a session.
+# 0 skips rex entirely. See start_rex_backend below.
+REX_ENABLED="${DEMO_REX:-1}"
 
 # Fixed image-layout paths (the shared contract with the sibling Dockerfile —
 # not operator-configurable).
@@ -307,9 +313,15 @@ fi
   fi
 } > "${HOME}/pairing.txt"
 
-# ── 5. Seed BOTH backends before muxrd starts, so both appear in the app ────
+# ── 5. Seed every backend before muxrd starts, so each appears in the app ───
 ZELLIJ_UP=0
 HERDR_UP=0
+TMUX_UP=0
+REX_UP=0
+
+# The commit-history loop every backend's "logs" view runs (the same loop as
+# layout.kdl's "logs" tab), as one script for `bash -c`.
+LOG_LOOP_SCRIPT="while true; do clear; echo \"[\$(date +%T)] ${DEMO_CLONE_DIR} git log\"; git -C ${DEMO_CLONE_DIR} --no-pager log --oneline --graph --all -30; sleep 5; done"
 
 start_zellij_session() {
   echo "[demo] starting bar-less zellij session '${SESSION}'…"
@@ -436,15 +448,229 @@ seed_herdr_workspace() {
   fi
 }
 
+# ── tmux (third backend) ─────────────────────────────────────────────────────
+# One detached session on tmux's DEFAULT socket (/tmp/tmux-<uid>/default — the
+# socket muxrd uses when MUXRD_TMUX_SOCKET is unset), run as this user, which
+# is the user muxrd runs as (it is exec'd from this script). The name must
+# match [A-Za-z0-9_-]+ or muxrd does not list the session. Two windows:
+# "monitor" (btop above htop) and "logs" (the commit-history loop).
+#
+# Idempotent: an existing session is left alone (`has-session` first). Every
+# failure is a WARNING, never fatal — the other backends are served either way.
+# A multi-word command after the tmux options is run directly (tmux 3.x), so
+# the log loop goes in as `bash -c <script>` without extra quoting.
+readonly TMUX_SESSION="demo-tmux"
+
+start_tmux_backend() {
+  if ! command -v tmux >/dev/null 2>&1; then
+    echo "[demo] WARNING: tmux is not installed — continuing without the tmux backend" >&2
+    return 0
+  fi
+  if tmux has-session -t "=${TMUX_SESSION}" 2>/dev/null; then
+    echo "[demo] tmux session '${TMUX_SESSION}' already present — skipping seed"
+    TMUX_UP=1
+    return 0
+  fi
+
+  echo "[demo] seeding tmux session '${TMUX_SESSION}' (windows: monitor, logs)…"
+  if ! tmux new-session -d -s "${TMUX_SESSION}" -n monitor -c "${DEMO_CLONE_DIR}" btop; then
+    echo "[demo] WARNING: could not start the tmux session '${TMUX_SESSION}' — continuing without the tmux backend" >&2
+    return 0
+  fi
+  TMUX_UP=1
+  tmux split-window -d -v -t "${TMUX_SESSION}:monitor" -c "${DEMO_CLONE_DIR}" htop \
+    || echo "[demo] WARNING: tmux split-window failed — 'monitor' keeps only btop" >&2
+  tmux new-window -d -t "${TMUX_SESSION}:" -n logs -c "${DEMO_CLONE_DIR}" bash -c "${LOG_LOOP_SCRIPT}" \
+    || echo "[demo] WARNING: tmux new-window 'logs' failed — that window is missing this boot" >&2
+}
+
+# ── rex (fourth backend, fetched at START, never part of the image) ──────────
+# The rex binary (Rex by Superlogical) is NOT in the image and must never be:
+# its publisher states no licence or redistribution terms. It is downloaded
+# from the publisher's own server the first time a container starts with
+# DEMO_REX=1, into demo-rex/bin on the persisted volume so a restart does not
+# download it again (delete that directory to fetch a newer release). The
+# publisher gives no checksum for the tarball, so there is nothing to verify it
+# against beyond HTTPS to the publisher's host and an ELF check. The
+# publisher's install script is deliberately not used (no curl | sh).
+#
+# Rex needs no account or licence key and, with default settings, makes no
+# outbound connections; its optional built-in network node stays off (never
+# enabled here).
+#
+# Socket: the rex server listens on $XDG_RUNTIME_DIR/rex/server.sock, the first
+# place muxrd looks. muxrd refuses a socket or socket directory not owned by
+# its user or open to group/others, so XDG_RUNTIME_DIR must be this user's,
+# mode 0700 (step 0 creates it that way; checked again below).
+#
+# Rex's own data is kept off the persisted volume (XDG_DATA_HOME points at the
+# tmpfs HOME for rex commands, as the opencode wrapper in the Dockerfile does),
+# so a restart still resets the rex session like every other backend's.
+#
+# `rex server start` runs a persistent, detached server (a personal server
+# started implicitly stops ~10 s after its last session closes). Every seed
+# command runs with REX_AUTOSTART=0, so a server that failed to start is not
+# masked by an auto-started short-lived one. Every failure — no network,
+# download refused, server not up, a seed command failing — prints a WARNING
+# and the container carries on without rex.
+readonly REX_SESSION="demo-rex"
+readonly REX_HOME_DIR="${XDG_DATA_HOME}/demo-rex"
+readonly REX_BIN_DIR="${REX_HOME_DIR}/bin"
+readonly REX_SOCKET="${XDG_RUNTIME_DIR}/rex/server.sock"
+readonly REX_LOG="${XDG_RUNTIME_DIR}/rex.log"
+
+# Run the downloaded rex with the demo's rex environment, no stdin, and a
+# deadline so a command that unexpectedly waits for a terminal cannot hang the
+# boot.
+rex_cmd() {
+  REX_AUTOSTART=0 XDG_DATA_HOME="${HOME}/.local/share" \
+    timeout 30 "${REX_BIN_DIR}/rex" "$@" </dev/null
+}
+
+# Does `rex ls` list REX_SESSION? Output captured first, so `grep -q` exiting
+# early cannot fail the check through SIGPIPE under pipefail.
+rex_has_session() {
+  local sessions
+  sessions="$(rex_cmd ls 2>/dev/null || true)"
+  printf '%s\n' "${sessions}" | grep -qw -- "${REX_SESSION}"
+}
+
+# Download and unpack the publisher's server tarball for this architecture into
+# REX_BIN_DIR. Returns non-zero (after a WARNING) on any failure.
+fetch_rex() {
+  local arch url staging found
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *)
+      echo "[demo] WARNING: no rex download for architecture '$(uname -m)' — continuing without rex" >&2
+      return 1
+      ;;
+  esac
+  url="https://blob.superlogical.com/download/rex/stable/latest/rex-linux-${arch}.tar.gz"
+  staging="${REX_HOME_DIR}/download.part"
+  rm -rf "${staging}"
+  mkdir -p "${staging}" || {
+    echo "[demo] WARNING: cannot create ${staging} — continuing without rex" >&2
+    return 1
+  }
+
+  echo "[demo] fetching rex from its publisher: ${url}"
+  if ! curl --fail --silent --show-error --location \
+         --proto '=https' --proto-redir '=https' \
+         --connect-timeout 10 --max-time 120 \
+         -o "${staging}/rex.tar.gz" "${url}"; then
+    echo "[demo] WARNING: rex download failed (no outbound network, or refused) — continuing without rex" >&2
+    rm -rf "${staging}"
+    return 1
+  fi
+  if ! tar -xzf "${staging}/rex.tar.gz" -C "${staging}"; then
+    echo "[demo] WARNING: could not unpack the rex tarball — continuing without rex" >&2
+    rm -rf "${staging}"
+    return 1
+  fi
+  rm -f "${staging}/rex.tar.gz"
+  found="$(find "${staging}" -type f -name rex 2>/dev/null | head -n 1)"
+  if [ -z "${found}" ] || ! head -c 4 "${found}" | grep -q ELF; then
+    echo "[demo] WARNING: the rex tarball holds no 'rex' executable — continuing without rex" >&2
+    rm -rf "${staging}"
+    return 1
+  fi
+  # Move the directory that holds `rex` (with anything shipped beside it) into
+  # place, then drop whatever else the tarball held.
+  rm -rf "${REX_BIN_DIR}"
+  if ! mv "$(dirname "${found}")" "${REX_BIN_DIR}"; then
+    echo "[demo] WARNING: could not install rex into ${REX_BIN_DIR} — continuing without rex" >&2
+    rm -rf "${staging}"
+    return 1
+  fi
+  rm -rf "${staging}"
+  chmod 0755 "${REX_BIN_DIR}/rex"
+  echo "[demo] rex installed into ${REX_BIN_DIR} (kept on the persisted volume)"
+}
+
+start_rex_backend() {
+  local rt_owner rt_mode
+  case "${REX_ENABLED}" in
+    1) ;;
+    0) echo "[demo] rex disabled (DEMO_REX=0)"; return 0 ;;
+    *)
+      echo "[demo] WARNING: DEMO_REX must be 0 or 1 (got '${REX_ENABLED}') — continuing without rex" >&2
+      return 0
+      ;;
+  esac
+
+  if [ -x "${REX_BIN_DIR}/rex" ]; then
+    echo "[demo] rex already present in ${REX_BIN_DIR} — not downloading again"
+  else
+    fetch_rex || return 0
+  fi
+  export PATH="${REX_BIN_DIR}:${PATH}"
+
+  # Same socket for rex and muxrd: this user's XDG_RUNTIME_DIR, mode 0700.
+  rt_owner="$(stat -c %u "${XDG_RUNTIME_DIR}" 2>/dev/null || true)"
+  rt_mode="$(stat -c %a "${XDG_RUNTIME_DIR}" 2>/dev/null || true)"
+  if [ "${rt_owner}" != "$(id -u)" ] || [ "${rt_mode}" != "700" ]; then
+    echo "[demo] WARNING: XDG_RUNTIME_DIR ${XDG_RUNTIME_DIR} is not owned by uid $(id -u) with mode 0700 (owner '${rt_owner}', mode '${rt_mode}') — muxrd would refuse the rex socket; continuing without rex" >&2
+    return 0
+  fi
+  export XDG_RUNTIME_DIR
+
+  if rex_cmd server status >/dev/null 2>&1; then
+    echo "[demo] rex server already running"
+  else
+    echo "[demo] starting rex server…"
+    if ! rex_cmd server start >>"${REX_LOG}" 2>&1; then
+      echo "[demo] WARNING: 'rex server start' failed — see ${REX_LOG}; continuing without rex" >&2
+      return 0
+    fi
+    for _ in $(seq 1 50); do
+      rex_cmd server status >/dev/null 2>&1 && break
+      sleep 0.2
+    done
+    if ! rex_cmd server status >>"${REX_LOG}" 2>&1; then
+      echo "[demo] WARNING: rex server did not answer 'rex server status' within 10 s — see ${REX_LOG}; continuing without rex" >&2
+      return 0
+    fi
+  fi
+  if [ ! -S "${REX_SOCKET}" ]; then
+    echo "[demo] WARNING: rex server is up but ${REX_SOCKET} is missing — muxrd would not find it; continuing without rex" >&2
+    return 0
+  fi
+  REX_UP=1
+
+  if rex_has_session; then
+    echo "[demo] rex session '${REX_SESSION}' already present — skipping seed"
+    return 0
+  fi
+  echo "[demo] seeding rex session '${REX_SESSION}' (windows: main, logs)…"
+  rex_cmd new "${REX_SESSION}" --window main -- btop >>"${REX_LOG}" 2>&1 || true
+  if ! rex_has_session; then
+    echo "[demo] WARNING: could not create the rex session '${REX_SESSION}' — see ${REX_LOG}; rex is served without a seeded session" >&2
+    return 0
+  fi
+  rex_cmd split --split=below -- htop >>"${REX_LOG}" 2>&1 \
+    || echo "[demo] WARNING: rex split failed — 'main' keeps only btop" >&2
+  rex_cmd window new -s "${REX_SESSION}" logs -- bash -c "${LOG_LOOP_SCRIPT}" >>"${REX_LOG}" 2>&1 \
+    || echo "[demo] WARNING: rex window 'logs' failed — that window is missing this boot" >&2
+}
+
 # Default matches muxrd's own resolution (HERDR_SOCKET_PATH env, else
 # $XDG_CONFIG_HOME/herdr/herdr.sock) so the headless server we start here and
 # the muxrd we exec into later agree on the same socket.
 export HERDR_SOCKET_PATH="${HERDR_SOCKET_PATH:-${XDG_CONFIG_HOME}/herdr/herdr.sock}"
 start_herdr_backend
 start_zellij_session
+# Called in an `||` list so no unguarded failure inside either function can
+# end the container through `set -e`: tmux and rex are best-effort.
+start_tmux_backend || echo "[demo] WARNING: tmux seed failed — continuing without the tmux backend" >&2
+start_rex_backend || echo "[demo] WARNING: rex start failed — continuing without the rex backend" >&2
 
 # ── 6. Banner + QR to the container log ──────────────────────────────────────
-BACKENDS_LINE="zellij:$([ "${ZELLIJ_UP}" = 1 ] && echo up || echo DOWN) herdr:$([ "${HERDR_UP}" = 1 ] && echo up || echo DOWN)"
+BACKENDS_LINE="zellij:$([ "${ZELLIJ_UP}" = 1 ] && echo up || echo DOWN) herdr:$([ "${HERDR_UP}" = 1 ] && echo up || echo DOWN) tmux:$([ "${TMUX_UP}" = 1 ] && echo up || echo DOWN)"
+# rex is listed only when its server answered (it is optional: DEMO_REX, and
+# the download at start may fail).
+[ "${REX_UP}" = 1 ] && BACKENDS_LINE="${BACKENDS_LINE} rex:up"
 POSTURE_LINE="demo-public $([ "${READ_ONLY}" = 1 ] && echo "read-only (view)" || echo "read-write (interactive)")"
 [ "${REVIEWER_ENABLED}" = "1" ] && POSTURE_LINE="${POSTURE_LINE}, demo-reviewer read-write"
 
@@ -458,6 +684,7 @@ cat <<BANNER
   trust       : ${TRUST_LINE}
   posture     : ${POSTURE_LINE}
   backends    : ${BACKENDS_LINE}
+  monitoring  : MUXRD_MONITORING=${MUXRD_MONITORING:-<unset, muxrd default: off>}
   pairing URI(s) also saved to ${HOME}/pairing.txt
                 (docker exec <ctr> cat ${HOME}/pairing.txt)
 ╚══════════════════════════════════════════════════════════════════╝
@@ -479,7 +706,9 @@ echo
 
 # ── 7. Serve muxrd in the foreground (keeps the container alive) ─────────────
 # No --backend restriction: muxrd auto-detects and serves every backend it
-# finds usable (zellij and/or herdr), matching whatever step 5 brought up.
+# finds usable (zellij, herdr, tmux, rex), matching whatever step 5 brought up.
+# It inherits MUXRD_MONITORING (image ENV, compose DEMO_MONITORING) and the
+# XDG_RUNTIME_DIR the rex server listens under.
 if [ "${PROXIED}" = "1" ]; then
   # h2c on a non-loopback bind is refused by muxrd unless explicitly
   # acknowledged (muxrd/src/config.rs check_h2c_bind_safety). Inside a

@@ -13,7 +13,13 @@
 #
 # The image installs the official prebuilt muxrd via install.sh (no source
 # build). Pin the release with build args MUXR_VERSION / HERDR_VERSION, or
-# leave the defaults below.
+# leave the defaults below (muxrd 0.5.8, herdr 0.9.5; zellij 0.46.1 is the
+# Dockerfile's own ZELLIJ_VERSION default and follows MUXR_VERSION).
+#
+# Backends: zellij, herdr and tmux are in the image. rex is NOT: with
+# DEMO_REX=1 (default) the entrypoint downloads it from its publisher at the
+# first start and keeps it on the volume; if that download fails (for
+# example under the egress block below) the demo starts without rex.
 #
 # Retrieve the pairing URI / QR for the review notes:
 #   docker logs muxr-demo                       # banner + ANSI QR
@@ -32,7 +38,8 @@
 # (XDG_DATA_HOME). It holds muxrd's TLS cert/key/SAN sidecar
 # ($XDG_DATA_HOME/zellij/muxrd/) and zellij's auth token DB
 # ($XDG_DATA_HOME/zellij/tokens.db), so a published pairing QR keeps working
-# across container restarts. This DELIBERATELY narrows the old
+# across container restarts, plus the rex binary fetched at first start
+# ($XDG_DATA_HOME/demo-rex/bin/). This DELIBERATELY narrows the old
 # "everything resets on restart" property: only this volume survives.
 # Everything else (session buffers, /run/demo, /tmp) is tmpfs and still wipes
 # on every restart. `docker compose -f demo/compose.yaml down -v` resets the
@@ -40,15 +47,17 @@
 #
 # IMPORTANT: this container hardens the *workload*. You MUST still firewall
 # the VM so the ONLY inbound port is the gRPC port and there is NO outbound
-# egress from the container network (see README.md "VM firewall").
+# egress from the container network (see README.md "VM firewall"). The one
+# outbound fetch the demo makes on its own is the rex download at first start;
+# allow it once (or set DEMO_REX=0) — the binary then persists on the volume.
 services:
   demo:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        MUXR_VERSION: "${MUXR_VERSION:-0.4.3}"
-        HERDR_VERSION: "${HERDR_VERSION:-0.9.0}"
+        MUXR_VERSION: "${MUXR_VERSION:-0.5.8}"
+        HERDR_VERSION: "${HERDR_VERSION:-0.9.5}"
     image: ghcr.io/f0x-it-llc/muxr-demo:latest
     container_name: muxr-demo
     restart: unless-stopped
@@ -69,10 +78,18 @@ services:
       DEMO_READ_ONLY: "${DEMO_READ_ONLY:-1}"
       # 1 = also mint a read-write reviewer token alongside the read-only one.
       DEMO_REVIEWER_TOKEN: "${DEMO_REVIEWER_TOKEN:-0}"
+      # Host monitoring, on by default (DEMO_MONITORING=0 turns it off). Safe
+      # on a public demo: a read-only token sees vitals and the process list
+      # WITHOUT command lines and cannot send signals.
+      MUXRD_MONITORING: "${DEMO_MONITORING:-1}"
+      # 1 = fetch rex from its publisher at start and seed a rex session
+      # (never baked into the image); 0 = no rex.
+      DEMO_REX: "${DEMO_REX:-1}"
 
-    # Persisted identity only: TLS cert/key/SAN sidecar + zellij auth token
-    # DB. This is the ONE thing that survives a restart — everything else
-    # below is tmpfs. `down -v` wipes this too.
+    # Persisted identity: TLS cert/key/SAN sidecar + zellij auth token DB,
+    # plus the rex binary fetched at first start. This is the ONE thing that
+    # survives a restart — everything else below is tmpfs. `down -v` wipes
+    # this too.
     volumes:
       - demo-data:/var/lib/demo
 
@@ -101,7 +118,8 @@ services:
         hard: 2048
 
     # Single-tenant, no inter-container reachability. Egress is blocked at the
-    # VM firewall (this container needs no outbound traffic once built).
+    # VM firewall (this container needs no outbound traffic once built, apart
+    # from the one-time rex download at first start — see above).
     networks:
       - demo
 

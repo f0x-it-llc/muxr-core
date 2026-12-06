@@ -4,8 +4,10 @@
 # A locked-down, multi-tenant-safe muxrd instance whose ONLY purpose is to let
 # a store reviewer (or anyone with the published pairing link) attach the
 # mobile app and drive a real — but heavily sandboxed — terminal. muxrd serves
-# BOTH backends (zellij AND herdr), so either session type shows up in
-# the app's session list.
+# zellij, herdr and tmux (all three installed here and seeded by the
+# entrypoint), plus rex when the entrypoint could fetch it at start (see the
+# rex note in demo/entrypoint.sh: the rex binary is never part of this image),
+# so every session type shows up in the app's session list.
 #
 # Like the muxr-core dev rig, this image does NOT build from source. It
 # installs the official prebuilt `muxrd` release via the published install.sh
@@ -37,40 +39,31 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Pin the muxr-core release the demo clones + installs. Bump alongside the app.
 #
-# MINIMUM 0.4.3 — do NOT downgrade.
+# 0.5.8 is the release this image is built for: the tmux backend and host
+# monitoring arrived in 0.5.6, split direction and the rex backend in 0.5.7,
+# and the demo shows all of them (tmux and rex sessions are seeded by the
+# entrypoint, monitoring is on — see MUXRD_MONITORING in the ENV block below).
+# An older muxrd would silently leave out what it does not know.
 #
-# 0.4.2 reason (zellij 0.45.1 rebaseline): muxrd releases up to and including
-# 0.5.3 refuse to drive a zellij whose version differs from the zellij-utils
-# they were linked against, and silently drop the backend rather than failing:
-# `backend: zellij not in served set`. v0.4.1 was tagged 2026-08-22, BEFORE the
-# zellij 0.45.1 rebaseline merged (9c912b5, 2026-09-09), so a 0.4.1 binary
-# links zellij-utils 0.44.3 and this image — which installs zellij 0.45.1 by
-# default — serves herdr ONLY. v0.4.2 is the first release containing that
-# rebaseline. Releases 0.4.2 to 0.5.3 require zellij exactly 0.45.1; muxrd
-# releases after 0.5.3 support zellij 0.45.x (from 0.45.1) and 0.46.x.
-#
-# 0.4.3 reason (read-only navigate + resize): below 0.4.3 a read-only token is
-# pinned to a single fixed-size tab, so a public demo visitor cannot navigate
-# or resize their own view and there is nothing to explore. v0.4.3 is the
-# first release where a read-only viewer can switch tabs/panes/spaces, scroll,
-# and resize its own viewport (floored at MIN_TERMINAL_ROWS/MIN_TERMINAL_COLS)
-# via the attach stream's Resize frame.
-#
-# If you change ZELLIJ_VERSION below, set this to a release that supports
-# that zellij, and re-check that muxrd actually reports BOTH backends at
-# startup.
-ARG MUXR_VERSION="0.4.3"
+# ZELLIJ_VERSION follows MUXR_VERSION, never the other way round: a muxrd
+# release refuses to drive a zellij it does not support and silently drops the
+# backend rather than failing (`backend: zellij not in served set`, a demo
+# without its zellij session). Releases 0.4.2 to 0.5.3 require zellij exactly
+# 0.45.1; 0.5.8 accepts zellij 0.45.1 (and newer 0.45.x) and 0.46.x. If you
+# change either value, keep the pair supported and re-check at startup that
+# muxrd reports every backend the entrypoint brought up.
+ARG MUXR_VERSION="0.5.8"
 
-# The zellij release the image installs. It may move to 0.46.0 only together
-# with a MUXR_VERSION that supports it, which means a muxrd release after
-# 0.5.3: every release up to 0.5.3 requires exactly 0.45.1 and would start
-# without its zellij backend.
-ARG ZELLIJ_VERSION="0.45.1"
+# The zellij release the image installs (released 2026-11-24). Supported by
+# MUXR_VERSION 0.5.8 above; do not move it to a zellij that the pinned muxrd
+# does not accept.
+ARG ZELLIJ_VERSION="0.46.1"
 
-# Pin the herdr release muxrd is TESTED against (HERDR_MAX_TESTED_PROTOCOL in
-# muxrd/src/multiplexer/herdr/wire.rs — currently wire protocol 22). muxrd
-# serves both zellij AND herdr, so a reviewer sees both session kinds.
-ARG HERDR_VERSION="0.9.0"
+# Pin the herdr release (released 2026-10-14): 0.9.5 is the newest herdr
+# release muxrd is TESTED against, and it speaks the same wire protocol 22 as
+# the earlier 0.9.x releases (HERDR_MAX_TESTED_PROTOCOL in
+# muxrd/src/multiplexer/herdr/wire.rs), so nothing about the wire changed.
+ARG HERDR_VERSION="0.9.5"
 
 # Pin neovim >= 0.12 (release tarball, NOT apt — see the install step below for
 # why apt's 0.10.4 breaks NvChad). NvChad's starter itself only floors at
@@ -94,14 +87,27 @@ ARG OPENCODE_VERSION="1.18.29"
 
 # ── Curated VIEW-ONLY toolset (permanent) ────────────────────────────────────
 # Deliberately EXCLUDED (attack-surface reduction): openssh-server, sudo,
-# build-essential, python3-pip, nodejs, npm, tmux, wget. Neovim is installed
+# build-essential, python3-pip, nodejs, npm, wget. Neovim is installed
 # from a release tarball below, NOT apt (trixie's apt neovim is 0.10.4, too
 # old for NvChad — see the NVIM_VERSION comment above).
+#
+# tmux is the third backend muxrd serves (the entrypoint seeds a session);
+# trixie ships 3.5a, the oldest tmux muxrd accepts — checked below.
+#
+# curl stays in the final image (it used to be build-time only): the
+# entrypoint fetches the rex binary with it at container START, because the
+# rex binary may not be redistributed inside this image (see
+# demo/entrypoint.sh). It adds no capability a visitor lacks: a read-only token
+# cannot run a command at all, and a read-write shell already has openssl
+# s_client and bash's /dev/tcp; the VM egress rule in README.md is what
+# actually stops outbound traffic.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates coreutils \
       locales procps iproute2 less \
       bash \
       btop htop \
+      tmux \
+      curl \
       ripgrep fd-find fzf bat tree jq ncdu \
       git \
       qrencode openssl \
@@ -110,20 +116,32 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 
+# ── tmux version floor (third backend) ───────────────────────────────────────
+# muxrd refuses a tmux older than 3.5a and silently leaves the backend out, so
+# fail the build instead. `sort -V -C` succeeds only when the floor sorts
+# before (or equals) the installed version.
+RUN set -eux; \
+    tmux -V; \
+    tmux_ver="$(tmux -V | awk '{print $2}')"; \
+    printf '%s\n%s\n' 3.5a "${tmux_ver}" | sort -V -C \
+      || { echo "ERROR: tmux ${tmux_ver} is older than 3.5a, which muxrd requires" >&2; exit 1; }
+
 # ── Build-time-only toolchain (purged near the end of this file) ────────────
-# curl/xz-utils fetch+extract every release below; build-essential compiles
-# treesitter parsers (via the tree-sitter CLI, which shells out to `cc`).
+# xz-utils extracts releases below; build-essential compiles treesitter
+# parsers (via the tree-sitter CLI, which shells out to `cc`). curl, which
+# fetches every release below, is installed with the permanent toolset above
+# and is NOT purged — the entrypoint needs it at start (see above).
 #
 # NOTE on `tar`: the retired demo's own header comment claimed curl/tar/xz are
 # "purged afterwards", but `tar` is a Debian Essential:yes package — dpkg
 # itself depends on it, and `apt-get purge tar` refuses outright ("dpkg:
 # Depends: tar (>= 1.28-1) but it is not going to be installed"), verified
-# against this exact base image. So unlike curl/xz-utils/build-essential,
+# against this exact base image. So unlike xz-utils/build-essential,
 # `tar` is never installed here as a "build-time-only" package to begin with —
 # it ships with the base image and stays, matching Debian's own constraint
 # rather than the stale claim.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      curl xz-utils build-essential \
+      xz-utils build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # ── Zellij (ZELLIJ_VERSION, declared with the other version arguments) ───────
@@ -134,6 +152,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #
 # Architecture-aware: `TARGETARCH` is `amd64`/`arm64`, while zellij names its
 # assets after Rust target triples — hence the mapping to `x86_64`/`aarch64`.
+#
+# Checksum: each release asset has a `.sha256sum` asset beside it. Its name and
+# what it hashes (the tarball, or the `zellij` binary inside it) are not pinned
+# down here, so the step accepts `zellij-<triple>.sha256sum` or
+# `zellij-<triple>.tar.gz.sha256sum` and a match against either the tarball or
+# the extracted binary — and FAILS the build when no checksum file can be
+# fetched or nothing matches. The log line says which one matched.
 ARG TARGETARCH
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \
@@ -141,14 +166,30 @@ RUN set -eux; \
       arm64) zj_arch=aarch64 ;; \
       *) echo "ERROR: unsupported TARGETARCH '${TARGETARCH}'" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL \
-      "https://github.com/zellij-org/zellij/releases/download/v${ZELLIJ_VERSION}/zellij-${zj_arch}-unknown-linux-musl.tar.gz" \
-      | tar -xz -C /usr/local/bin; \
-    chmod +x /usr/local/bin/zellij; \
+    zj_base="https://github.com/zellij-org/zellij/releases/download/v${ZELLIJ_VERSION}/zellij-${zj_arch}-unknown-linux-musl"; \
+    zj_tmp="$(mktemp -d)"; \
+    curl -fsSL -o "${zj_tmp}/zellij.tar.gz" "${zj_base}.tar.gz"; \
+    curl -fsSL -o "${zj_tmp}/zellij.sha256sum" "${zj_base}.sha256sum" \
+      || curl -fsSL -o "${zj_tmp}/zellij.sha256sum" "${zj_base}.tar.gz.sha256sum"; \
+    zj_want="$(awk 'NR==1 {print tolower($1)}' "${zj_tmp}/zellij.sha256sum")"; \
+    mkdir "${zj_tmp}/x"; \
+    tar -xzf "${zj_tmp}/zellij.tar.gz" -C "${zj_tmp}/x"; \
+    zj_tar_sum="$(sha256sum "${zj_tmp}/zellij.tar.gz" | awk '{print $1}')"; \
+    zj_bin_sum="$(sha256sum "${zj_tmp}/x/zellij" | awk '{print $1}')"; \
+    if [ -n "${zj_want}" ] && [ "${zj_want}" = "${zj_tar_sum}" ]; then \
+      echo "zellij ${ZELLIJ_VERSION}: tarball sha256 verified"; \
+    elif [ -n "${zj_want}" ] && [ "${zj_want}" = "${zj_bin_sum}" ]; then \
+      echo "zellij ${ZELLIJ_VERSION}: binary sha256 verified"; \
+    else \
+      echo "ERROR: zellij ${ZELLIJ_VERSION} checksum mismatch (published '${zj_want}', tarball ${zj_tar_sum}, binary ${zj_bin_sum})" >&2; \
+      exit 1; \
+    fi; \
+    install -m 0755 "${zj_tmp}/x/zellij" /usr/local/bin/zellij; \
+    rm -rf "${zj_tmp}"; \
     zellij --version; \
     zellij --version | grep -qx "zellij ${ZELLIJ_VERSION}" || { echo "ERROR: zellij version is not ${ZELLIJ_VERSION}" >&2; exit 1; }
 
-# ── herdr PINNED $HERDR_VERSION (second backend; muxrd serves both) ──────────
+# ── herdr PINNED $HERDR_VERSION (second backend; muxrd serves all of them) ───
 # herdr spells its ARM asset `aarch64` (like zellij, unlike lazygit — not used
 # in this image, but see docker/Dockerfile for that contrast).
 ARG TARGETARCH
@@ -281,7 +322,8 @@ RUN printf '%s\n' \
 # honours the container-wide $XDG_DATA_HOME (/var/lib/demo) and writes to it
 # immediately, verified empirically: even a bare `opencode --version` creates
 # /var/lib/demo/opencode/{log,repos}. /var/lib/demo is the persisted volume
-# documented to hold ONLY muxrd's cert and zellij's token DB — anything else
+# documented to hold ONLY muxrd's cert, zellij's token DB and the downloaded
+# rex binary (see below) — anything else
 # there accumulates across restarts and reintroduces the same
 # stale-across-upgrade class of problem the nvim fix above closes.
 #
@@ -363,16 +405,19 @@ COPY demo.bashrc /opt/demo/config/demo.bashrc
 COPY entrypoint.sh /usr/local/bin/demo-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/demo-entrypoint.sh
 
-# ── Purge build-time-only tooling (curl/xz-utils/build-essential/tree-sitter
-# CLI) now that every download and parser build above is done ───────────────
-RUN apt-get purge -y curl xz-utils build-essential \
+# ── Purge build-time-only tooling (xz-utils/build-essential/tree-sitter CLI)
+# now that every download and parser build above is done. curl stays: the
+# entrypoint fetches rex with it at start ──────────────────────────────────
+RUN apt-get purge -y xz-utils build-essential \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /usr/local/bin/tree-sitter
 
 # $XDG_DATA_HOME (/var/lib/demo, set in the ENV block below) is the ONE
 # writable-by-demo PERSISTED path — muxrd's cert + zellij's token DB, both
-# minted by the entrypoint as the demo user, and NOTHING else (see the nvim
+# minted by the entrypoint as the demo user, plus the rex binary the
+# entrypoint downloads at first start (demo-rex/, so a restart does not fetch
+# it again), and NOTHING else (see the nvim
 # wrapper comment above for why NvChad's data deliberately does not live
 # here). Nothing bakes content into it at build time any more, so create it
 # empty and hand it to the demo user; compose's named volume mounts here and
@@ -402,8 +447,17 @@ RUN chmod -R a-w /opt/demo \
     && find / -xdev \( -perm -4000 -o -perm -2000 \) -type f -exec chmod ug-s {} +
 
 # XDG_DATA_HOME is the persisted named volume mountpoint (compose.yaml) —
-# cert + token DB ONLY, see above. HOME + the remaining XDG paths point under
-# the tmpfs mount so a read-only rootfs is possible.
+# cert + token DB + the downloaded rex binary ONLY, see above. HOME + the
+# remaining XDG paths point under the tmpfs mount so a read-only rootfs is
+# possible. XDG_RUNTIME_DIR is created 0700 by the entrypoint; the rex server
+# and muxrd meet on its rex/server.sock.
+#
+# MUXRD_MONITORING=1 turns host monitoring on (muxrd/src/config.rs reads this
+# variable; the compose files override it with DEMO_MONITORING). It is
+# acceptable on a public demo because a read-only token gets vitals and the
+# process list WITHOUT command lines and cannot send signals (SignalProcess is
+# refused with PERMISSION_DENIED); inside a container the process list holds
+# only the container's own processes.
 ENV HOME=/run/demo \
     XDG_DATA_HOME=/var/lib/demo \
     XDG_CONFIG_HOME=/run/demo/.config \
@@ -412,7 +466,9 @@ ENV HOME=/run/demo \
     DEMO_BIND=0.0.0.0:50051 \
     DEMO_SESSION=demo \
     DEMO_READ_ONLY=1 \
-    MUXRD_UPDATE_CHECK=0
+    DEMO_REX=1 \
+    MUXRD_UPDATE_CHECK=0 \
+    MUXRD_MONITORING=1
 
 USER demo
 WORKDIR /opt/demo/muxr-core
