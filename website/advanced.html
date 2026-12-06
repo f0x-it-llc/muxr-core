@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Advanced setup: LAN, public domain, CLI and Docker · Muxr</title>
-  <meta name="description" content="Set up Muxr beyond the basics: the muxrctl dashboard, the muxrd command line, LAN and public-domain access, and the Docker dev rig.">
+  <meta name="description" content="Set up Muxr beyond the basics: the muxrctl dashboard and command line, host monitoring, tmux and rex, LAN and public-domain access, and the Docker rig.">
   <link rel="icon" type="image/svg+xml" href="assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="favicon.png">
   <link rel="canonical" href="https://muxr.app/advanced.html">
@@ -12,7 +12,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Muxr">
   <meta property="og:title" content="Advanced setup: LAN, public domain, CLI and Docker">
-  <meta property="og:description" content="Set up Muxr beyond the basics: the muxrctl dashboard, the muxrd command line, LAN and public-domain access, and the Docker dev rig.">
+  <meta property="og:description" content="Set up Muxr beyond the basics: the muxrctl dashboard and command line, host monitoring, tmux and rex, LAN and public-domain access, and the Docker rig.">
   <meta property="og:url" content="https://muxr.app/advanced.html">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
@@ -69,7 +69,8 @@
     <div class="doc-header">
       <span class="eyebrow">Documentation</span>
       <h1>Advanced <span>Setup</span></h1>
-      <p class="doc-lead">Everything off the <a href="docs.html">quick start</a> path: the dashboard, the command line, LAN, a public domain and the Docker rig.</p>
+      <p class="updated">Last updated: 6 December 2026</p>
+      <p class="doc-lead">Everything off the <a href="docs.html">quick start</a> path: the dashboard, the command line, host monitoring, tmux and rex, LAN, a public domain and the Docker rig.</p>
     </div>
 
     <div class="doc-layout">
@@ -80,6 +81,8 @@
           <li><a class="doc-nav-link" href="#dashboard">The dashboard</a></li>
           <li><a class="doc-nav-link" href="#tokens">The CLI route</a></li>
           <li><a class="doc-nav-link" href="#update-check">Update check</a></li>
+          <li><a class="doc-nav-link" href="#monitoring">Server monitor</a></li>
+          <li><a class="doc-nav-link" href="#tmux-rex">tmux and rex</a></li>
           <li><a class="doc-nav-link" href="#lan">LAN instead of a tailnet</a></li>
           <li><a class="doc-nav-link" href="#public">Public domain</a></li>
           <li><a class="doc-nav-link" href="#docker">Docker dev rig</a></li>
@@ -103,6 +106,7 @@
               <tr><td><kbd class="kbd">e</kbd></td><td>certificate: mode, fingerprint, SANs, advertised trust, regenerate</td></tr>
               <tr><td><kbd class="kbd">t</kbd></td><td>tokens: create, show pairing QR, revoke</td></tr>
               <tr><td><kbd class="kbd">d</kbd></td><td>devices registered for push notifications</td></tr>
+              <tr><td><kbd class="kbd">m</kbd></td><td>switch host monitoring on or off</td></tr>
               <tr><td><kbd class="kbd">w</kbd></td><td>reopen the setup wizard</td></tr>
               <tr><td><kbd class="kbd">r</kbd></td><td>refresh</td></tr>
               <tr><td><kbd class="kbd">q</kbd></td><td>quit</td></tr>
@@ -144,6 +148,50 @@ muxrd stop</code></pre></div>
           <div class="callout callout-note">
             <div class="callout-title">No command-line flag</div>
             <p>There is no command-line flag for the update check, only the config key and the environment variable. An empty <code>MUXRD_UPDATE_CHECK</code> counts as unset, and any other value is an error. With the check disabled, no request is made.</p>
+          </div>
+        </section>
+
+        <section id="monitoring">
+          <h2>How do I turn on the server monitor?</h2>
+          <p>From version 0.5.6, <code>muxrd</code> can report the vitals of the machine it runs on to the app's server monitor, a Muxr Pro feature described in <a href="/guide.html#server-monitor">the usage guide</a>. Host monitoring is off by default. Turn it on in one of three ways.</p>
+          <p>Set this in the config file:</p>
+          <div class="code-block"><pre><code>monitoring = true</code></pre></div>
+          <p>Or set the environment variable, which <code>muxrd</code> reads when it starts and which overrides the file:</p>
+          <div class="code-block"><pre><code>MUXRD_MONITORING=true muxrd start --bind 100.x.y.z:50051 --daemonize</code></pre></div>
+          <p>Or press <kbd class="kbd">m</kbd> on the <code>muxrctl</code> dashboard. It takes effect while <code>muxrd</code> runs and is saved to the config file.</p>
+          <div class="callout callout-note">
+            <div class="callout-title">What a read-only token sees</div>
+            <p>A read-only token may watch vitals, read vitals history and watch the process list, but it sees no command lines and may not signal a process: <code>SignalProcess</code> answers <code>PERMISSION_DENIED</code>.</p>
+          </div>
+        </section>
+
+        <section id="tmux-rex">
+          <h2>What do tmux and rex need?</h2>
+          <p><code>muxrd</code> detects whichever of zellij, herdr, tmux and rex is available and serves all of them; <code>--backend</code> restricts it to one, for example <code>--backend tmux</code>.</p>
+
+          <h3>tmux</h3>
+          <p>Since <code>muxrd</code> 0.5.6. It needs tmux <code>3.5a</code> or newer on <code>PATH</code>; it compares only the major and minor version, so any 3.5 release passes. No running tmux server is needed for <code>muxrd</code> to start. Two optional variables:</p>
+          <ul>
+            <li><code>MUXRD_TMUX_BIN</code>: the tmux binary to run, default <code>tmux</code>.</li>
+            <li><code>MUXRD_TMUX_SOCKET</code>: a <code>-L</code> name, or an absolute socket path, for a tmux server that is not on the default socket. An absolute path is used only if its directory is owned by <code>muxrd</code>'s user and closed to group and others (mode <code>0700</code>).</li>
+          </ul>
+          <div class="callout callout-note">
+            <div class="callout-title">tmux limits</div>
+            <p>Floating panes need tmux 3.7. Moving a pane between tiled and floating, and detecting that a command has finished (from shell prompt marks, OSC 133), need 3.8. The phone attaches as a normal tmux client, so window size and focus are shared with the session's other clients.</p>
+          </div>
+
+          <h3>rex</h3>
+          <p>Since <code>muxrd</code> 0.5.7, and on macOS since 0.5.8. It needs a running Rex server <code>1.0.1</code> or newer whose control API revision is 31 or newer. <code>muxrd</code> detects Rex by its server socket and drives it only over that socket, never through the <code>rex</code> command. It never starts a Rex server.</p>
+          <p><code>MUXRD_REX_SOCKET</code>, an absolute path, wins. Otherwise <code>muxrd</code> uses the first of these whose socket exists:</p>
+          <ol>
+            <li><code>$XDG_RUNTIME_DIR/rex/server.sock</code></li>
+            <li>on macOS, <code>~/Library/Application Support/rex/server.sock</code></li>
+            <li><code>~/.local/state/rex/run/server.sock</code></li>
+          </ol>
+          <div class="code-block"><pre><code>MUXRD_REX_SOCKET=/absolute/path/to/server.sock muxrd start --bind 100.x.y.z:50051 --daemonize</code></pre></div>
+          <div class="callout callout-note">
+            <div class="callout-title">rex limits</div>
+            <p>Attaching on rex shows one pane at a time, like herdr. Rex has no spaces, and <code>muxrd</code> cannot scroll a rex pane over RPC.</p>
           </div>
         </section>
 
