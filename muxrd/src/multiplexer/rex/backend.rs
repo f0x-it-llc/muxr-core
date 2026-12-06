@@ -2031,6 +2031,11 @@ mod tests {
     fn live_shared_connection_joins_no_session() {
         let backend = RexBackend::from_env()
             .expect("MUXRD_REX_SOCKET must name a reachable rex socket that passes the check");
+        // The constructor does not connect: a first call opens the shared
+        // connection the client id is read from.
+        backend
+            .list_sessions()
+            .expect("list_sessions opens the shared connection");
         let shared_id = lock(&backend.conn)
             .as_ref()
             .and_then(|c| c.info().client_id.clone())

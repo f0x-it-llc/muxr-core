@@ -40,7 +40,8 @@
 //! ## Forwarding ([`RexReceiver`])
 //! Program output becomes `Render`. A `resize` message updates the attach's
 //! known size, which draws the layout and is a read-only attach's only size
-//! source. A `child_exited` ends the stream with the `pane-exited` exit once
+//! source; its owner may re-seed the block (see Ownership below).
+//! A `child_exited` ends the stream with the `pane-exited` exit once
 //! `process` confirms it; a close with status 4000 does too. Status 1001 (or
 //! a dropped socket) gets one `resume` with the exact byte count, then a fresh
 //! ticket; 1013 gets a fresh ticket and a fresh seed. A lost control
@@ -57,6 +58,74 @@
 //! Writes and resizes go through a bounded outbox drained by one worker
 //! thread, so a slow or dead Rex never blocks the relay's inbound loop: a send
 //! waits for outbox room only until [`Tuning::input_wait`].
+//!
+//! ## Ownership
+//! Rex's model is one active client per block: a block has one owner client,
+//! and the terminal uses its owner's last requested size. A read-write attach
+//! tracks whether its own client (the `session.attach` result's `client_id`,
+//! else the welcome's) owns the attached block: ours, another client's or
+//! nobody's, or unknown. The latest word wins among three sources: the
+//! `session.own_block` result (at attach, re-point and reclaim); each
+//! `block_owner_changed` event for the attached block on the attach's own
+//! control connection, ordered against a result by `seq` as the spec asks (an
+//! event at or below a result's `seq` is already in it); and the `owner` of
+//! each stream `resize` message. A take's own result that names this client
+//! counts as ours whatever its `seq`, since it answers this client's fresh
+//! call; a later event still overrides it. The attach's control connection
+//! queues only `block_owner_changed` events: every other event is dropped by
+//! its reader and never queued, so a session busy with other events cannot
+//! overflow the queue of an attach whose client stopped reading. What is
+//! queued is drained every time the receiver wakes, while a stream starts and
+//! before each input. A re-point starts the new block unknown, then takes it.
+//!
+//! Reclaim: while the block is not ours (another client's, nobody's, or
+//! unknown), text input, a wheel event (also one dropped for lack of mouse
+//! reporting) and a client resize first queue a `session.own_block` `take` on
+//! the outbox, which the one worker runs before the write or resize behind
+//! it. At most one take per block is queued or in flight, and none is queued
+//! while the block is ours. No `resize` follows a reclaim: Rex re-applies this
+//! client's last requested size. A failed take (an error or no answer in
+//! time, at attach, re-point or reclaim) is logged (rate-limited) and the
+//! input still goes through; for [`Tuning::take_backoff`] after it no take is
+//! queued and inputs are written without one. A read-only attach never takes,
+//! and its control connection drops events. An attach whose client has no id
+//! (neither the `session.attach` result nor the welcome names one) cannot tell
+//! its own ownership from another's: it takes only at attach and re-point,
+//! drops its events, and never reclaims or re-seeds on ownership.
+//!
+//! Two read-write clients typing into the same block at once therefore
+//! alternate ownership: each input of one takes the block from the other.
+//! The takes stay as they are (user-driven, one in flight); the re-seeds each
+//! return causes are bounded, as below.
+//!
+//! Re-seed on return: while another client owns the block, program output is
+//! formatted for that client's size and the client's emulator (fixed at its
+//! own grid) fills with mis-wrapped lines. So a read-write attach notes when
+//! a stream `resize` names an owner other than its own client (another
+//! client, or none): the terminal took a foreign size since the last seed.
+//! When a later stream `resize` names its own client again, the size is
+//! updated as always and the same block is re-seeded through the 1013 path
+//! (the data connection closed with status 1000, a new ticket and stream with
+//! no further take, then [`SEED_RESET`] and the seed), which reaches the
+//! client as a fresh screen, never as an exit; if it fails, the attach ends
+//! as a failed 1013 reopen does. The re-seed waits for the first stream item
+//! that is not a `resize`, so several owner flips read together re-seed at
+//! most once, for the final owner; output read off the old connection in
+//! that moment is dropped, being in the new seed. A re-seed due sooner than
+//! [`Tuning::reseed_interval`] after this attach's previous seed (any seed:
+//! attach, re-point, reopen, re-seed) is deferred, not dropped: output is
+//! forwarded meanwhile, and once the interval has passed (the receiver wakes
+//! on a short poll) it runs for the state at that moment, so alternating
+//! owners re-seed at most once per interval; if the block is foreign again by
+//! then, nothing runs and the note stays. After every seed the note reflects
+//! the owner named by the last `resize` the new stream delivered up to the
+//! seed (its opening one, and any read off while seeding): set for another
+//! client or none, cleared for this client. So a seed taken while another
+//! client owns the block (a 1013 reopen, a re-seed's own reopen, an attach or
+//! re-point whose take failed) is re-seeded once the block comes back. A
+//! `resize` while the block stayed ours (the client's own rotation or
+//! keyboard) re-seeds nothing, and a read-only attach never re-seeds on a
+//! resize.
 //!
 //! ## Focus and re-point
 //! `focus_pane` and `go_to_tab` check the id against the session; read-write
@@ -98,11 +167,12 @@ use crate::multiplexer::types::{
 use crate::multiplexer::{DualHandle, MuxReceiver, MuxSender, PANE_EXITED_REASON};
 
 use super::api::{
-    self, AttachResult, BlobReadResult, BlockList, ErrorCode, FormatResult, MAX_PAGE_BYTES,
-    SessionView, TerminalModes, TerminalProcess, TerminalTitle, method,
+    self, AttachResult, BlobReadResult, BlockList, ErrorCode, Event, FormatResult, MAX_PAGE_BYTES,
+    OwnBlockResult, SessionEvent, SessionEventEnvelope, SessionView, TerminalModes,
+    TerminalProcess, TerminalTitle, method,
 };
 use super::backend::UNKNOWN_SESSION_MSG;
-use super::control::{ControlClient, DEFAULT_CONNECT_TIMEOUT, RexError};
+use super::control::{ControlClient, DEFAULT_CONNECT_TIMEOUT, EventReceiver, Reply, RexError};
 use super::layout::{self, Grid};
 use super::registry::{BlockRegistry, WindowRegistry};
 use super::stream::{
@@ -138,6 +208,12 @@ const TEARDOWN_CALL_TIMEOUT: Duration = Duration::from_millis(750);
 const REPOINT_CLOSE_WAIT: Duration = Duration::from_secs(2);
 /// How often a refused-input warning may repeat.
 const WARN_EVERY: Duration = Duration::from_secs(30);
+/// The most control events one drain takes, so a flood never holds a wake.
+const DRAIN_MAX: usize = 4096;
+/// The shortest time between a seed and a re-seed on ownership return.
+const RESEED_INTERVAL: Duration = Duration::from_secs(1);
+/// How long no take is queued after a failed one.
+const TAKE_BACKOFF: Duration = Duration::from_secs(2);
 /// Longest parameter string kept for one `ESC [ ? ... h|l` sequence.
 const MODE_PARAMS_MAX: usize = 32;
 /// Bracketed-paste delimiters.
@@ -159,6 +235,11 @@ pub struct Tuning {
     pub outbox_cap: usize,
     /// How long the data connection may take to get past its snapshot.
     pub live_timeout: Duration,
+    /// The shortest time from any seed of the attach to a re-seed caused by
+    /// the block's return to this client; a sooner one is deferred.
+    pub reseed_interval: Duration,
+    /// How long after a failed take no other take is queued.
+    pub take_backoff: Duration,
 }
 
 impl Default for Tuning {
@@ -169,6 +250,8 @@ impl Default for Tuning {
             input_wait: Duration::from_millis(500),
             outbox_cap: 1024 * 1024,
             live_timeout: Duration::from_secs(10),
+            reseed_interval: RESEED_INTERVAL,
+            take_backoff: TAKE_BACKOFF,
         }
     }
 }
@@ -603,20 +686,39 @@ fn seed_messages(seed: &[u8]) -> Vec<MuxServerMsg> {
 
 // ─── The outbox ──────────────────────────────────────────────────────────────
 
-/// A call the worker makes for the sender.
+/// A call the worker makes for the sender: terminal `write`, terminal
+/// `resize`, or `session.own_block` (`take`) to take the block back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     Write { block: String, data: String },
     Resize { block: String, cols: u16, rows: u16 },
+    Own { block: String },
 }
 
 impl Op {
     fn bytes(&self) -> usize {
         match self {
             Self::Write { data, .. } => data.len(),
-            Self::Resize { .. } => 16,
+            Self::Resize { .. } | Self::Own { .. } => 16,
         }
     }
+}
+
+/// The `session.own_block` payload that takes `block` for this client.
+fn take_payload(session_id: &str, block: &str) -> Value {
+    json!({"session_id": session_id, "block_ids": [block], "mode": "take"})
+}
+
+/// The events an attach's control connection queues: owner changes only
+/// (see the module docs).
+fn owner_changes_only(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Session(SessionEventEnvelope {
+            event: SessionEvent::BlockOwnerChanged(_),
+            ..
+        })
+    )
 }
 
 #[derive(Default)]
@@ -748,8 +850,15 @@ fn worker_loop(outbox: &Outbox, core: &Weak<Core>, session_id: &str) {
                     json!({ "columns": cols, "rows": rows }),
                 ),
             ),
+            Op::Own { block } => (method::SESSION_OWN_BLOCK, take_payload(session_id, block)),
         };
-        match client.call_timeout(method, payload, timeout) {
+        let outcome = client.call_reply(method, payload, Instant::now() + timeout);
+        if let Op::Own { block } = &op
+            && let Some(attach) = core.upgrade()
+        {
+            attach.took(block, outcome.as_ref().ok());
+        }
+        match outcome {
             Ok(_) => {}
             Err(RexError::Disconnected(why)) => {
                 log::debug!("rex attach: input stopped, the connection is gone: {why}");
@@ -767,6 +876,18 @@ fn worker_loop(outbox: &Outbox, core: &Weak<Core>, session_id: &str) {
 
 // ─── The shared attach ───────────────────────────────────────────────────────
 
+/// Who owns the attached block, as the attach last heard (see the module
+/// docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// Nothing heard since the attach or the last re-point.
+    Unknown,
+    /// This attach's own client.
+    Ours,
+    /// Another client, or nobody.
+    Elsewhere,
+}
+
 /// What the attach shows now.
 #[derive(Debug, Clone)]
 struct AttachView {
@@ -776,6 +897,15 @@ struct AttachView {
     size: Option<(u32, u32)>,
     /// The client's size, `(rows, cols)`.
     requested: (u16, u16),
+    /// Who owns `block`.
+    owner: Owner,
+    /// The control connection's event `seq` that `owner` is known as of:
+    /// events at or below it are already in it.
+    owner_seq: u64,
+    /// A take of `block` is queued or in flight.
+    reclaiming: bool,
+    /// A take of `block` failed: no other is queued before this instant.
+    take_retry_at: Option<Instant>,
 }
 
 /// From the sender to the receiver: the stream a re-point swaps in.
@@ -800,6 +930,12 @@ struct Core {
     tuning: Tuning,
     /// Taken by teardown.
     client: Mutex<Option<Arc<ControlClient>>>,
+    /// The attach's own Rex client id, which an owner is compared with.
+    /// Without one the attach does not track ownership.
+    client_id: Option<String>,
+    /// The control connection's owner events (read-write with a client id
+    /// only), drained by [`Core::drain_events`].
+    events: Option<Mutex<EventReceiver>>,
     blocks: Arc<BlockRegistry>,
     windows: Arc<WindowRegistry>,
     /// The event kernel's agent rows, which mark the layout's panes.
@@ -898,9 +1034,113 @@ impl Core {
         lock(&self.view).clone()
     }
 
-    fn set_size(&self, r: &StreamResize) {
+    /// A stream `resize` from `block`'s stream: the terminal's size, and its
+    /// owner when `block` is still the attached one.
+    fn set_size(&self, block: &str, r: &StreamResize) {
+        let mut view = lock(&self.view);
         if r.cols > 0 && r.rows > 0 {
-            lock(&self.view).size = Some((r.cols, r.rows));
+            view.size = Some((r.cols, r.rows));
+        }
+        if view.block == block {
+            let owner = self.owner_named(r.owner.as_deref());
+            self.set_owner(&mut view, owner, "stream resize");
+        }
+    }
+
+    /// How an owner Rex names (`None`: no owner) stands to this attach.
+    fn owner_named(&self, owner: Option<&str>) -> Owner {
+        match (owner, self.client_id.as_deref()) {
+            (_, None) => Owner::Unknown,
+            (Some(owner), Some(me)) if owner == me => Owner::Ours,
+            _ => Owner::Elsewhere,
+        }
+    }
+
+    fn set_owner(&self, view: &mut AttachView, owner: Owner, source: &str) {
+        if view.owner != owner {
+            log::debug!(
+                "rex attach [{}]: block owner {:?} -> {owner:?} ({source})",
+                self.bare,
+                view.owner
+            );
+            view.owner = owner;
+        }
+    }
+
+    /// A `session.own_block` reply for `block`: the owner it lists, unless
+    /// `block` is no longer attached or an event newer than the reply was
+    /// already applied. A reply naming this client is taken whatever its
+    /// `seq`: it answers this client's own fresh take, and only a later
+    /// event overrides it.
+    fn owner_from_reply(&self, block: &str, reply: &Reply) {
+        let owner = match decode::<OwnBlockResult>(reply.payload.clone(), method::SESSION_OWN_BLOCK)
+        {
+            Ok(result) => result
+                .owner_of(block)
+                .map_or(Owner::Unknown, |owner| self.owner_named(owner)),
+            Err(e) => {
+                log::debug!("rex attach [{}]: {e:#}", self.bare);
+                Owner::Unknown
+            }
+        };
+        let mut view = lock(&self.view);
+        if view.block == block && (owner == Owner::Ours || reply.seq >= view.owner_seq) {
+            self.set_owner(&mut view, owner, "own_block");
+            view.owner_seq = view.owner_seq.max(reply.seq);
+        }
+    }
+
+    /// A take of `block` failed: no other is queued for the back-off.
+    fn take_failed(&self, block: &str) {
+        let mut view = lock(&self.view);
+        if view.block == block {
+            view.take_retry_at = Some(Instant::now() + self.tuning.take_backoff);
+        }
+    }
+
+    /// No take of `block` is queued or in flight any more.
+    fn clear_reclaiming(&self, block: &str) {
+        let mut view = lock(&self.view);
+        if view.block == block {
+            view.reclaiming = false;
+        }
+    }
+
+    /// The worker's take of `block` is done: its reply (`None` when the
+    /// call failed, which starts the back-off) is recorded, then another
+    /// take may be queued.
+    fn took(&self, block: &str, reply: Option<&Reply>) {
+        match reply {
+            Some(reply) => self.owner_from_reply(block, reply),
+            None => self.take_failed(block),
+        }
+        self.clear_reclaiming(block);
+    }
+
+    /// Take every queued control event (at most [`DRAIN_MAX`]), applying the
+    /// attached block's owner changes and discarding the rest.
+    fn drain_events(&self) {
+        let Some(events) = self.events.as_ref() else {
+            return;
+        };
+        let events = lock(events);
+        for _ in 0..DRAIN_MAX {
+            let Ok(envelope) = events.try_recv() else {
+                return;
+            };
+            if let Event::Session(SessionEventEnvelope {
+                session_id,
+                event: SessionEvent::BlockOwnerChanged(change),
+            }) = envelope.event
+                && session_id == self.session_id
+            {
+                let mut view = lock(&self.view);
+                if change.block_id == view.block && envelope.seq > view.owner_seq {
+                    let owner = self.owner_named(change.owner.as_deref());
+                    self.set_owner(&mut view, owner, "block_owner_changed");
+                    view.owner_seq = envelope.seq;
+                }
+            }
         }
     }
 
@@ -967,13 +1207,21 @@ impl Core {
     /// Attach steps 2-4 for `block` (see the module docs): own and size it
     /// when `take` on a read-write attach, open its stream past the
     /// snapshot, seed, and drop what the stream had received by the `format`
-    /// reply.
+    /// reply. The stream records who the last `resize` it delivered up to
+    /// the seed named as the owner ([`LiveStream::seeded_under`]).
     fn open_stream(&self, block: &str, take: bool) -> Result<(LiveStream, Vec<u8>)> {
         let client = self.client()?;
         if take && !self.read_only {
-            let own = json!({"session_id": self.session_id, "block_ids": [block], "mode": "take"});
-            if let Err(e) = self.call(&client, method::SESSION_OWN_BLOCK, own) {
-                log::warn!("rex attach [{}]: own_block failed: {e:#}", self.bare);
+            match client.call_reply(
+                method::SESSION_OWN_BLOCK,
+                take_payload(&self.session_id, block),
+                Instant::now() + self.tuning.call_timeout,
+            ) {
+                Ok(reply) => self.owner_from_reply(block, &reply),
+                Err(e) => {
+                    log::warn!("rex attach [{}]: own_block failed: {e}", self.bare);
+                    self.take_failed(block);
+                }
             }
             let (rows, cols) = self.current().requested;
             let args = json!({"columns": cols, "rows": rows});
@@ -987,15 +1235,16 @@ impl Core {
         let mut conn = DataConnection::open(&self.socket, &ticket, HANDSHAKE_TIMEOUT)?;
         let mut events = VecDeque::new();
         let deadline = Instant::now() + self.tuning.live_timeout;
-        loop {
+        let mut seeded_under = loop {
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or_else(|| anyhow!("rex terminal stream did not start in time"))?;
-            match conn.recv(left)? {
+            self.drain_events();
+            match conn.recv(left.min(POLL))? {
                 Chunk::Message(RexStreamMsg::Resize(r)) => {
-                    self.set_size(&r);
-                    break;
+                    self.set_size(block, &r);
+                    break self.owner_named(r.owner.as_deref());
                 }
                 Chunk::Message(other) => events.push_back(other),
                 Chunk::Bytes(_) | Chunk::Idle => {}
@@ -1003,7 +1252,7 @@ impl Core {
                     bail!("rex data connection closed before its stream began: {reason:?}")
                 }
             }
-        }
+        };
         let calls = CoreCalls {
             core: self,
             client: &client,
@@ -1022,7 +1271,10 @@ impl Core {
                         dropped += b.len();
                         dropped_modes.feed(&b);
                     }
-                    Chunk::Message(RexStreamMsg::Resize(r)) => self.set_size(&r),
+                    Chunk::Message(RexStreamMsg::Resize(r)) => {
+                        self.set_size(block, &r);
+                        seeded_under = self.owner_named(r.owner.as_deref());
+                    }
                     Chunk::Message(other) => events.push_back(other),
                     Chunk::Idle | Chunk::Closed(_) => return Ok(()),
                 }
@@ -1044,6 +1296,7 @@ impl Core {
                 conn,
                 block: block.to_owned(),
                 events,
+                seeded_under,
             },
             seed,
         ))
@@ -1127,6 +1380,9 @@ impl Core {
             view.block = target.block.clone();
             view.window = target.window;
             view.size = None;
+            view.owner = Owner::Unknown;
+            view.reclaiming = false;
+            view.take_retry_at = None;
         }
         match self.open_stream(&target.block, true) {
             Ok((stream, seed)) => self
@@ -1183,6 +1439,9 @@ struct LiveStream {
     conn: DataConnection,
     block: String,
     events: VecDeque<RexStreamMsg>,
+    /// The owner the last `resize` delivered up to the seed named: the
+    /// size the seeded content was formatted for.
+    seeded_under: Owner,
 }
 
 impl LiveStream {
@@ -1208,6 +1467,15 @@ pub struct RexReceiver {
     pending: VecDeque<MuxServerMsg>,
     scanner: DecModeScanner,
     finished: bool,
+    /// The terminal took a size under another owner since the last seed
+    /// (read-write only; see the module docs).
+    foreign_size: bool,
+    /// The terminal is back under this attach after a foreign size: re-seed
+    /// at the first stream item that is not a `resize`, once
+    /// [`Tuning::reseed_interval`] has passed since `last_seed`.
+    reseed_due: bool,
+    /// When the client was last seeded (attach, re-point, reopen, re-seed).
+    last_seed: Instant,
 }
 
 impl RexReceiver {
@@ -1250,9 +1518,9 @@ impl RexReceiver {
                 let _ = ack.send(());
             }
             StreamCmd::Adopt { stream, seed } => {
+                let under = stream.seeded_under;
                 self.stream = Some(*stream);
-                self.scanner = DecModeScanner::default();
-                self.pending.extend(seed_messages(&seed));
+                self.seeded(&seed, under);
             }
             StreamCmd::Failed { why } => {
                 log::warn!(
@@ -1264,14 +1532,68 @@ impl RexReceiver {
         }
     }
 
+    /// A new stream's `seed` is queued for the client: the scanner starts
+    /// over, and the foreign-size note follows the owner the seeded content
+    /// was sized for (`under`; see the module docs).
+    fn seeded(&mut self, seed: &[u8], under: Owner) {
+        self.scanner = DecModeScanner::default();
+        self.pending.extend(seed_messages(seed));
+        self.foreign_size = !self.core.read_only && under == Owner::Elsewhere;
+        self.reseed_due = false;
+        self.last_seed = Instant::now();
+        if self.foreign_size {
+            log::debug!(
+                "rex attach [{}]: seeded while another client owns the block",
+                self.core.bare
+            );
+        }
+    }
+
+    /// A due re-seed may run now: the interval since the last seed passed.
+    fn reseed_allowed(&self) -> bool {
+        self.last_seed.elapsed() >= self.core.tuning.reseed_interval
+    }
+
+    /// Note who a mid-stream `resize` names as the owner (read-write only;
+    /// see the module docs): another client or none marks a foreign size,
+    /// this attach's client after one makes a re-seed due.
+    fn note_resize_owner(&mut self, r: &StreamResize) {
+        if self.core.read_only {
+            return;
+        }
+        match self.core.owner_named(r.owner.as_deref()) {
+            Owner::Elsewhere => {
+                self.foreign_size = true;
+                self.reseed_due = false;
+            }
+            Owner::Ours if self.foreign_size => self.reseed_due = true,
+            Owner::Ours | Owner::Unknown => {}
+        }
+    }
+
+    /// Re-seed the current block after a foreign size: close its data
+    /// connection with status 1000, then reopen it without a take.
+    fn reseed(&mut self) -> Flow {
+        let Some(old) = self.stream.take() else {
+            return Flow::Continue;
+        };
+        log::debug!(
+            "rex attach [{}]: the terminal is back at this attach's size; re-seeding",
+            self.core.bare
+        );
+        let block = old.block;
+        old.conn.close();
+        self.reopen(block)
+    }
+
     /// Open the current block's stream afresh with a new ticket and seed.
     fn reopen(&mut self, block: String) -> Flow {
         drop(self.stream.take());
         match self.core.open_stream(&block, false) {
             Ok((stream, seed)) => {
+                let under = stream.seeded_under;
                 self.stream = Some(stream);
-                self.scanner = DecModeScanner::default();
-                self.pending.extend(seed_messages(&seed));
+                self.seeded(&seed, under);
                 Flow::Continue
             }
             Err(e) => {
@@ -1344,6 +1666,7 @@ impl RexReceiver {
     }
 
     fn step(&mut self) -> Flow {
+        self.core.drain_events();
         let chunk = match self.stream.as_mut() {
             Some(stream) => stream.next(POLL),
             None => {
@@ -1356,13 +1679,29 @@ impl RexReceiver {
                 return Flow::Continue;
             }
         };
+        // A due re-seed waits out every `resize` read together, so the flips
+        // coalesce, and the interval since the last seed, so alternating
+        // owners re-seed at most once per interval; until then output is
+        // forwarded. Output read off the old stream now is in the new seed.
+        if self.reseed_due
+            && self.reseed_allowed()
+            && matches!(
+                chunk,
+                Ok(Chunk::Bytes(_) | Chunk::Idle | Chunk::Message(RexStreamMsg::Theme(_)))
+            )
+        {
+            return self.reseed();
+        }
         match chunk {
             Ok(Chunk::Bytes(bytes)) => {
                 self.scanner.feed(&bytes, &self.core.modes);
                 Flow::Return(Some(MuxServerMsg::Render(bytes)))
             }
             Ok(Chunk::Message(RexStreamMsg::Resize(r))) => {
-                self.core.set_size(&r);
+                if let Some(stream) = self.stream.as_ref() {
+                    self.core.set_size(&stream.block, &r);
+                    self.note_resize_owner(&r);
+                }
                 Flow::Continue
             }
             Ok(Chunk::Message(RexStreamMsg::Theme(_))) => Flow::Continue,
@@ -1452,19 +1791,58 @@ impl RexSender {
         self.core.read_only
     }
 
-    fn push(&self, op: Op) -> Result<()> {
-        self.core
-            .outbox
-            .push(op, Instant::now() + self.core.tuning.input_wait)
+    fn deadline(&self) -> Instant {
+        Instant::now() + self.core.tuning.input_wait
     }
 
+    /// The attached block, after queueing a take of it when this read-write
+    /// attach tracks ownership, does not own the block, no take of it is
+    /// already on its way and no failed take's back-off is running (see the
+    /// module docs). `Err` only when the take could not be queued.
+    fn reclaim_if_needed(&self, deadline: Instant) -> Result<String> {
+        if self.core.read_only || self.core.client_id.is_none() {
+            return Ok(self.core.current().block);
+        }
+        self.core.drain_events();
+        let block = {
+            let mut view = lock(&self.core.view);
+            let backing_off = view.take_retry_at.is_some_and(|at| Instant::now() < at);
+            if view.owner == Owner::Ours || view.reclaiming || backing_off {
+                return Ok(view.block.clone());
+            }
+            view.take_retry_at = None;
+            view.reclaiming = true;
+            view.block.clone()
+        };
+        log::debug!(
+            "rex attach [{}]: the block is not ours; taking it back",
+            self.core.bare
+        );
+        let queued = self.core.outbox.push(
+            Op::Own {
+                block: block.clone(),
+            },
+            deadline,
+        );
+        if let Err(e) = queued {
+            self.core.clear_reclaiming(&block);
+            return Err(e);
+        }
+        Ok(block)
+    }
+
+    /// Write `text` to the attached block, taking it back first when needed.
     fn write(&self, text: &str) -> Result<()> {
-        let block = self.core.current().block;
-        let deadline = Instant::now() + self.core.tuning.input_wait;
+        let deadline = self.deadline();
+        let block = self.reclaim_if_needed(deadline)?;
+        self.write_to(&block, text, deadline)
+    }
+
+    fn write_to(&self, block: &str, text: &str, deadline: Instant) -> Result<()> {
         for piece in utf8_chunks(text, WRITE_CHUNK) {
             self.core.outbox.push(
                 Op::Write {
-                    block: block.clone(),
+                    block: block.to_owned(),
                     data: piece.to_owned(),
                 },
                 deadline,
@@ -1590,12 +1968,24 @@ impl MuxSender for RexSender {
         if self.refuse_input("wheel event") {
             return Ok(());
         }
+        // A wheel is the user's: take the block back even when it is dropped.
+        let deadline = self.deadline();
+        let reclaimed = self.reclaim_if_needed(deadline);
         if !self.core.modes.mouse_any() {
+            // The wheel is dropped either way: a take that could not be
+            // queued is not this event's failure.
+            if let Err(e) = reclaimed {
+                log::debug!(
+                    "rex attach [{}]: no take for a dropped wheel event: {e:#}",
+                    self.core.bare
+                );
+            }
             self.drop_mouse("mouse reporting is off");
             return Ok(());
         }
+        let block = reclaimed?;
         match encode_wheel(kind, col, row, self.core.modes.sgr_mouse()) {
-            Some(report) => self.write(&report),
+            Some(report) => self.write_to(&block, &report, deadline),
             None => {
                 self.drop_mouse("position beyond the legacy encoding");
                 Ok(())
@@ -1607,15 +1997,15 @@ impl MuxSender for RexSender {
         if self.core.ending() {
             return Ok(());
         }
-        let block = {
-            let mut view = lock(&self.core.view);
-            view.requested = (rows, cols);
-            view.block.clone()
-        };
+        lock(&self.core.view).requested = (rows, cols);
         if self.core.read_only {
             return Ok(());
         }
-        self.push(Op::Resize { block, cols, rows })
+        let deadline = self.deadline();
+        let block = self.reclaim_if_needed(deadline)?;
+        self.core
+            .outbox
+            .push(Op::Resize { block, cols, rows }, deadline)
     }
 
     fn send_client_exited(&mut self) -> Result<()> {
@@ -1702,7 +2092,26 @@ pub struct AttachParams<'a> {
 
 /// Open an attach (see the module docs).
 pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
-    let client = ControlClient::connect(p.socket, DEFAULT_CONNECT_TIMEOUT)?;
+    open_attach_core(p).map(|(_, handle)| handle)
+}
+
+/// [`open_attach`], also handing back the shared state.
+fn open_attach_core(p: AttachParams<'_>) -> Result<(Arc<Core>, DualHandle)> {
+    // Only a read-write attach follows the block's owner, and queues only
+    // owner changes; a read-only one lets its connection drop events.
+    let (client, events) = if p.read_only {
+        (
+            ControlClient::connect(p.socket, DEFAULT_CONNECT_TIMEOUT)?,
+            None,
+        )
+    } else {
+        let (client, events) = ControlClient::connect_with_event_filter(
+            p.socket,
+            DEFAULT_CONNECT_TIMEOUT,
+            owner_changes_only,
+        )?;
+        (client, Some(events))
+    };
     let attached = client
         .call_timeout(
             method::SESSION_ATTACH,
@@ -1715,8 +2124,22 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
             }
             _ => anyhow::Error::new(e),
         })?;
-    let attached: AttachResult = decode(attached, method::SESSION_ATTACH)?;
-    let view = attached.view;
+    let AttachResult { client_id, view } = decode(attached, method::SESSION_ATTACH)?;
+    let client_id = client_id.or_else(|| client.client_id().map(str::to_owned));
+    // Without its own id the attach cannot tell its ownership from another
+    // client's: it drops its events and does not track the owner.
+    let events = match client_id {
+        Some(_) => events.map(Mutex::new),
+        None => {
+            if !p.read_only {
+                log::debug!(
+                    "rex open_attach session='{}': no client id; ownership not tracked",
+                    p.bare
+                );
+            }
+            None
+        }
+    };
     let target = select_target(&view, &p.session_id, p.resume, &p.blocks, &p.windows)?;
     let focused = layout::focused_block(&view) == Some(target.block.as_str());
 
@@ -1729,6 +2152,8 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
         read_only: p.read_only,
         tuning: p.tuning,
         client: Mutex::new(Some(Arc::new(client))),
+        client_id,
+        events,
         blocks: p.blocks,
         windows: p.windows,
         agents: p.agents,
@@ -1737,6 +2162,10 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
             window: target.window.clone(),
             size: None,
             requested: (p.rows, p.cols),
+            owner: Owner::Unknown,
+            owner_seq: 0,
+            reclaiming: false,
+            take_retry_at: None,
         }),
         modes: ModeState::default(),
         relay_ending: Arc::new(AtomicBool::new(false)),
@@ -1774,20 +2203,28 @@ pub fn open_attach(p: AttachParams<'_>) -> Result<DualHandle> {
         tab_id: core.windows.assign(&target.window, &p.session_id),
         pane: PaneRef::terminal(core.blocks.assign(&target.block, &p.session_id)),
     });
-    let receiver = RexReceiver {
+    let under = stream.seeded_under;
+    let mut receiver = RexReceiver {
         core: Arc::clone(&core),
         cmds: cmd_rx,
         stream: Some(stream),
-        pending: seed_messages(&seed).into(),
+        pending: VecDeque::new(),
         scanner: DecModeScanner::default(),
         finished: false,
+        foreign_size: false,
+        reseed_due: false,
+        last_seed: Instant::now(),
     };
-    Ok(DualHandle {
-        sender: Box::new(RexSender { core }),
+    receiver.seeded(&seed, under);
+    let handle = DualHandle {
+        sender: Box::new(RexSender {
+            core: Arc::clone(&core),
+        }),
         receiver: Box::new(receiver),
         session_name: p.bare.to_owned(),
         resumed_view,
-    })
+    };
+    Ok((core, handle))
 }
 
 #[cfg(test)]
@@ -1811,6 +2248,10 @@ mod tests {
     const S: &str = "session:0000000a-0000-4000-8000-000000000001";
     const OTHER: &str = "session:0000000b-0000-4000-8000-000000000002";
     const NONCE: u64 = 4_242_424_242;
+    /// The attach's own client id, as the fake's `session.attach` names it.
+    const ME: &str = "client:c";
+    /// Another client of the session: a desktop.
+    const DESK: &str = "client:desk";
     const TICKET: &str = "AAECAwQFBgcICQoLDA0ODw";
     const T: Duration = Duration::from_secs(5);
 
@@ -2155,6 +2596,8 @@ mod tests {
 
     enum Answer {
         Ok(Value),
+        /// A result whose `seq` is this one, not the last event's.
+        OkAt(Value, u64),
         Fail(&'static str, u16),
         /// Never answer.
         Hang,
@@ -2167,13 +2610,23 @@ mod tests {
         Close(u16, &'static str),
     }
 
+    /// An event payload for a control connection, and its sent signal.
+    type EventPush = (Value, mpsc::SyncSender<()>);
+
     #[derive(Default)]
     struct State {
         calls: Vec<Call>,
         controls: usize,
+        /// Event pushers, one per control connection.
+        events: Vec<mpsc::Sender<EventPush>>,
         data: Vec<mpsc::Sender<DataAct>>,
         /// Stream bytes sent on each data connection.
         sent: Vec<u64>,
+        /// The owner a new data connection's opening `resize` names; `None`
+        /// names the attach's own client.
+        opening_owner: Option<&'static str>,
+        /// Neither the welcome nor `session.attach` names a client id.
+        anonymous: bool,
     }
 
     type Shared = Arc<Mutex<State>>;
@@ -2214,6 +2667,36 @@ mod tests {
 
     fn resize_apc(cols: u32, rows: u32) -> Vec<u8> {
         marker_apc(&json!({"type": "resize", "cols": cols, "rows": rows}))
+    }
+
+    fn owned_resize_apc(cols: u32, rows: u32, owner: &str) -> Vec<u8> {
+        marker_apc(&json!({"type": "resize", "cols": cols, "rows": rows, "owner": owner}))
+    }
+
+    /// Send each event payload, in order, on control connection `conn` and
+    /// wait until all are written.
+    fn push_events(shared: &Shared, conn: usize, payloads: impl IntoIterator<Item = Value>) {
+        let tx = lock(shared).events[conn].clone();
+        let mut sent = Vec::new();
+        for payload in payloads {
+            let (ack, acked) = mpsc::sync_channel(1);
+            tx.send((payload, ack)).unwrap();
+            sent.push(acked);
+        }
+        for acked in sent {
+            acked.recv_timeout(T).unwrap();
+        }
+    }
+
+    fn push_event(shared: &Shared, conn: usize, payload: Value) {
+        push_events(shared, conn, [payload]);
+    }
+
+    /// A `block_owner_changed` event of session S.
+    fn owner_event(block: &str, owner: &str) -> Value {
+        json!({"type": "session_event", "payload": {"session_id": S, "event": {
+            "type": "block_owner_changed",
+            "payload": {"block_id": block, "owner": owner, "previous": ME, "reason": "take"}}}})
     }
 
     fn welcome(token: u8) -> Vec<u8> {
@@ -2327,9 +2810,11 @@ mod tests {
     }
 
     fn serve_control(mut ws: Ws, shared: &Shared, handler: &Handler) {
+        let (events_tx, events) = mpsc::channel::<EventPush>();
         let conn = {
             let mut st = lock(shared);
             st.controls += 1;
+            st.events.push(events_tx);
             st.controls - 1
         };
         loop {
@@ -2343,8 +2828,25 @@ mod tests {
                 Err(_) => return,
             }
         }
-        ws.send(Message::text(welcome_json(1 << 22, 31))).unwrap();
+        let mut greeting: Value = serde_json::from_str(&welcome_json(1 << 22, 31)).unwrap();
+        if lock(shared).anonymous {
+            greeting.as_object_mut().unwrap().remove("client");
+        }
+        ws.send(Message::text(greeting.to_string())).unwrap();
+        ws.get_ref()
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        // The `seq` of the last event sent, which every response carries.
+        let mut seq = 0u64;
         loop {
+            while let Ok((payload, ack)) = events.try_recv() {
+                seq += 1;
+                let event = json!({"type": "event", "seq": seq, "payload": payload});
+                if ws.send(Message::text(event.to_string())).is_err() {
+                    return;
+                }
+                let _ = ack.send(());
+            }
             let text = match ws.read() {
                 Ok(Message::Text(t)) => t.to_string(),
                 Ok(Message::Close(_)) => {
@@ -2353,6 +2855,14 @@ mod tests {
                     return;
                 }
                 Ok(_) => continue,
+                Err(tungstenite::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
                 Err(_) => {
                     record(shared, conn, "control.gone", Value::Null);
                     return;
@@ -2364,10 +2874,13 @@ mod tests {
             record(shared, conn, &method, payload.clone());
             let reply = match handler(shared, &method, &payload) {
                 Answer::Ok(p) => {
-                    json!({"type": "response", "id": req["id"], "seq": 0, "payload": p})
+                    json!({"type": "response", "id": req["id"], "seq": seq, "payload": p})
+                }
+                Answer::OkAt(p, at) => {
+                    json!({"type": "response", "id": req["id"], "seq": at, "payload": p})
                 }
                 Answer::Fail(code, status) => json!({"type": "response", "id": req["id"],
-                    "seq": 0, "error": {"code": code, "message": "fake", "status": status}}),
+                    "seq": seq, "error": {"code": code, "message": "fake", "status": status}}),
                 Answer::Hang => continue,
                 Answer::DropConn => return,
             };
@@ -2402,7 +2915,10 @@ mod tests {
                 record(shared, index, "data.hello", json!({"index": index}));
                 ws.send(Message::binary(welcome(1))).unwrap();
                 let mut opening = b"GHOSTSNP\x01\x00\x00\x00snapshot bytes".to_vec();
-                opening.extend(resize_apc(80, 24));
+                // The attach owns the block it reads (a read-only one never
+                // looks at the owner), unless the test says otherwise.
+                let owner = lock(shared).opening_owner.unwrap_or(ME);
+                opening.extend(owned_resize_apc(80, 24, owner));
                 send(&mut ws, &opening);
             }
             0x02 => {
@@ -2470,11 +2986,21 @@ mod tests {
     }
 
     /// The fake's default answers for session S.
-    fn standard(_shared: &Shared, method: &str, payload: &Value) -> Answer {
+    fn standard(shared: &Shared, method: &str, payload: &Value) -> Answer {
         match method {
-            "session.attach" => Answer::Ok(json!({"client_id": "client:c", "view": view_json()})),
+            "session.attach" if lock(shared).anonymous => Answer::Ok(json!({"view": view_json()})),
+            "session.attach" => Answer::Ok(json!({"client_id": ME, "view": view_json()})),
             "session.view" => Answer::Ok(view_json()),
-            "session.own_block" | "session.disown_block" => Answer::Ok(json!({"blocks": []})),
+            "session.own_block" => {
+                let blocks: Vec<Value> = payload["block_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|b| json!({"block_id": b, "owner": ME}))
+                    .collect();
+                Answer::Ok(json!({ "blocks": blocks }))
+            }
+            "session.disown_block" => Answer::Ok(json!({"blocks": []})),
             "data.connect" => Answer::Ok(json!({"ticket": TICKET, "expires_in_ms": 60000})),
             "com.superlogical.terminal.format" => {
                 let content = format!("SEED<{}>", block_of(payload));
@@ -2495,10 +3021,13 @@ mod tests {
         }
     }
 
+    /// Short deadlines, and re-seeds as soon as they are due: the tests of
+    /// the re-seed interval set their own.
     fn tuning() -> Tuning {
         Tuning {
             call_timeout: Duration::from_secs(2),
             live_timeout: Duration::from_secs(2),
+            reseed_interval: Duration::ZERO,
             ..Tuning::default()
         }
     }
@@ -2524,6 +3053,95 @@ mod tests {
             tuning,
         })
         .expect("open_attach")
+    }
+
+    /// [`open`] with no hint, also handing back the shared state.
+    fn open_core(
+        fake: &Fake,
+        regs: &Regs,
+        read_only: bool,
+    ) -> (Arc<Core>, Box<dyn MuxSender>, Box<dyn MuxReceiver>) {
+        open_core_tuned(fake, regs, read_only, tuning())
+    }
+
+    /// [`open_core`] with `tuning`.
+    fn open_core_tuned(
+        fake: &Fake,
+        regs: &Regs,
+        read_only: bool,
+        tuning: Tuning,
+    ) -> (Arc<Core>, Box<dyn MuxSender>, Box<dyn MuxReceiver>) {
+        let resume = ResumeTarget::default();
+        let (core, handle) = open_attach_core(AttachParams {
+            socket: &fake.path,
+            bare: BARE,
+            session_id: S.to_owned(),
+            rows: 30,
+            cols: 100,
+            read_only,
+            resume: &resume,
+            blocks: Arc::clone(&regs.blocks),
+            windows: Arc::clone(&regs.windows),
+            agents: Arc::clone(&regs.agents),
+            tuning,
+        })
+        .expect("open_attach");
+        let (sender, receiver) = handle.split();
+        (core, sender, receiver)
+    }
+
+    fn owner_now(core: &Core) -> Owner {
+        lock(&core.view).owner
+    }
+
+    /// Whether the attach's owner state becomes `want` within `within`.
+    fn wait_owner(core: &Core, want: Owner, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while Instant::now() < end {
+            if owner_now(core) == want {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        owner_now(core) == want
+    }
+
+    /// Bytes of control events the attach has not taken yet.
+    fn queued_events(core: &Core) -> usize {
+        core.events
+            .as_ref()
+            .map_or(0, |events| lock(events).queued_bytes())
+    }
+
+    /// A read-write attach on a1 that owns it, its receiver pumping.
+    fn owned_attach(fake: &Fake, regs: &Regs) -> (Arc<Core>, Box<dyn MuxSender>, Pump) {
+        owned_attach_tuned(fake, regs, tuning())
+    }
+
+    /// [`owned_attach`] with `tuning`.
+    fn owned_attach_tuned(
+        fake: &Fake,
+        regs: &Regs,
+        tuning: Tuning,
+    ) -> (Arc<Core>, Box<dyn MuxSender>, Pump) {
+        let (core, sender, receiver) = open_core_tuned(fake, regs, false, tuning);
+        let pump = pump(receiver);
+        pump.first_render();
+        assert!(
+            wait_owner(&core, Owner::Ours, T),
+            "the attach owns its block"
+        );
+        assert_eq!(core.client_id.as_deref(), Some(ME));
+        (core, sender, pump)
+    }
+
+    /// The methods called on control connection 0 since call `from`.
+    fn methods_since(fake: &Fake, from: usize) -> Vec<String> {
+        fake.calls()[from..]
+            .iter()
+            .filter(|c| c.conn == 0 && !c.method.starts_with("data."))
+            .map(|c| c.method.clone())
+            .collect()
     }
 
     /// The receiver on a thread of its own, its messages (but `Other`) on a
@@ -2928,6 +3546,679 @@ mod tests {
             );
         }
         drop(sender);
+    }
+
+    // ─── Ownership ───────────────────────────────────────────────────────
+
+    const WRITE: &str = "com.superlogical.terminal.write";
+    const RESIZE: &str = "com.superlogical.terminal.resize";
+    const OWN: &str = "session.own_block";
+
+    #[test]
+    fn input_wheel_and_resize_while_the_block_is_ours_take_nothing_more() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, mut sender, _pump) = owned_attach(&fake, &regs);
+        sender.send_input_chars("a").unwrap();
+        sender.send_mouse(MuxMouseKind::WheelUp, 1, 1).unwrap();
+        sender.send_resize(20, 50).unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        assert!(
+            fake.wait_call(T, |c| c.method == RESIZE
+                && c.payload["args"]["columns"] == 50)
+                .is_some()
+        );
+        assert_eq!(fake.count(OWN), 1, "only the attach's own take");
+    }
+
+    #[test]
+    fn an_owner_event_for_another_client_makes_the_next_input_take_first() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, _pump) = owned_attach(&fake, &regs);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        let before = fake.calls().len();
+        sender.send_input_chars("x").unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        assert_eq!(methods_since(&fake, before), [OWN, WRITE]);
+        let take = fake.calls().into_iter().rfind(|c| c.method == OWN).unwrap();
+        assert_eq!(take.payload, take_payload(S, "block:a1"));
+        // The take's result names this client: no second take.
+        assert_eq!(owner_now(&core), Owner::Ours);
+        sender.send_input_chars("y").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.method == WRITE && c.payload["args"]["data"] == "y")
+                .is_some()
+        );
+        assert_eq!(fake.count(OWN), 2);
+
+        // A block left with no owner is not ours either.
+        let nobody = json!({"type": "session_event", "payload": {"session_id": S, "event": {
+            "type": "block_owner_changed",
+            "payload": {"block_id": "block:a1", "previous": ME, "reason": "disown"}}}});
+        push_event(&fake.shared, 0, nobody);
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        sender.send_input_chars("z").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.method == WRITE && c.payload["args"]["data"] == "z")
+                .is_some()
+        );
+        assert_eq!(fake.count(OWN), 3);
+    }
+
+    #[test]
+    fn a_stream_resize_owned_by_another_client_makes_the_next_input_take_first() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, pump) = owned_attach(&fake, &regs);
+        let mut bytes = owned_resize_apc(120, 40, DESK);
+        bytes.extend_from_slice(b"MARK");
+        push_data(&fake.shared, None, &bytes);
+        assert!(pump.renders_until(T, |all| contains(all, b"MARK")).2);
+        assert_eq!(owner_now(&core), Owner::Elsewhere);
+        let before = fake.calls().len();
+        sender.send_input_chars("x").unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        assert_eq!(methods_since(&fake, before), [OWN, WRITE]);
+        sender.send_input_chars("y").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.method == WRITE && c.payload["args"]["data"] == "y")
+                .is_some()
+        );
+        assert_eq!(fake.count(OWN), 2);
+    }
+
+    #[test]
+    fn a_wheel_takes_the_block_back_even_with_mouse_reporting_off() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, _pump) = owned_attach(&fake, &regs);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        sender.send_mouse(MuxMouseKind::WheelUp, 3, 4).unwrap();
+        let end = Instant::now() + T;
+        while fake.count(OWN) < 2 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fake.count(OWN), 2, "the wheel took the block");
+        assert!(wait_owner(&core, Owner::Ours, T));
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(fake.count(WRITE), 0, "the wheel itself was dropped");
+    }
+
+    #[test]
+    fn a_client_resize_takes_the_block_back_before_resizing() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, _pump) = owned_attach(&fake, &regs);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        let before = fake.calls().len();
+        sender.send_resize(20, 50).unwrap();
+        let resize = fake
+            .wait_call(T, |c| {
+                c.method == RESIZE && c.payload["args"] == json!({"columns": 50, "rows": 20})
+            })
+            .is_some();
+        assert!(resize);
+        assert_eq!(methods_since(&fake, before), [OWN, RESIZE]);
+    }
+
+    #[test]
+    fn an_owner_event_for_another_block_changes_nothing() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, _pump) = owned_attach(&fake, &regs);
+        push_event(&fake.shared, 0, owner_event("block:a2", DESK));
+        // The event went out before this call's reply, so it is queued once
+        // the reply is in; the receiver then drains it.
+        sender.query_layout_result().unwrap().unwrap();
+        let end = Instant::now() + T;
+        while queued_events(&core) > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(queued_events(&core), 0);
+        assert_eq!(owner_now(&core), Owner::Ours);
+        sender.send_input_chars("x").unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        assert_eq!(fake.count(OWN), 1);
+    }
+
+    #[test]
+    fn a_read_only_attach_never_takes_whoever_owns_the_block() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, mut sender, receiver) = open_core(&fake, &regs, true);
+        assert!(core.events.is_none(), "a read-only connection drops events");
+        let pump = pump(receiver);
+        pump.first_render();
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        let mut bytes = owned_resize_apc(120, 40, DESK);
+        bytes.extend_from_slice(b"MARK");
+        push_data(&fake.shared, None, &bytes);
+        assert!(pump.renders_until(T, |all| contains(all, b"MARK")).2);
+        sender.send_input_chars("echo nope\n").unwrap();
+        sender.send_input_bytes(b"x".to_vec()).unwrap();
+        sender.send_mouse(MuxMouseKind::WheelUp, 1, 1).unwrap();
+        sender.send_resize(20, 50).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        for m in [OWN, WRITE, RESIZE] {
+            assert_eq!(fake.count(m), 0, "read-only attach called {m}");
+        }
+    }
+
+    #[test]
+    fn unrelated_events_at_an_idle_attach_are_drained() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (core, _sender, _pump) = owned_attach(&fake, &regs);
+        let unrelated = (0..500).map(|n| {
+            json!({"type": "session_event", "payload": {"session_id": S, "event": {
+                "type": "session_view_changed", "payload": {"revision": n}}}})
+        });
+        push_events(&fake.shared, 0, unrelated);
+        // An owner event behind them is seen promptly: they were taken.
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, Duration::from_secs(1)));
+        let end = Instant::now() + T;
+        while queued_events(&core) > 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(queued_events(&core), 0, "nothing is left queued");
+        assert_eq!(fake.count(OWN), 1, "no input, no take");
+    }
+
+    #[test]
+    fn an_attach_never_polled_survives_unrelated_events_and_sees_an_owner_change() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        // The receiver is never polled (a backgrounded client): only this
+        // test drains the queue.
+        let (core, _sender, _receiver) = open_core(&fake, &regs, false);
+        assert_eq!(owner_now(&core), Owner::Ours);
+        let unrelated = (0..20_000).map(|n| {
+            json!({"type": "session_event", "payload": {"session_id": S, "event": {
+                "type": "session_view_changed", "payload": {"revision": n}}}})
+        });
+        push_events(&fake.shared, 0, unrelated);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        // Only the owner event is queued, once the reader has read them all.
+        let end = Instant::now() + T;
+        while queued_events(&core) == 0 && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(queued_events(&core) > 0, "the owner event never arrived");
+        assert!(
+            core.control_alive(),
+            "the event flood closed the connection"
+        );
+        assert_eq!(owner_now(&core), Owner::Ours, "nothing drained yet");
+        core.drain_events();
+        assert_eq!(owner_now(&core), Owner::Elsewhere);
+        assert_eq!(queued_events(&core), 0);
+    }
+
+    #[test]
+    fn a_failed_take_backs_off_before_the_next_take() {
+        const BACKOFF: Duration = Duration::from_millis(500);
+        // The attach's own take answers; the first reclaim is refused.
+        let fake = Fake::start(|shared, method, payload| {
+            let takes = lock(shared)
+                .calls
+                .iter()
+                .filter(|c| c.method == OWN)
+                .count();
+            if method == OWN && takes == 2 {
+                return Answer::Fail("conflict", 409);
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let tuning = Tuning {
+            take_backoff: BACKOFF,
+            ..tuning()
+        };
+        let (core, mut sender, _pump) = owned_attach_tuned(&fake, &regs, tuning);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        let written = |text: char| {
+            move |c: &Call| {
+                c.method == WRITE
+                    && c.payload["args"]["data"]
+                        .as_str()
+                        .is_some_and(|d| d.contains(text))
+            }
+        };
+        let sent_a = Instant::now();
+        sender.send_input_chars("a").unwrap();
+        assert!(fake.wait_call(T, written('a')).is_some());
+        assert_eq!(fake.count(OWN), 2, "the reclaim took first, and failed");
+        // Inside the back-off: written without a take.
+        let before = fake.calls().len();
+        sender.send_input_chars("b").unwrap();
+        sender.send_input_chars("c").unwrap();
+        assert!(
+            sent_a.elapsed() < BACKOFF,
+            "the inputs came after the back-off: {:?}",
+            sent_a.elapsed()
+        );
+        assert!(fake.wait_call(T, written('c')).is_some());
+        assert!(methods_since(&fake, before).iter().all(|m| m == WRITE));
+        assert_eq!(fake.count(OWN), 2, "no take inside the back-off");
+        assert_eq!(owner_now(&core), Owner::Elsewhere);
+        // After it, the next input takes again.
+        thread::sleep(BACKOFF);
+        let before = fake.calls().len();
+        sender.send_input_chars("d").unwrap();
+        assert!(fake.wait_call(T, written('d')).is_some());
+        assert_eq!(methods_since(&fake, before), [OWN, WRITE]);
+        assert!(wait_owner(&core, Owner::Ours, T));
+    }
+
+    #[test]
+    fn a_take_naming_this_client_counts_whatever_its_seq() {
+        // Every take answers as of seq 0, older than the owner event.
+        let fake = Fake::start(
+            |shared, method, payload| match standard(shared, method, payload) {
+                Answer::Ok(p) if method == OWN => Answer::OkAt(p, 0),
+                other => other,
+            },
+        );
+        let regs = Regs::new();
+        let (core, mut sender, _pump) = owned_attach(&fake, &regs);
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        assert_eq!(lock(&core.view).owner_seq, 1);
+        let before = fake.calls().len();
+        sender.send_input_chars("x").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.method == WRITE && c.payload["args"]["data"] == "x")
+                .is_some()
+        );
+        assert_eq!(methods_since(&fake, before), [OWN, WRITE]);
+        assert!(wait_owner(&core, Owner::Ours, T));
+        sender.send_input_chars("y").unwrap();
+        assert!(
+            fake.wait_call(T, |c| c.method == WRITE && c.payload["args"]["data"] == "y")
+                .is_some()
+        );
+        assert_eq!(fake.count(OWN), 2, "the stale-seq result was ours: no take");
+        // A later event still overrides it.
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+    }
+
+    #[test]
+    fn an_attach_without_a_client_id_takes_only_at_attach_and_never_re_seeds() {
+        let fake = Fake::start(standard);
+        lock(&fake.shared).anonymous = true;
+        let regs = Regs::new();
+        let (core, mut sender, receiver) = open_core(&fake, &regs, false);
+        assert!(core.client_id.is_none());
+        assert!(
+            core.events.is_none(),
+            "an anonymous attach drops its events"
+        );
+        let pump = pump(receiver);
+        pump.first_render();
+        assert_eq!(fake.count(OWN), 1, "the attach's own take");
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        push_marked(&fake, &pump, &owned_resize_apc(100, 30, ME), b"BACK");
+        sender.send_input_chars("x").unwrap();
+        sender.send_mouse(MuxMouseKind::WheelUp, 1, 1).unwrap();
+        sender.send_resize(20, 50).unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        assert!(
+            fake.wait_call(T, |c| c.method == RESIZE
+                && c.payload["args"]["columns"] == 50)
+                .is_some()
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(OWN), 1, "no reclaim");
+        assert_eq!(fake.count(FORMAT), 1, "no re-seed");
+        assert_eq!(fake.count(CONNECT), 1);
+    }
+
+    #[test]
+    fn a_dropped_wheel_is_ok_when_its_take_cannot_be_queued() {
+        let fake = Fake::start(|shared, method, payload| match method {
+            WRITE => Answer::Hang,
+            _ => standard(shared, method, payload),
+        });
+        let regs = Regs::new();
+        let tuning = Tuning {
+            input_wait: Duration::from_millis(200),
+            outbox_cap: 64,
+            call_timeout: Duration::from_secs(3),
+            ..tuning()
+        };
+        let (core, mut sender, _pump) = owned_attach_tuned(&fake, &regs, tuning);
+        // The worker hangs on the first write; the second fills the outbox.
+        sender.send_input_chars(&"a".repeat(60)).unwrap();
+        assert!(fake.wait_call(T, |c| c.method == WRITE).is_some());
+        sender.send_input_chars(&"b".repeat(60)).unwrap();
+        push_event(&fake.shared, 0, owner_event("block:a1", DESK));
+        assert!(wait_owner(&core, Owner::Elsewhere, T));
+        assert!(!core.modes.mouse_any());
+        let wheel = sender.send_mouse(MuxMouseKind::WheelUp, 1, 1);
+        assert!(wheel.is_ok(), "{wheel:?}");
+        // The take could not be queued, as input then reports.
+        assert!(sender.send_input_chars("c").is_err());
+        assert_eq!(fake.count(OWN), 1);
+    }
+
+    // ─── Re-seed on return ───────────────────────────────────────────────
+
+    const FORMAT: &str = "com.superlogical.terminal.format";
+    const CONNECT: &str = "data.connect";
+
+    /// Push `bytes` on the latest data connection, then wait until the
+    /// client got `mark` behind them.
+    fn push_marked(fake: &Fake, pump: &Pump, bytes: &[u8], mark: &[u8]) -> Vec<Vec<u8>> {
+        let mut all = bytes.to_vec();
+        all.extend_from_slice(mark);
+        push_data(&fake.shared, None, &all);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, mark));
+        assert!(found, "{mark:?} never arrived: {chunks:?}");
+        assert!(exits.is_empty(), "{exits:?}");
+        chunks
+    }
+
+    /// Wait up to `within` for `method` to have been called `n` times.
+    fn wait_count(fake: &Fake, method: &str, n: usize, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while fake.count(method) < n && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        fake.count(method) >= n
+    }
+
+    #[test]
+    fn the_terminal_back_at_our_size_after_a_foreign_one_re_seeds_without_an_exit() {
+        // The re-seed's `format` reply comes after output it already holds.
+        let fake = Fake::start(|shared, method, payload| {
+            let formats = lock(shared)
+                .calls
+                .iter()
+                .filter(|c| c.method == FORMAT)
+                .count();
+            if method == FORMAT && formats == 2 {
+                push_data(shared, None, b"PRE-REPLY");
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (core, _sender, pump) = owned_attach(&fake, &regs);
+        // The desktop owns the block at 120x40: output is formatted for it.
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        assert_eq!(
+            fake.count(FORMAT),
+            1,
+            "a foreign size alone re-seeds nothing"
+        );
+        let before = fake.calls().len();
+        // Back to this client at its own size; the program's redraw follows.
+        let mut back = owned_resize_apc(100, 30, ME);
+        back.extend_from_slice(b"REDRAW-OLD");
+        push_data(&fake.shared, None, &back);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found, "no re-seed: {chunks:?}");
+        assert!(exits.is_empty(), "{exits:?}");
+        let reseed = chunks
+            .iter()
+            .position(|c| contains(c, b"SEED<block:a1>"))
+            .unwrap();
+        assert!(chunks[reseed].starts_with(SEED_RESET), "{chunks:?}");
+        assert_eq!(fake.count(CONNECT), 2);
+        assert_eq!(fake.count(FORMAT), 2);
+        assert_eq!(fake.count(OWN), 1, "the re-seed takes nothing");
+        // The size is the new stream's (the fake opens every stream at 80x24).
+        assert_eq!(lock(&core.view).size, Some((80, 24)));
+        let after: Vec<Call> = fake.calls()[before..].to_vec();
+        let names: Vec<String> = after.iter().map(|c| c.method.clone()).collect();
+        let closed = position(&names, "data.close");
+        let connect = position(&names, CONNECT);
+        assert!(closed < connect, "{names:?}");
+        assert_eq!(after[closed].payload, json!({"index": 0, "code": 1000}));
+        // Output after the re-seed reaches the client once; what the old
+        // stream and the new one held before the reply is in the seed.
+        push_data(&fake.shared, None, b"AFTER");
+        let (more, exits, found) = pump.renders_until(T, |all| contains(all, b"AFTER"));
+        assert!(found && exits.is_empty());
+        let all: Vec<Vec<u8>> = chunks.into_iter().chain(more).collect();
+        for dup in [&b"PRE-REPLY"[..], b"REDRAW-OLD"] {
+            assert!(!all.iter().any(|c| contains(c, dup)), "{dup:?} forwarded");
+        }
+        assert_eq!(all.iter().filter(|c| contains(c, b"AFTER")).count(), 1);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 2, "one re-seed");
+    }
+
+    #[test]
+    fn a_resize_while_the_block_stayed_ours_re_seeds_nothing() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, mut sender, pump) = owned_attach(&fake, &regs);
+        let chunks = push_marked(&fake, &pump, &owned_resize_apc(60, 14, ME), b"MARK");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(CONNECT), 1);
+        assert!(!chunks.iter().any(|c| contains(c, SEED_RESET)));
+        // The layout still follows the size.
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let tab = snap.tabs.iter().find(|t| t.active).unwrap();
+        let a1 = tab
+            .panes
+            .iter()
+            .find(|p| p.id == regs.pane("block:a1"))
+            .unwrap();
+        assert_eq!((a1.cols, a1.rows), (30, 14));
+    }
+
+    #[test]
+    fn a_foreign_size_re_seeds_nothing_while_another_client_owns_the_block() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, pump) = owned_attach(&fake, &regs);
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"ONE");
+        // No owner at all is foreign too.
+        push_marked(&fake, &pump, &resize_apc(110, 35), b"TWO");
+        push_marked(&fake, &pump, &owned_resize_apc(90, 30, DESK), b"THREE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(CONNECT), 1);
+    }
+
+    #[test]
+    fn a_read_only_attach_never_re_seeds_on_a_resize() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, receiver) = open_core(&fake, &regs, true);
+        let pump = pump(receiver);
+        pump.first_render();
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"ONE");
+        push_marked(&fake, &pump, &owned_resize_apc(100, 30, ME), b"TWO");
+        push_marked(&fake, &pump, &resize_apc(100, 30), b"THREE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(OWN), 0);
+    }
+
+    #[test]
+    fn owner_flips_read_together_re_seed_at_most_once_for_the_final_owner() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, pump) = owned_attach(&fake, &regs);
+        // Ending foreign: nothing.
+        let mut flips = owned_resize_apc(120, 40, DESK);
+        flips.extend(owned_resize_apc(100, 30, ME));
+        flips.extend(owned_resize_apc(120, 40, DESK));
+        push_marked(&fake, &pump, &flips, b"ONE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        // Ending ours, after two returns: one re-seed.
+        let mut flips = owned_resize_apc(100, 30, ME);
+        flips.extend(owned_resize_apc(120, 40, DESK));
+        flips.extend(owned_resize_apc(100, 30, ME));
+        push_data(&fake.shared, None, &flips);
+        assert!(wait_count(&fake, FORMAT, 2, T));
+        let (chunks, exits, found) = pump.renders_until(T, |all| {
+            all.windows(SEED_RESET.len())
+                .rposition(|w| w == SEED_RESET)
+                .is_some_and(|s| contains(&all[s..], b"SEED<block:a1>"))
+        });
+        assert!(found && exits.is_empty(), "{chunks:?} {exits:?}");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fake.count(FORMAT), 2, "one re-seed for all the flips");
+        assert_eq!(fake.count(CONNECT), 2);
+        assert_eq!(fake.count(OWN), 1);
+    }
+
+    #[test]
+    fn a_failed_re_seed_ends_as_a_failed_reopen_does() {
+        let fake = Fake::start(|shared, method, payload| {
+            if method == CONNECT
+                && lock(shared)
+                    .calls
+                    .iter()
+                    .filter(|c| c.method == CONNECT)
+                    .count()
+                    > 1
+            {
+                return Answer::Fail("internal", 500);
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (_core, _sender, mut pump) = owned_attach(&fake, &regs);
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        push_data(&fake.shared, None, &owned_resize_apc(100, 30, ME));
+        // The block is still there: the stream ends, without an exit.
+        assert!(pump.ended_within(T));
+        assert!(
+            fake.count("session.list_blocks") >= 1,
+            "the reopen's probe ran"
+        );
+        assert!(pump.next_event(Duration::from_millis(10)).is_none());
+    }
+
+    /// Five foreign/ours resize pairs, each read on its own (output between
+    /// them), then `last` if any; waits until the client got every mark.
+    fn flap(fake: &Fake, pump: &Pump, last: Option<&[u8]>) {
+        for n in 0..5 {
+            let mut pair = owned_resize_apc(120, 40, DESK);
+            pair.extend(owned_resize_apc(100, 30, ME));
+            push_marked(fake, pump, &pair, format!("FLIP{n}").as_bytes());
+        }
+        if let Some(last) = last {
+            push_marked(fake, pump, last, b"LAST");
+        }
+    }
+
+    #[test]
+    fn owners_flapping_within_the_interval_re_seed_once_after_it() {
+        const INTERVAL: Duration = Duration::from_millis(600);
+        let tuned = Tuning {
+            reseed_interval: INTERVAL,
+            ..tuning()
+        };
+
+        // Ending ours: one re-seed, once the interval since the attach's
+        // seed has passed; output is forwarded until then.
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let opened = Instant::now();
+        let (_core, _sender, pump) = owned_attach_tuned(&fake, &regs, tuned);
+        flap(&fake, &pump, None);
+        assert!(
+            opened.elapsed() < INTERVAL,
+            "the flips took longer than the interval: {:?}",
+            opened.elapsed()
+        );
+        assert_eq!(fake.count(FORMAT), 1, "no re-seed before the interval");
+        assert_eq!(fake.count(CONNECT), 1);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty(), "{chunks:?} {exits:?}");
+        // It came no sooner than the interval after the attach's seed.
+        assert!(opened.elapsed() >= INTERVAL, "{:?}", opened.elapsed());
+        thread::sleep(INTERVAL + Duration::from_millis(300));
+        assert_eq!(fake.count(FORMAT), 2, "exactly one re-seed");
+        assert_eq!(fake.count(CONNECT), 2);
+        assert_eq!(fake.count(OWN), 1);
+
+        // Ending foreign: the deferred re-seed finds the block foreign
+        // again, and nothing runs.
+        let fake = Fake::start(standard);
+        let opened = Instant::now();
+        let (_core, _sender, pump) = owned_attach_tuned(&fake, &regs, tuned);
+        flap(&fake, &pump, Some(&owned_resize_apc(120, 40, DESK)));
+        assert!(opened.elapsed() < INTERVAL, "{:?}", opened.elapsed());
+        thread::sleep(INTERVAL + Duration::from_millis(400));
+        assert_eq!(fake.count(FORMAT), 1, "no re-seed for a foreign block");
+        assert_eq!(fake.count(CONNECT), 1);
+    }
+
+    #[test]
+    fn a_single_return_long_after_the_last_seed_re_seeds_promptly() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let tuned = Tuning {
+            reseed_interval: RESEED_INTERVAL,
+            ..tuning()
+        };
+        let (_core, _sender, pump) = owned_attach_tuned(&fake, &regs, tuned);
+        thread::sleep(RESEED_INTERVAL + Duration::from_millis(100));
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        let returned = Instant::now();
+        let mut back = owned_resize_apc(100, 30, ME);
+        back.extend_from_slice(b"REDRAW-OLD");
+        push_data(&fake.shared, None, &back);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty(), "{chunks:?} {exits:?}");
+        assert!(
+            returned.elapsed() < RESEED_INTERVAL / 2,
+            "the re-seed was held back: {:?}",
+            returned.elapsed()
+        );
+        assert!(!chunks.iter().any(|c| contains(c, b"REDRAW-OLD")));
+        assert_eq!(fake.count(FORMAT), 2);
+    }
+
+    #[test]
+    fn a_reopen_seeded_under_another_client_re_seeds_once_the_block_returns() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, pump) = owned_attach(&fake, &regs);
+        // The 1013 reopen's stream opens while the desktop owns the block.
+        lock(&fake.shared).opening_owner = Some(DESK);
+        close_data(&fake.shared, 1013, "data reconnect required");
+        let (_, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty(), "{exits:?}");
+        assert_eq!(fake.count(FORMAT), 2);
+        lock(&fake.shared).opening_owner = None;
+        // Back at this client: the reopen's seed was sized for the desktop.
+        let mut back = owned_resize_apc(100, 30, ME);
+        back.extend_from_slice(b"X");
+        push_data(&fake.shared, None, &back);
+        assert!(
+            wait_count(&fake, FORMAT, 3, T),
+            "no re-seed after the return"
+        );
+        let (_, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty(), "{exits:?}");
+
+        // A reopen seeded under this client: a later own resize re-seeds
+        // nothing.
+        close_data(&fake.shared, 1013, "data reconnect required");
+        assert!(wait_count(&fake, FORMAT, 4, T));
+        let (_, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found && exits.is_empty(), "{exits:?}");
+        push_marked(&fake, &pump, &owned_resize_apc(100, 30, ME), b"MARK");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 4);
+        assert_eq!(fake.count(OWN), 1, "neither reopen nor re-seed takes");
     }
 
     #[test]
@@ -3755,5 +5046,196 @@ mod tests {
             "the seam is wider than the snapshot-instant race"
         );
         println!("(h) ok");
+    }
+
+    /// Run against a live Rex server on devbox:
+    /// `MUXRD_REX_SOCKET=/path/to/server.sock cargo test -p muxrd live_reclaim_smoke -- --ignored --nocapture`
+    ///
+    /// A second client of the session (the probe, standing in for Rex
+    /// desktop) takes the block at its own size; input, then a wheel, through
+    /// the relay take it back at the relay's size. Touches only the session it
+    /// creates (label `muxr-reclaim-smoke`) and destroys it at the end, also
+    /// when an assertion fails.
+    #[test]
+    #[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
+    fn live_reclaim_smoke() {
+        use super::super::backend::{REX_ID_PREFIX, RexBackend};
+        use super::super::paths::RexSocket;
+        use crate::multiplexer::MuxBackend;
+
+        let socket = RexSocket::resolve_checked()
+            .expect("MUXRD_REX_SOCKET must name a rex socket that passes the ownership check");
+        let backend = RexBackend::connect(socket.path.clone()).expect("connect");
+        let created = backend.create_session("muxr-reclaim-smoke", None).unwrap();
+        assert!(created.ok, "{created:?}");
+        let bare = created
+            .info
+            .as_deref()
+            .and_then(|i| i.strip_prefix(REX_ID_PREFIX))
+            .unwrap()
+            .to_owned();
+        let _guard = KillOnDrop {
+            backend: &backend,
+            bare: bare.clone(),
+        };
+        let probe = Probe {
+            client: ControlClient::connect(&socket.path, T).unwrap(),
+            session: format!("session:{bare}"),
+        };
+        let attached: AttachResult = decode(
+            probe.call(method::SESSION_ATTACH, api::session_payload(&probe.session)),
+            "attach",
+        )
+        .unwrap();
+        let desk = attached.client_id.expect("the probe's client id");
+        let block = probe.blocks()[0].clone();
+
+        // The relay attaches read-write at 40x20 and owns the block.
+        let (mut rw, rw_rx) = backend.open_attach(&bare, 20, 40, false).unwrap().split();
+        let mut rw_pump = pump(rw_rx);
+        assert!(rw_pump.first_render().starts_with(SEED_RESET));
+        probe.wait_size(&block, (40, 20));
+        let relay = probe.owner(&block).expect("the relay owns the block");
+        assert_ne!(relay, desk);
+        println!("session {bare}: block {block}, relay {relay}, desktop {desk}");
+
+        let desktop_takes = || {
+            probe.block_call(
+                method::TERMINAL_RESIZE,
+                &block,
+                json!({"columns": 120, "rows": 40}),
+            );
+            probe.call(
+                method::SESSION_OWN_BLOCK,
+                take_payload(&probe.session, &block),
+            );
+            probe.wait_size(&block, (120, 40));
+            assert_eq!(probe.owner(&block).as_deref(), Some(desk.as_str()));
+            // Let the relay hear of it: the owner event and the stream resize.
+            thread::sleep(Duration::from_millis(300));
+        };
+        let wait_reclaimed = |what: &str| {
+            let started = Instant::now();
+            let end = started + Duration::from_secs(5);
+            while probe.owner(&block).as_deref() != Some(relay.as_str()) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(
+                probe.owner(&block).as_deref(),
+                Some(relay.as_str()),
+                "{what} did not take the block back"
+            );
+            probe.wait_size(&block, (40, 20));
+            println!("{what}: block back at 40x20 in {:?}", started.elapsed());
+        };
+
+        // (a) The desktop takes the block; input through the relay takes it
+        // back, and the input still runs.
+        desktop_takes();
+        println!("(a) desktop owns the block at 120x40");
+        rw.send_input_chars("echo reclaimed-$((6*7))\n").unwrap();
+        wait_reclaimed("(a) input");
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| contains(all, b"reclaimed-42"));
+        assert!(
+            found && exits.is_empty(),
+            "exits {exits:?}, output {:?}",
+            String::from_utf8_lossy(&chunks.concat())
+        );
+        println!("(a) ok");
+
+        // (b) Again; a wheel takes it back (the shell has mouse reporting
+        // off, so the wheel itself is dropped).
+        desktop_takes();
+        println!("(b) desktop owns the block at 120x40");
+        rw.send_mouse(MuxMouseKind::WheelUp, 0, 0).unwrap();
+        wait_reclaimed("(b) wheel");
+        println!("(b) ok");
+
+        // Whatever (a) and (b) delivered, re-seeds included, is behind us.
+        seed_of(&rw_pump);
+        // The last seed in `all` and everything after it.
+        let since_last_seed = |all: &[u8]| -> Option<usize> {
+            all.windows(SEED_RESET.len()).rposition(|w| w == SEED_RESET)
+        };
+
+        // (c) Output under the desktop's size is re-seeded at ours once the
+        // relay takes the block back.
+        rw.send_input_chars("echo marker-$((2+3))\n").unwrap();
+        let (_, exits, found) = rw_pump.renders_until(T, |all| contains(all, b"marker-5"));
+        assert!(found && exits.is_empty(), "exits {exits:?}");
+        desktop_takes();
+        println!("(c) desktop owns the block at 120x40");
+        probe.block_call(
+            method::TERMINAL_WRITE,
+            &block,
+            json!({"data": "echo wide-$(printf '%050d' 7)-end\n"}),
+        );
+        probe.wait_text(&block, "0007-end");
+        rw.send_input_chars("stty size\n").unwrap();
+        wait_reclaimed("(c) input");
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| {
+            since_last_seed(all)
+                .is_some_and(|s| contains(&all[s..], b"marker-5") && contains(&all[s..], b"20 40"))
+        });
+        let all = chunks.concat();
+        assert!(
+            found && exits.is_empty(),
+            "exits {exits:?}, output {:?}",
+            String::from_utf8_lossy(&all)
+        );
+        let s = since_last_seed(&all).unwrap();
+        println!(
+            "(c) ok: re-seeded after the reclaim ({} bytes from the reset), stty size 20 40",
+            all.len() - s
+        );
+
+        // (d) The desktop takes the block, then goes away without any input
+        // from the relay: the terminal returns to 40x20 and is re-seeded.
+        seed_of(&rw_pump);
+        let leaving = Probe {
+            client: ControlClient::connect(&socket.path, T).unwrap(),
+            session: probe.session.clone(),
+        };
+        let left: AttachResult = decode(
+            leaving.call(
+                method::SESSION_ATTACH,
+                api::session_payload(&leaving.session),
+            ),
+            "attach",
+        )
+        .unwrap();
+        let leaver = left.client_id.expect("the leaving desktop's client id");
+        leaving.block_call(
+            method::TERMINAL_RESIZE,
+            &block,
+            json!({"columns": 120, "rows": 40}),
+        );
+        leaving.call(
+            method::SESSION_OWN_BLOCK,
+            take_payload(&leaving.session, &block),
+        );
+        probe.wait_size(&block, (120, 40));
+        assert_eq!(probe.owner(&block).as_deref(), Some(leaver.as_str()));
+        thread::sleep(Duration::from_millis(300));
+        seed_of(&rw_pump);
+        println!("(d) a second desktop owns the block at 120x40; dropping it");
+        let dropped = Instant::now();
+        drop(leaving);
+        probe.wait_size(&block, (40, 20));
+        println!(
+            "(d) back at 40x20 in {:?}, owner {:?}",
+            dropped.elapsed(),
+            probe.owner(&block)
+        );
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| since_last_seed(all).is_some());
+        assert!(
+            found && exits.is_empty(),
+            "no re-seed after the desktop left: exits {exits:?}, {} chunks",
+            chunks.len()
+        );
+        println!("(d) ok: re-seeded after the desktop left");
+
+        rw.send_client_exited().unwrap();
+        assert!(rw_pump.ended_within(Duration::from_secs(2)));
     }
 }
