@@ -40,7 +40,8 @@
 //! ## Forwarding ([`RexReceiver`])
 //! Program output becomes `Render`. A `resize` message updates the attach's
 //! known size, which draws the layout and is a read-only attach's only size
-//! source. A `child_exited` ends the stream with the `pane-exited` exit once
+//! source; its owner may re-seed the block (see Ownership below).
+//! A `child_exited` ends the stream with the `pane-exited` exit once
 //! `process` confirms it; a close with status 4000 does too. Status 1001 (or
 //! a dropped socket) gets one `resume` with the exact byte count, then a fresh
 //! ticket; 1013 gets a fresh ticket and a fresh seed. A lost control
@@ -81,6 +82,24 @@
 //! client's last requested size. A failed take is logged (rate-limited) and
 //! the input still goes through. A read-only attach never takes, and its
 //! control connection drops events.
+//!
+//! Re-seed on return: while another client owns the block, program output is
+//! formatted for that client's size and the client's emulator (fixed at its
+//! own grid) fills with mis-wrapped lines. So a read-write attach notes when
+//! a stream `resize` names an owner other than its own client (another
+//! client, or none): the terminal took a foreign size since the last seed.
+//! When a later stream `resize` names its own client again, the size is
+//! updated as always and the same block is re-seeded through the 1013 path
+//! (the data connection closed with status 1000, a new ticket and stream with
+//! no further take, then [`SEED_RESET`] and the seed), which reaches the
+//! client as a fresh screen, never as an exit; if it fails, the attach ends
+//! as a failed 1013 reopen does. The re-seed waits for the first stream item
+//! that is not a `resize`, so several owner flips read together re-seed at
+//! most once, for the final owner; output read off the old connection in
+//! that moment is dropped, being in the new seed. Every seed (attach,
+//! re-point, reopen) clears the note. A `resize` while the block stayed ours
+//! (the client's own rotation or keyboard) re-seeds nothing, and a read-only
+//! attach never re-seeds on a resize.
 //!
 //! ## Focus and re-point
 //! `focus_pane` and `go_to_tab` check the id against the session; read-write
@@ -1367,6 +1386,12 @@ pub struct RexReceiver {
     pending: VecDeque<MuxServerMsg>,
     scanner: DecModeScanner,
     finished: bool,
+    /// The terminal took a size under another owner since the last seed
+    /// (read-write only; see the module docs).
+    foreign_size: bool,
+    /// The terminal is back under this attach after a foreign size: re-seed
+    /// at the first stream item that is not a `resize`.
+    reseed_due: bool,
 }
 
 impl RexReceiver {
@@ -1410,8 +1435,7 @@ impl RexReceiver {
             }
             StreamCmd::Adopt { stream, seed } => {
                 self.stream = Some(*stream);
-                self.scanner = DecModeScanner::default();
-                self.pending.extend(seed_messages(&seed));
+                self.seeded(&seed);
             }
             StreamCmd::Failed { why } => {
                 log::warn!(
@@ -1423,14 +1447,54 @@ impl RexReceiver {
         }
     }
 
+    /// A new stream's `seed` is queued for the client: the scanner starts
+    /// over and the foreign-size note is cleared.
+    fn seeded(&mut self, seed: &[u8]) {
+        self.scanner = DecModeScanner::default();
+        self.pending.extend(seed_messages(seed));
+        self.foreign_size = false;
+        self.reseed_due = false;
+    }
+
+    /// Note who a mid-stream `resize` names as the owner (read-write only;
+    /// see the module docs): another client or none marks a foreign size,
+    /// this attach's client after one makes a re-seed due.
+    fn note_resize_owner(&mut self, r: &StreamResize) {
+        if self.core.read_only {
+            return;
+        }
+        match self.core.owner_named(r.owner.as_deref()) {
+            Owner::Elsewhere => {
+                self.foreign_size = true;
+                self.reseed_due = false;
+            }
+            Owner::Ours if self.foreign_size => self.reseed_due = true,
+            Owner::Ours | Owner::Unknown => {}
+        }
+    }
+
+    /// Re-seed the current block after a foreign size: close its data
+    /// connection with status 1000, then reopen it without a take.
+    fn reseed(&mut self) -> Flow {
+        let Some(old) = self.stream.take() else {
+            return Flow::Continue;
+        };
+        log::debug!(
+            "rex attach [{}]: the terminal is back at this attach's size; re-seeding",
+            self.core.bare
+        );
+        let block = old.block;
+        old.conn.close();
+        self.reopen(block)
+    }
+
     /// Open the current block's stream afresh with a new ticket and seed.
     fn reopen(&mut self, block: String) -> Flow {
         drop(self.stream.take());
         match self.core.open_stream(&block, false) {
             Ok((stream, seed)) => {
                 self.stream = Some(stream);
-                self.scanner = DecModeScanner::default();
-                self.pending.extend(seed_messages(&seed));
+                self.seeded(&seed);
                 Flow::Continue
             }
             Err(e) => {
@@ -1516,6 +1580,16 @@ impl RexReceiver {
                 return Flow::Continue;
             }
         };
+        // A due re-seed waits out every `resize` read together, so the flips
+        // coalesce; output read off the old stream now is in the new seed.
+        if self.reseed_due
+            && matches!(
+                chunk,
+                Ok(Chunk::Bytes(_) | Chunk::Idle | Chunk::Message(RexStreamMsg::Theme(_)))
+            )
+        {
+            return self.reseed();
+        }
         match chunk {
             Ok(Chunk::Bytes(bytes)) => {
                 self.scanner.feed(&bytes, &self.core.modes);
@@ -1524,6 +1598,7 @@ impl RexReceiver {
             Ok(Chunk::Message(RexStreamMsg::Resize(r))) => {
                 if let Some(stream) = self.stream.as_ref() {
                     self.core.set_size(&stream.block, &r);
+                    self.note_resize_owner(&r);
                 }
                 Flow::Continue
             }
@@ -2003,6 +2078,8 @@ fn open_attach_core(p: AttachParams<'_>) -> Result<(Arc<Core>, DualHandle)> {
         pending: seed_messages(&seed).into(),
         scanner: DecModeScanner::default(),
         finished: false,
+        foreign_size: false,
+        reseed_due: false,
     };
     let handle = DualHandle {
         sender: Box::new(RexSender {
@@ -3479,6 +3556,201 @@ mod tests {
         assert_eq!(fake.count(OWN), 1, "no input, no take");
     }
 
+    // ─── Re-seed on return ───────────────────────────────────────────────
+
+    const FORMAT: &str = "com.superlogical.terminal.format";
+    const CONNECT: &str = "data.connect";
+
+    /// Push `bytes` on the latest data connection, then wait until the
+    /// client got `mark` behind them.
+    fn push_marked(fake: &Fake, pump: &Pump, bytes: &[u8], mark: &[u8]) -> Vec<Vec<u8>> {
+        let mut all = bytes.to_vec();
+        all.extend_from_slice(mark);
+        push_data(&fake.shared, None, &all);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, mark));
+        assert!(found, "{mark:?} never arrived: {chunks:?}");
+        assert!(exits.is_empty(), "{exits:?}");
+        chunks
+    }
+
+    /// Wait up to `within` for `method` to have been called `n` times.
+    fn wait_count(fake: &Fake, method: &str, n: usize, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        while fake.count(method) < n && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        fake.count(method) >= n
+    }
+
+    #[test]
+    fn the_terminal_back_at_our_size_after_a_foreign_one_re_seeds_without_an_exit() {
+        // The re-seed's `format` reply comes after output it already holds.
+        let fake = Fake::start(|shared, method, payload| {
+            let formats = lock(shared)
+                .calls
+                .iter()
+                .filter(|c| c.method == FORMAT)
+                .count();
+            if method == FORMAT && formats == 2 {
+                push_data(shared, None, b"PRE-REPLY");
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (core, _sender, pump) = owned_attach(&fake, &regs);
+        // The desktop owns the block at 120x40: output is formatted for it.
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        assert_eq!(
+            fake.count(FORMAT),
+            1,
+            "a foreign size alone re-seeds nothing"
+        );
+        let before = fake.calls().len();
+        // Back to this client at its own size; the program's redraw follows.
+        let mut back = owned_resize_apc(100, 30, ME);
+        back.extend_from_slice(b"REDRAW-OLD");
+        push_data(&fake.shared, None, &back);
+        let (chunks, exits, found) = pump.renders_until(T, |all| contains(all, b"SEED<block:a1>"));
+        assert!(found, "no re-seed: {chunks:?}");
+        assert!(exits.is_empty(), "{exits:?}");
+        let reseed = chunks
+            .iter()
+            .position(|c| contains(c, b"SEED<block:a1>"))
+            .unwrap();
+        assert!(chunks[reseed].starts_with(SEED_RESET), "{chunks:?}");
+        assert_eq!(fake.count(CONNECT), 2);
+        assert_eq!(fake.count(FORMAT), 2);
+        assert_eq!(fake.count(OWN), 1, "the re-seed takes nothing");
+        // The size is the new stream's (the fake opens every stream at 80x24).
+        assert_eq!(lock(&core.view).size, Some((80, 24)));
+        let after: Vec<Call> = fake.calls()[before..].to_vec();
+        let names: Vec<String> = after.iter().map(|c| c.method.clone()).collect();
+        let closed = position(&names, "data.close");
+        let connect = position(&names, CONNECT);
+        assert!(closed < connect, "{names:?}");
+        assert_eq!(after[closed].payload, json!({"index": 0, "code": 1000}));
+        // Output after the re-seed reaches the client once; what the old
+        // stream and the new one held before the reply is in the seed.
+        push_data(&fake.shared, None, b"AFTER");
+        let (more, exits, found) = pump.renders_until(T, |all| contains(all, b"AFTER"));
+        assert!(found && exits.is_empty());
+        let all: Vec<Vec<u8>> = chunks.into_iter().chain(more).collect();
+        for dup in [&b"PRE-REPLY"[..], b"REDRAW-OLD"] {
+            assert!(!all.iter().any(|c| contains(c, dup)), "{dup:?} forwarded");
+        }
+        assert_eq!(all.iter().filter(|c| contains(c, b"AFTER")).count(), 1);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 2, "one re-seed");
+    }
+
+    #[test]
+    fn a_resize_while_the_block_stayed_ours_re_seeds_nothing() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, mut sender, pump) = owned_attach(&fake, &regs);
+        let chunks = push_marked(&fake, &pump, &owned_resize_apc(60, 14, ME), b"MARK");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(CONNECT), 1);
+        assert!(!chunks.iter().any(|c| contains(c, SEED_RESET)));
+        // The layout still follows the size.
+        let snap = sender.query_layout_result().unwrap().unwrap();
+        let tab = snap.tabs.iter().find(|t| t.active).unwrap();
+        let a1 = tab
+            .panes
+            .iter()
+            .find(|p| p.id == regs.pane("block:a1"))
+            .unwrap();
+        assert_eq!((a1.cols, a1.rows), (30, 14));
+    }
+
+    #[test]
+    fn a_foreign_size_re_seeds_nothing_while_another_client_owns_the_block() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, pump) = owned_attach(&fake, &regs);
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"ONE");
+        // No owner at all is foreign too.
+        push_marked(&fake, &pump, &resize_apc(110, 35), b"TWO");
+        push_marked(&fake, &pump, &owned_resize_apc(90, 30, DESK), b"THREE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(CONNECT), 1);
+    }
+
+    #[test]
+    fn a_read_only_attach_never_re_seeds_on_a_resize() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, receiver) = open_core(&fake, &regs, true);
+        let pump = pump(receiver);
+        pump.first_render();
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"ONE");
+        push_marked(&fake, &pump, &owned_resize_apc(100, 30, ME), b"TWO");
+        push_marked(&fake, &pump, &resize_apc(100, 30), b"THREE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        assert_eq!(fake.count(OWN), 0);
+    }
+
+    #[test]
+    fn owner_flips_read_together_re_seed_at_most_once_for_the_final_owner() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        let (_core, _sender, pump) = owned_attach(&fake, &regs);
+        // Ending foreign: nothing.
+        let mut flips = owned_resize_apc(120, 40, DESK);
+        flips.extend(owned_resize_apc(100, 30, ME));
+        flips.extend(owned_resize_apc(120, 40, DESK));
+        push_marked(&fake, &pump, &flips, b"ONE");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(fake.count(FORMAT), 1);
+        // Ending ours, after two returns: one re-seed.
+        let mut flips = owned_resize_apc(100, 30, ME);
+        flips.extend(owned_resize_apc(120, 40, DESK));
+        flips.extend(owned_resize_apc(100, 30, ME));
+        push_data(&fake.shared, None, &flips);
+        assert!(wait_count(&fake, FORMAT, 2, T));
+        let (chunks, exits, found) = pump.renders_until(T, |all| {
+            all.windows(SEED_RESET.len())
+                .rposition(|w| w == SEED_RESET)
+                .is_some_and(|s| contains(&all[s..], b"SEED<block:a1>"))
+        });
+        assert!(found && exits.is_empty(), "{chunks:?} {exits:?}");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(fake.count(FORMAT), 2, "one re-seed for all the flips");
+        assert_eq!(fake.count(CONNECT), 2);
+        assert_eq!(fake.count(OWN), 1);
+    }
+
+    #[test]
+    fn a_failed_re_seed_ends_as_a_failed_reopen_does() {
+        let fake = Fake::start(|shared, method, payload| {
+            if method == CONNECT
+                && lock(shared)
+                    .calls
+                    .iter()
+                    .filter(|c| c.method == CONNECT)
+                    .count()
+                    > 1
+            {
+                return Answer::Fail("internal", 500);
+            }
+            standard(shared, method, payload)
+        });
+        let regs = Regs::new();
+        let (_core, _sender, mut pump) = owned_attach(&fake, &regs);
+        push_marked(&fake, &pump, &owned_resize_apc(120, 40, DESK), b"WIDE");
+        push_data(&fake.shared, None, &owned_resize_apc(100, 30, ME));
+        // The block is still there: the stream ends, without an exit.
+        assert!(pump.ended_within(T));
+        assert!(
+            fake.count("session.list_blocks") >= 1,
+            "the reopen's probe ran"
+        );
+        assert!(pump.next_event(Duration::from_millis(10)).is_none());
+    }
+
     #[test]
     fn a_block_close_4000_ends_with_pane_exited() {
         let fake = Fake::start(standard);
@@ -4408,6 +4680,90 @@ mod tests {
         rw.send_mouse(MuxMouseKind::WheelUp, 0, 0).unwrap();
         wait_reclaimed("(b) wheel");
         println!("(b) ok");
+
+        // Whatever (a) and (b) delivered, re-seeds included, is behind us.
+        seed_of(&rw_pump);
+        // The last seed in `all` and everything after it.
+        let since_last_seed = |all: &[u8]| -> Option<usize> {
+            all.windows(SEED_RESET.len()).rposition(|w| w == SEED_RESET)
+        };
+
+        // (c) Output under the desktop's size is re-seeded at ours once the
+        // relay takes the block back.
+        rw.send_input_chars("echo marker-$((2+3))\n").unwrap();
+        let (_, exits, found) = rw_pump.renders_until(T, |all| contains(all, b"marker-5"));
+        assert!(found && exits.is_empty(), "exits {exits:?}");
+        desktop_takes();
+        println!("(c) desktop owns the block at 120x40");
+        probe.block_call(
+            method::TERMINAL_WRITE,
+            &block,
+            json!({"data": "echo wide-$(printf '%050d' 7)-end\n"}),
+        );
+        probe.wait_text(&block, "0007-end");
+        rw.send_input_chars("stty size\n").unwrap();
+        wait_reclaimed("(c) input");
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| {
+            since_last_seed(all)
+                .is_some_and(|s| contains(&all[s..], b"marker-5") && contains(&all[s..], b"20 40"))
+        });
+        let all = chunks.concat();
+        assert!(
+            found && exits.is_empty(),
+            "exits {exits:?}, output {:?}",
+            String::from_utf8_lossy(&all)
+        );
+        let s = since_last_seed(&all).unwrap();
+        println!(
+            "(c) ok: re-seeded after the reclaim ({} bytes from the reset), stty size 20 40",
+            all.len() - s
+        );
+
+        // (d) The desktop takes the block, then goes away without any input
+        // from the relay: the terminal returns to 40x20 and is re-seeded.
+        seed_of(&rw_pump);
+        let leaving = Probe {
+            client: ControlClient::connect(&socket.path, T).unwrap(),
+            session: probe.session.clone(),
+        };
+        let left: AttachResult = decode(
+            leaving.call(
+                method::SESSION_ATTACH,
+                api::session_payload(&leaving.session),
+            ),
+            "attach",
+        )
+        .unwrap();
+        let leaver = left.client_id.expect("the leaving desktop's client id");
+        leaving.block_call(
+            method::TERMINAL_RESIZE,
+            &block,
+            json!({"columns": 120, "rows": 40}),
+        );
+        leaving.call(
+            method::SESSION_OWN_BLOCK,
+            take_payload(&leaving.session, &block),
+        );
+        probe.wait_size(&block, (120, 40));
+        assert_eq!(probe.owner(&block).as_deref(), Some(leaver.as_str()));
+        thread::sleep(Duration::from_millis(300));
+        seed_of(&rw_pump);
+        println!("(d) a second desktop owns the block at 120x40; dropping it");
+        let dropped = Instant::now();
+        drop(leaving);
+        probe.wait_size(&block, (40, 20));
+        println!(
+            "(d) back at 40x20 in {:?}, owner {:?}",
+            dropped.elapsed(),
+            probe.owner(&block)
+        );
+        let (chunks, exits, found) = rw_pump.renders_until(T, |all| since_last_seed(all).is_some());
+        assert!(
+            found && exits.is_empty(),
+            "no re-seed after the desktop left: exits {exits:?}, {} chunks",
+            chunks.len()
+        );
+        println!("(d) ok: re-seeded after the desktop left");
 
         rw.send_client_exited().unwrap();
         assert!(rw_pump.ended_within(Duration::from_secs(2)));
