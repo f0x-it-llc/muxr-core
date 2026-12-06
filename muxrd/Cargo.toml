@@ -98,10 +98,6 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
-# Background daemonization (fork + setsid + pidfile + stdio redirect).
-# Called BEFORE the tokio runtime is built so the runtime lives in the child.
-daemonize = "0.5"
-
 # IPC control socket (LocalSocketStream listener at data_dir()/control.sock).
 # Same crate zellij-utils uses for session sockets; pinned to match.
 interprocess = "2.3"

@@ -13,14 +13,28 @@
 //! Precedence: CLI --bind > MUXRD_BIND env > config file > defaults.
 //! SAN precedence: CLI --san values merged with MUXRD_SAN env (comma-separated).
 //!
-//! ## Daemonization (fork-before-runtime)
+//! ## Daemonization (launch a fresh process, then build the runtime)
 //!
-//! `start --daemonize` calls [`daemonize::Daemonize::start`] **before** the
-//! tokio runtime is constructed.  This matters: `fork()` in a multi-threaded
-//! process is unsafe (only the calling thread survives in the child, leaving
-//! mutexes/runtime state poisoned).  By forking while the process is still
-//! single-threaded (`main` runs without `#[tokio::main]`), the runtime is built
-//! fresh in the detached child via [`serve`] → `Runtime::new()`.
+//! `start --daemonize` never serves from the process it was invoked as.  That
+//! process, the launcher, runs every pre-flight check a foreground start runs
+//! (backend detection, config, the live-daemon refusal, the bind probe), clears
+//! a crashed run's stale pidfile and control socket, and then spawns
+//! [`std::env::current_exe`] again with the same start options plus the hidden
+//! `--daemon-child` marker ([`muxrd::cli::daemon_child_args`]).  The child runs
+//! in its own session (`setsid`) with umask `0o027`, stdin on `/dev/null`,
+//! stdout and stderr appended to the log file, the data dir as its working
+//! directory and the launcher's environment.  The launcher records the child's
+//! pid in the pidfile and exits 0 without waiting for the bind.
+//!
+//! The child is a new process image: it repeats the checks (so a mistaken
+//! launch refuses rather than clobbering a live daemon's files), writes the
+//! pidfile with its own pid, and only then builds the tokio runtime and serves
+//! via [`serve`].  Why exec rather than fork: on macOS a forked process that
+//! has not exec'd cannot use the system frameworks (CoreFoundation and
+//! everything above it: the disk sampler's volume queries, TLS roots, sensors,
+//! the user list); the first use crashes it.  One path serves every Unix.
+//! `main` still runs without `#[tokio::main]`: `start` owns runtime
+//! construction so no runtime or worker thread exists before the launch.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -61,8 +75,9 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// the proxy's connection, not the phone's.
 const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 
-/// `main` is intentionally NOT `#[tokio::main]`: daemonization forks before the
-/// runtime exists, so the runtime must be built inside the (post-fork) child.
+/// `main` is intentionally NOT `#[tokio::main]`: `start --daemonize` launches
+/// the serving process before any runtime exists, so the runtime is built only
+/// in the process that serves (the launched daemon, or a foreground start).
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
@@ -70,7 +85,7 @@ fn main() -> Result<()> {
     let bind_override = cli.bind.clone();
 
     match cli.command {
-        // start may daemonize → it owns runtime construction (post-fork).
+        // start may launch a daemon → it owns runtime construction.
         Command::Start(args) => cmd_start(bind_override.as_deref(), args),
         // status/stop are pure-sync IPC; no tokio needed.
         Command::Status => cmd_status(bind_override.as_deref()),
@@ -424,8 +439,10 @@ fn cmd_config(bind_override: Option<&str>, args: muxrd::cli::ConfigArgs) -> Resu
 /// `start [--daemonize] [--san <san>...] [--backend <zellij|herdr|tmux|rex>]`.
 ///
 /// In foreground mode this constructs a tokio runtime and serves directly.  In
-/// daemon mode it forks FIRST (via `daemonize`, while still single-threaded),
-/// and only the detached child builds the runtime and serves.
+/// daemon mode the invoked process only checks and launches: it spawns a fresh
+/// muxrd process (`--daemon-child`, see [`launch_daemon`]) and returns, and
+/// that process runs this function again, builds the runtime and serves.  The
+/// module docs explain why the daemon is exec'd rather than forked.
 fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     // ── Backend restriction: CLI wins over MUXRD_BACKEND env ────────────────
     // `--backend`/`MUXRD_BACKEND` is now an OPTIONAL restriction (Phase 3):
@@ -520,7 +537,9 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
                 if let Some(b) = built {
                     let b = Arc::new(b);
                     // No call on the backend here: it would open the control
-                    // connection, and its threads, before `--daemonize` forks.
+                    // connection, and its threads, in a `--daemonize` launcher
+                    // that only checks and exits. The first call connects in
+                    // the process that serves.
                     log::info!("backend: rex (control socket {})", b.socket().display());
                     rex_backend = Some(Arc::clone(&b));
                     backend_entries.push((BackendKind::Rex, b as Arc<dyn MuxBackend>));
@@ -575,8 +594,13 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
     // running): the new `start` refuses here naming the old pid; `stop` still
     // works (control socket, or SIGTERM via the pidfile we did NOT delete); a
     // subsequent `start` then succeeds once the old daemon has exited.
+    //
+    // The daemon process `--daemonize` launched runs these checks too, so a
+    // mistaken launch refuses here like any other start.  A pidfile naming this
+    // very process is the launcher's hand-off, never another daemon.
     let control_responsive = control::query(&ControlRequest::Status).is_ok();
-    let pidfile_pid = read_pidfile();
+    let own_pid = std::process::id() as libc::pid_t;
+    let pidfile_pid = read_pidfile().filter(|&pid| pid != own_pid);
     let pid_alive = pidfile_pid.is_some_and(pid_is_alive);
     match start_staleness_decision(control_responsive, pidfile_pid, pid_alive) {
         StartDecision::RefuseSocketResponsive => anyhow::bail!(
@@ -594,61 +618,44 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
 
     // Pre-flight bind probe: if the port is already held (e.g. an old daemon
     // whose pidfile/socket were previously lost) bail BEFORE the destructive
-    // cleanup + fork below — otherwise we would delete state we cannot replace
-    // and the forked child would just die on `Address already in use`.  See
-    // `probe_bind_available` for the (accepted) TOCTOU window.
+    // cleanup + launch below — otherwise we would delete state we cannot
+    // replace and the launched daemon would just die on `Address already in
+    // use`.  See `probe_bind_available` for the (accepted) TOCTOU window.
     probe_bind_available(addr)?;
 
-    if args.daemonize {
-        // Genuinely stale pidfile/socket from a crashed run → clean up before
-        // forking.  Safe now: we proved above no live daemon owns this host and
-        // the bind address is free.
+    if args.daemonize && !args.daemon_child {
+        // Launcher.  Genuinely stale pidfile/socket from a crashed run → clean
+        // up before launching.  Safe now: we proved above no live daemon owns
+        // this host and the bind address is free.  The launched daemon itself
+        // never runs this cleanup.
         let _ = std::fs::remove_file(&pidfile);
         control::cleanup();
 
-        // Open the log file for the child's stdout/stderr.
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&cfg.log_path)
-            .with_context(|| format!("open log file {}", cfg.log_path.display()))?;
-        let log_err = log_file
-            .try_clone()
-            .context("clone log file handle for stderr")?;
-
-        // CRITICAL: fork BEFORE building the tokio runtime.  daemonize does a
-        // double-fork + setsid + pidfile + stdio redirect; in the parent it
-        // exits immediately (so the CLI returns), and the detached child
-        // returns Ok(()) here and proceeds to build the runtime in serve().
-        let daemon = daemonize::Daemonize::new()
-            .pid_file(&pidfile)
-            .working_directory(config::data_dir()?)
-            .stdout(log_file)
-            .stderr(log_err);
-
-        match daemon.start() {
-            Ok(()) => {
-                // We are the detached child.  stdout/stderr now go to the log
-                // file; re-init the logger so log::info! lands there too.
-                let _ = env_logger::Builder::from_env(
-                    env_logger::Env::default().default_filter_or("info"),
-                )
-                .try_init();
-                log::info!("muxrd daemonized (pid {})", std::process::id());
-            }
-            Err(e) => {
-                anyhow::bail!("daemonize failed: {e}");
-            }
+        let pid = launch_daemon(bind_override, &args, &cfg.log_path)?;
+        // Record the daemon's pid now, so a `status` or `stop` run right after
+        // this command returns already finds it (`status` reports "starting"
+        // until the control socket answers).  The daemon writes the same pid
+        // again once it has passed its own checks.
+        if let Err(e) = std::fs::write(&pidfile, pid.to_string()) {
+            log::warn!(
+                "could not record daemon pid {pid} in {} ({e}); the daemon writes it itself",
+                pidfile.display()
+            );
         }
-        // From here we are the child; pidfile is managed by daemonize and will
-        // be removed when the process exits (daemonize holds a flock on it).
-    } else {
-        // Foreground: write our own pidfile (removed on clean exit below).
-        std::fs::write(&pidfile, std::process::id().to_string())
-            .with_context(|| format!("write pidfile {}", pidfile.display()))?;
+        return Ok(());
     }
 
-    // ── Build the tokio runtime in THIS process (post-fork in daemon mode) ───
+    // Foreground, or the daemon `--daemonize` launched: write our own pidfile
+    // (removed on clean exit below in foreground mode only).
+    std::fs::write(&pidfile, std::process::id().to_string())
+        .with_context(|| format!("write pidfile {}", pidfile.display()))?;
+    if args.daemon_child {
+        // stdout/stderr are the log file (set up by the launcher), so this and
+        // every later log line land there.
+        log::info!("muxrd daemonized (pid {})", std::process::id());
+    }
+
+    // ── Build the tokio runtime in THIS process (the one that serves) ────────
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -670,13 +677,70 @@ fn cmd_start(bind_override: Option<&str>, args: StartArgs) -> Result<()> {
         cfg.monitoring,
     ));
 
-    // Foreground cleanup (in daemon mode daemonize owns the pidfile).
+    // Foreground cleanup.  In daemon mode the pidfile is left behind, as it
+    // always was: `stop` removes it, and `status` and the next `start` treat a
+    // pidfile naming a dead pid as stale.
     if !args.daemonize {
         let _ = std::fs::remove_file(&pidfile);
     }
     control::cleanup();
 
     result
+}
+
+/// Launch the daemon for `start --daemonize`: spawn this binary again
+/// ([`std::env::current_exe`]) with [`muxrd::cli::daemon_child_args`], detached
+/// in its own session with umask `0o027`, stdin on `/dev/null`, stdout and
+/// stderr appended to `log_path`, the data dir as working directory and this
+/// process's environment.  Returns the daemon's pid without waiting for it.
+///
+/// The spawn forks only to exec at once, so nothing but `setsid` and `umask`
+/// runs in the forked image; the daemon then starts as a new process image,
+/// free to use any system framework (see the module docs).  The launcher exits
+/// right after, so the daemon is re-parented and never left a zombie.
+fn launch_daemon(
+    bind_override: Option<&str>,
+    args: &StartArgs,
+    log_path: &std::path::Path,
+) -> Result<u32> {
+    use std::os::unix::process::CommandExt;
+
+    let exe = std::env::current_exe().context("locate the muxrd binary to launch")?;
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .with_context(|| format!("open log file {}", log_path.display()))?;
+    let log_err = log_file
+        .try_clone()
+        .context("clone log file handle for stderr")?;
+
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(muxrd::cli::daemon_child_args(bind_override, args))
+        .current_dir(config::data_dir()?)
+        .stdin(std::process::Stdio::null())
+        .stdout(log_file)
+        .stderr(log_err);
+    // SAFETY: the hook runs in the forked child before exec and calls only
+    // setsid(2) and umask(2), both async-signal-safe; it allocates nothing and
+    // takes no lock.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::umask(0o027);
+            Ok(())
+        });
+    }
+    // The child is deliberately not waited for: the launcher returns at once
+    // and the daemon outlives it.
+    #[allow(clippy::zombie_processes)]
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("launch daemon {}", exe.display()))?;
+    log::debug!("launched daemon {} (pid {})", exe.display(), child.id());
+    Ok(child.id())
 }
 
 /// Resolve a TLS identity from the given [`CertSource`].
@@ -1058,8 +1122,8 @@ fn cmd_status(_bind_override: Option<&str>) -> Result<()> {
         Err(_) => {
             // The control socket is unresponsive.  This does NOT automatically
             // mean the daemon is gone: there is a window during `start
-            // --daemonize` where the pidfile already exists (daemonize wrote it)
-            // but the control socket isn't bound yet.  Cross-check the pid before
+            // --daemonize` where the pidfile already exists (the launcher
+            // recorded the daemon's pid) but the control socket isn't bound yet.  Cross-check the pid before
             // declaring the daemon dead — `status` must never delete a live
             // daemon's pidfile (review Major C).
             match read_pidfile() {
@@ -1126,7 +1190,7 @@ fn cmd_stop() -> Result<()> {
     }
 
     // Give the server a moment to release the socket/pidfile, then clean up any
-    // remnants (daemonize-held pidfiles are released on the child's exit).
+    // remnants (a daemon leaves its pidfile behind when it exits).
     std::thread::sleep(std::time::Duration::from_millis(300));
     cleanup_stale();
     Ok(())
@@ -1165,7 +1229,7 @@ fn pid_is_alive(pid: libc::pid_t) -> bool {
 
 /// Remove the control socket and pidfile (best-effort).
 ///
-/// Only safe to call from `stop`, `start`'s explicit pre-fork cleanup, or after
+/// Only safe to call from `stop`, `start`'s explicit pre-launch cleanup, or after
 /// a pid has been **confirmed dead** — never speculatively from `status` while a
 /// daemon may be mid-startup (review Major C).
 fn cleanup_stale() {
@@ -1181,7 +1245,7 @@ fn cleanup_stale() {
 /// stale (and therefore clean it up), or must refuse.
 ///
 /// Kept as a pure function of three observations so the start-path branch logic
-/// is unit-testable without forking a daemon (in-process fork tests are
+/// is unit-testable without launching a daemon (in-process daemon tests are
 /// infeasible — the start path compensates with precise doc comments instead).
 #[derive(Debug, PartialEq, Eq)]
 enum StartDecision {
