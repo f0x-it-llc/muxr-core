@@ -1031,7 +1031,7 @@ pub struct OwnBlockResult {
 }
 
 /// One block of an [`OwnBlockResult`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct BlockOwner {
     #[serde(default)]
     pub block_id: Option<String>,

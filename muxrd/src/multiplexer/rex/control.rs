@@ -28,6 +28,13 @@
 //! more than 8 MiB of events behind is cut off. Unknown message and event
 //! types, and unknown fields, are skipped.
 //!
+//! [`ControlClient::connect_with_event_filter`] queues only the events a
+//! caller-supplied [`EventFilter`] accepts, decided on each event as it is
+//! read: the rest are dropped at the reader exactly as [`ControlClient::connect`]
+//! drops every event, and never count against the queue's bounds. An owner
+//! that drains its queue only now and then names just what it needs, so a
+//! busy session cannot overflow it.
+//!
 //! ## Liveness
 //! There is no reconnect logic. When the connection ends — a close frame, the
 //! socket closing, a failed write or an event overflow — every pending call
@@ -49,8 +56,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::api::{
-    self, API_REVISION, CONTROL_PROTOCOL, ErrorCode, EventEnvelope, Hello, Request, ServerMessage,
-    Welcome,
+    self, API_REVISION, CONTROL_PROTOCOL, ErrorCode, Event, EventEnvelope, Hello, Request,
+    ServerMessage, Welcome,
 };
 use super::ws::{self, CONTROL_ENDPOINT, WsError, WsMessage, WsReader, WsWriter};
 
@@ -194,11 +201,23 @@ impl EventReceiver {
     }
 }
 
+/// Which events a connection queues: `true` keeps one, `false` drops it at
+/// the reader, as a connection without events drops them all.
+pub type EventFilter = fn(&Event) -> bool;
+
 /// The reader's side of the event channel.
 struct EventSink {
     tx: SyncSender<Queued>,
     queued_bytes: Arc<AtomicUsize>,
     max_bytes: usize,
+    /// Only the events it accepts are queued; `None` queues every one.
+    accept: Option<EventFilter>,
+}
+
+impl EventSink {
+    fn accepts(&self, event: &Event) -> bool {
+        self.accept.is_none_or(|accept| accept(event))
+    }
 }
 
 /// Bounds of the event channel; tests shrink them.
@@ -213,7 +232,7 @@ const DEFAULT_EVENT_BOUNDS: EventBounds = EventBounds {
     max_bytes: EVENT_QUEUE_MAX_BYTES,
 };
 
-fn event_channel(bounds: EventBounds) -> (EventSink, EventReceiver) {
+fn event_channel(bounds: EventBounds, accept: Option<EventFilter>) -> (EventSink, EventReceiver) {
     let (tx, rx) = mpsc::sync_channel(bounds.cap);
     let queued_bytes = Arc::new(AtomicUsize::new(0));
     (
@@ -221,6 +240,7 @@ fn event_channel(bounds: EventBounds) -> (EventSink, EventReceiver) {
             tx,
             queued_bytes: Arc::clone(&queued_bytes),
             max_bytes: bounds.max_bytes,
+            accept,
         },
         EventReceiver { rx, queued_bytes },
     )
@@ -315,11 +335,24 @@ impl ControlClient {
 
     /// [`Self::connect`], with every event of a known type delivered to the
     /// returned receiver.
+    #[cfg(test)]
     pub fn connect_with_events(
         socket: &Path,
         timeout: Duration,
     ) -> Result<(Self, EventReceiver), RexError> {
         Self::connect_with_bounds(socket, timeout, DEFAULT_EVENT_BOUNDS, None)
+    }
+
+    /// [`Self::connect`], with only the events of a known type that `accept`
+    /// keeps delivered to the returned receiver. Every other event is dropped
+    /// by the reader and never counts against the queue's bounds.
+    pub fn connect_with_event_filter(
+        socket: &Path,
+        timeout: Duration,
+        accept: EventFilter,
+    ) -> Result<(Self, EventReceiver), RexError> {
+        let (sink, receiver) = event_channel(DEFAULT_EVENT_BOUNDS, Some(accept));
+        Ok((Self::open(socket, timeout, Some(sink), None)?, receiver))
     }
 
     /// [`Self::connect`], with every event of a known type delivered to the
@@ -340,7 +373,7 @@ impl ControlClient {
         bounds: EventBounds,
         idle: Option<Duration>,
     ) -> Result<(Self, EventReceiver), RexError> {
-        let (sink, receiver) = event_channel(bounds);
+        let (sink, receiver) = event_channel(bounds, None);
         Ok((Self::open(socket, timeout, Some(sink), idle)?, receiver))
     }
 
@@ -637,7 +670,7 @@ fn reader_loop(
                     log::debug!("rex: skipping event seq {} of an unknown type", event.seq);
                     continue;
                 }
-                let Some(sink) = events.as_ref() else {
+                let Some(sink) = events.as_ref().filter(|sink| sink.accepts(&event.event)) else {
                     continue;
                 };
                 if let Err(why) = deliver_event(sink, event, text.len()) {
@@ -1179,6 +1212,48 @@ pub(crate) mod tests {
             RecvTimeoutError::Disconnected
         );
         assert!(!client.is_alive());
+        drop(client);
+        fake.join();
+    }
+
+    #[test]
+    fn a_filtered_connection_queues_only_accepted_events_and_never_overflows() {
+        // More rejected events than the queue holds, sent while the owner
+        // drains nothing, between two accepted ones.
+        let rejected = u64::try_from(EVENT_QUEUE_CAP).unwrap() + 3_616;
+        assert!(rejected >= 20_000);
+        let fake = Fake::start(move |ws| {
+            let owner = json!({"block_id": "block:b", "owner": "client:x"});
+            send(ws, session_event(1, "block_owner_changed", owner.clone()));
+            for n in 0..rejected {
+                send(
+                    ws,
+                    session_event(2 + n, "session_view_changed", json!({"revision": n})),
+                );
+            }
+            send(
+                ws,
+                session_event(2 + rejected, "block_owner_changed", owner),
+            );
+            let req = next_json(ws);
+            send(ws, response(&req["id"], json!({})));
+            drain(ws);
+        });
+        let owner_changes: EventFilter = |event| matches!(event, Event::Session(s) if matches!(s.event, SessionEvent::BlockOwnerChanged(_)));
+        let (client, events) =
+            ControlClient::connect_with_event_filter(&fake.path, T, owner_changes).unwrap();
+        // The reply comes after every event, so all of them have been read.
+        client.call_timeout("sync", Value::Null, T).unwrap();
+        assert!(client.is_alive(), "{:?}", client.disconnect_reason());
+        let first = events.try_recv().unwrap();
+        assert_eq!(first.seq, 1);
+        assert!(matches!(
+            first.event,
+            Event::Session(ref s) if matches!(s.event, SessionEvent::BlockOwnerChanged(ref c) if c.block_id == "block:b")
+        ));
+        assert_eq!(events.try_recv().unwrap().seq, 2 + rejected);
+        assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(events.queued_bytes(), 0);
         drop(client);
         fake.join();
     }
