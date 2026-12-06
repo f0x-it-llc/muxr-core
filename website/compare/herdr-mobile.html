@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Muxr vs the Herdr mobile app · Muxr</title>
-  <meta name="description" content="Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr also attaches to zellij and pairs by QR code over TLS.">
+  <meta name="description" content="Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr adds zellij, tmux and rex and pairs by QR code over TLS.">
   <link rel="icon" type="image/svg+xml" href="/assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
   <link rel="canonical" href="https://muxr.app/compare/herdr-mobile.html">
@@ -12,12 +12,12 @@
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Muxr">
   <meta property="og:title" content="Muxr vs the Herdr mobile app">
-  <meta property="og:description" content="Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr also attaches to zellij and pairs by QR code over TLS.">
+  <meta property="og:description" content="Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr adds zellij, tmux and rex and pairs by QR code over TLS.">
   <meta property="og:url" content="https://muxr.app/compare/herdr-mobile.html">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,9 +30,9 @@
       {
         "@type": "Article",
         "headline": "Muxr vs the Herdr mobile app",
-        "description": "Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr also attaches to zellij and pairs by QR code over TLS.",
+        "description": "Muxr vs the Herdr mobile app: the Herdr app is free and made by the herdr project. Muxr adds zellij, tmux and rex and pairs by QR code over TLS.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {
           "@id": "https://muxr.app/#organization"
         },
@@ -121,15 +121,15 @@
     </nav>
 
     <h1>Muxr vs the Herdr mobile app</h1>
-    <p class="updated">Last updated: 15 November 2026. Published by the makers of Muxr.</p>
+    <p class="updated">Last updated: 6 December 2026. Published by the makers of Muxr.</p>
 
-    <p class="article-lead">The Herdr mobile app is made by the herdr project, is free and is the natural first choice if you run herdr-core. Muxr is a different route: it also attaches to zellij, and connects through a daemon you run over TLS with QR pairing instead of SSH.</p>
+    <p class="article-lead">The Herdr mobile app is made by the herdr project, is free and is the natural first choice if you run herdr-core. Muxr is a different route: it also attaches to zellij, tmux and rex, and connects through a daemon you run over TLS with QR pairing instead of SSH.</p>
 
     <div class="verdict">
       <p class="verdict-title">Which one should I pick?</p>
       <ul>
         <li><strong>Pick the Herdr mobile app if</strong> you run herdr-core. It is free, made by the herdr project, and its page says it works with herdr-core.</li>
-        <li><strong>Pick Muxr if</strong> you also use zellij, want QR pairing over TLS instead of SSH, or want read-only tokens and a persistent pane rail on a tablet. If you run herdr-core, Muxr will not work for you; use the Herdr app.</li>
+        <li><strong>Pick Muxr if</strong> you also use zellij, tmux or rex, want QR pairing over TLS instead of SSH, or want read-only tokens and a persistent pane rail on a tablet. If you run herdr-core, Muxr will not work for you; use the Herdr app.</li>
       </ul>
     </div>
 
@@ -143,14 +143,16 @@
           <tr><td></td><th scope="col">Muxr</th><th scope="col">Herdr mobile app</th></tr>
         </thead>
         <tbody>
-          <tr><th scope="row">Price model</th><td>Free app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</td><td>Free</td></tr>
+          <tr><th scope="row">Price model</th><td>Free app with one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server, the server monitor and every theme.</td><td>Free</td></tr>
           <tr><th scope="row">Platforms</th><td>iPhone, iPad, Android phones and tablets</td><td>iPhone, iPad and Android</td></tr>
           <tr><th scope="row">Connection</th><td>muxrd over gRPC with TLS and a per-device token, paired by QR code. No SSH.</td><td>SSH to herdr-core on each machine; no Herdr account and no server of the project's in between</td></tr>
-          <tr><th scope="row">What it needs on the server</th><td>muxrd, plus zellij or herdr</td><td>herdr-core</td></tr>
+          <tr><th scope="row">What it needs on the server</th><td>muxrd, plus zellij, herdr, tmux or rex</td><td>herdr-core</td></tr>
           <tr><th scope="row">Which herdr it works with</th><td>The herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.</td><td>"Works with herdr-core, which comes with the Herdr app" (<a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">herdr.dev/mobile</a>)</td></tr>
-          <tr><th scope="row">Agents view</th><td>On herdr, a list of the agents in a session, most urgent first (blocked, done, working, idle)</td><td>An inbox sorted by needs you, done, working, idle</td></tr>
+          <tr><th scope="row">Agents view</th><td>On herdr, tmux and rex, a list of the agents in a session, most urgent first (blocked, done, working, idle)</td><td>An inbox sorted by needs you, done, working, idle</td></tr>
           <tr><th scope="row">Notifications</th><td><span class="soon">Coming soon</span></td><td>Not stated</td></tr>
           <tr><th scope="row">zellij</th><td>Yes</td><td>Not stated (our judgement: its page mentions no other multiplexer)</td></tr>
+          <tr><th scope="row">tmux</th><td>Yes, tmux 3.5a or newer with muxrd 0.5.6 or later</td><td>Not stated</td></tr>
+          <tr><th scope="row">rex</th><td>Yes, a running Rex server 1.0.1 or newer with muxrd 0.5.7 or later (0.5.8 or later on macOS); one pane at a time</td><td>Not stated</td></tr>
           <tr><th scope="row">Tablet layout</th><td>Yes, a persistent pane rail beside the terminal</td><td>Not stated</td></tr>
           <tr><th scope="row">Source code and licence</th><td>Source available under the PolyForm Shield License 1.0.0 (app and server)</td><td>App: Not stated. herdr itself is open source under Apache 2.0.</td></tr>
           <tr><th scope="row">Account required</th><td>No</td><td>No Herdr account</td></tr>
@@ -163,10 +165,10 @@
     <p>It connects over SSH to herdr-core, and its page says there is no Herdr account and no server of the project's in between. Its page also says "Herdr TUI isn't supported".</p>
 
     <h2>Where is Muxr the better choice?</h2>
-    <p>Pick it if you use zellij as well as herdr, because muxrd detects whichever is installed. Pairing is a QR code from <code>muxrctl</code> over TLS rather than SSH keys, read-only tokens let someone watch a session without typing, and tablets get a persistent pane rail. Push notifications are <span class="soon">coming soon</span>.</p>
+    <p>Pick it if you use zellij, tmux or rex as well as herdr, because muxrd detects whichever is installed and serves all of them. Pairing is a QR code from <code>muxrctl</code> over TLS rather than SSH keys, read-only tokens let someone watch a session without typing, and tablets get a persistent pane rail. Push notifications are <span class="soon">coming soon</span>.</p>
 
     <h2>Is Muxr the same kind of app?</h2>
-    <p>Both are phone clients for herdr, but they sit differently. Muxr needs muxrd on your machine and does nothing without zellij or herdr. It does not integrate with any specific agent; it shows the terminal the agent runs in.</p>
+    <p>Both are phone clients for herdr, but they sit differently. Muxr needs muxrd on your machine and does nothing without zellij, herdr, tmux or rex. It does not integrate with any specific agent; it shows the terminal the agent runs in.</p>
 
     <p>Sources: the Herdr mobile app facts come from <a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">herdr.dev/mobile</a>, fetched 15 November 2026. The herdr Apache 2.0 licence is from <a href="https://herdr.dev/" target="_blank" rel="noopener noreferrer">herdr.dev</a>. See also <a href="/how-to/herdr-on-your-phone.html">herdr on your phone</a>.</p>
     <p class="trademark-note">Herdr, Heeler, Collie, Sherpr, herdrup, Whip and Moshi are trademarks of their owners; Muxr is not affiliated with them. Apple and the Apple logo are trademarks of Apple Inc. Google Play and the Google Play logo are trademarks of Google LLC.</p>

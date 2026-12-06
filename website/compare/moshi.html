@@ -17,7 +17,7 @@
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -32,7 +32,7 @@
         "headline": "Muxr vs Moshi: self-hosted daemon or SSH terminal",
         "description": "Muxr runs a daemon on your server; Moshi connects by SSH. Compare price, platforms, zellij, herdr, tmux, push notifications and source code.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {
           "@id": "https://muxr.app/#organization"
         },
@@ -121,14 +121,14 @@
     </nav>
 
     <h1>Muxr vs Moshi: self-hosted daemon or SSH terminal</h1>
-    <p class="updated">Last updated: 15 November 2026. Published by the makers of Muxr.</p>
+    <p class="updated">Last updated: 6 December 2026. Published by the makers of Muxr.</p>
 
-    <p class="article-lead">The biggest difference is how each app reaches your terminal: Moshi connects by SSH, Mosh or Eternal Terminal with nothing to install on the server, while Muxr talks to <code>muxrd</code>, a daemon you run yourself next to zellij or herdr. Moshi suits people who want tmux, push notifications, voice input or Apple Watch today, and Muxr suits people who want a self-hosted, source available zellij and herdr client with a one-time price.</p>
+    <p class="article-lead">The main difference is the connection: Moshi connects by SSH, Mosh or Eternal Terminal with nothing to install on the server, while Muxr talks to <code>muxrd</code>, a daemon you run yourself next to zellij, herdr, tmux or rex. Moshi suits people who want push notifications, voice input or Apple Watch today, and Muxr suits people who want a self-hosted, source available client for all four with a one-time price.</p>
 
     <div class="verdict">
       <p class="verdict-title">Which one should I pick?</p>
-      <p><strong>Pick Moshi if</strong> you use tmux, want push notifications, voice input or an Apple Watch app, or cannot or do not want to install anything on the server.</p>
-      <p><strong>Pick Muxr if</strong> you run zellij or herdr and are happy to install a small daemon, want source available code under the PolyForm Shield License 1.0.0, or want to pay once instead of subscribing. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
+      <p><strong>Pick Moshi if</strong> you want push notifications, voice input or an Apple Watch app, or do not want to install anything on the server.</p>
+      <p><strong>Pick Muxr if</strong> you run zellij, herdr, tmux or rex and are happy to install a small daemon, want source available code under the PolyForm Shield License 1.0.0, or want to pay once instead of subscribing. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
     </div>
 
     <h2>How do Muxr and Moshi compare?</h2>
@@ -139,16 +139,17 @@
           <tr><td></td><th scope="col">Muxr</th><th scope="col">Moshi</th></tr>
         </thead>
         <tbody>
-          <tr><th scope="row">Price model</th><td>Free app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server. No subscription.</td><td>Free tier, then Pro. Website: Pro $9.99 per month, $89.99 per year, Lifetime $199 once (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>). App Store: Pro Monthly listed at $6.99, $7.99 and $9.99; Pro Yearly at $69.99 and $89.99; Pro Lifetime $249.00 (<a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>). Every website plan covers up to 3 devices. Paying unlocks Mosh and Eternal Terminal sessions and auto-attach for tmux and herdr.</td></tr>
-          <tr><th scope="row">Free tier</th><td>The full app, with one server.</td><td>&ldquo;A complete terminal &mdash; SSH, agent monitoring, and push notifications, free forever. No account, no credit card&rdquo; (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>).</td></tr>
+          <tr><th scope="row">Price model</th><td>Free app with one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server, the server monitor and every theme. No subscription.</td><td>Free tier, then Pro. Website: Pro $9.99 per month, $89.99 per year, Lifetime $199 once (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>). App Store: Pro Monthly listed at $6.99, $7.99 and $9.99; Pro Yearly at $69.99 and $89.99; Pro Lifetime $249.00 (<a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>). Every website plan covers up to 3 devices. Paying unlocks Mosh and Eternal Terminal sessions and auto-attach for tmux and herdr.</td></tr>
+          <tr><th scope="row">Free tier</th><td>Every terminal and session feature, with one server.</td><td>&ldquo;A complete terminal &mdash; SSH, agent monitoring, and push notifications, free forever. No account, no credit card&rdquo; (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>).</td></tr>
           <tr><th scope="row">Platforms</th><td>iPhone, iPad (iOS and iPadOS 15.0 or later), Android phones and tablets (Android 10 or later). Desktop apps <span class="soon">Coming soon</span></td><td>iPhone, iPad, Apple Watch and Apple Vision (iOS 18.0 or later), Android and a desktop app (<a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>; <a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
           <tr><th scope="row">Connection</th><td>muxrd, a daemon on your own machine; gRPC over TLS with a per-device token. No SSH between app and server. Pairing by QR code.</td><td>SSH, Mosh or Eternal Terminal straight to your host, with no relay (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
-          <tr><th scope="row">Server install</th><td>Required: you install muxrd next to zellij or herdr.</td><td>None required; an optional hook adds agent context (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
+          <tr><th scope="row">Server install</th><td>Required: you install muxrd next to zellij, herdr, tmux or rex.</td><td>None required; an optional hook adds agent context (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
           <tr><th scope="row">zellij</th><td>Yes</td><td>Yes, with a session picker and shortcut panel (<a href="https://getmoshi.app/docs/zellij" target="_blank" rel="noopener noreferrer">Moshi zellij docs</a>).</td></tr>
           <tr><th scope="row">herdr</th><td>Yes, the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.</td><td>Yes, with a workspace picker and shortcut panel (<a href="https://getmoshi.app/guides/herdr" target="_blank" rel="noopener noreferrer">Moshi herdr guide</a>).</td></tr>
-          <tr><th scope="row">tmux</th><td><span class="soon">Coming soon</span></td><td>Yes (<a href="https://getmoshi.app/guides/tmux" target="_blank" rel="noopener noreferrer">Moshi tmux guide</a>).</td></tr>
+          <tr><th scope="row">tmux</th><td>Yes: tmux 3.5a or newer, with muxrd 0.5.6 or later.</td><td>Yes (<a href="https://getmoshi.app/guides/tmux" target="_blank" rel="noopener noreferrer">Moshi tmux guide</a>).</td></tr>
+          <tr><th scope="row">rex</th><td>Yes: a running Rex server 1.0.1 or newer, with muxrd 0.5.7 or later (0.5.8 or later on macOS).</td><td>Not stated</td></tr>
           <tr><th scope="row">Push notifications</th><td><span class="soon">Coming soon</span></td><td>Yes, when agents need you (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
-          <tr><th scope="row">Coding-agent features</th><td>On herdr, an agents list showing blocked, done, working and idle agents. On zellij, an agent is a terminal like any other pane. Voice input <span class="soon">Coming soon</span></td><td>Approvals from the Lock Screen and Apple Watch, an agents board, on-device voice dictation and a diff viewer (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
+          <tr><th scope="row">Coding-agent features</th><td>On herdr, tmux and rex, an agents list showing blocked, done, working and idle agents. On zellij, an agent is a terminal like any other pane. Voice input <span class="soon">Coming soon</span></td><td>Approvals from the Lock Screen and Apple Watch, an agents board, on-device voice dictation and a diff viewer (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
           <tr><th scope="row">Tablet layout</th><td>Yes: a persistent pane rail beside the terminal.</td><td>Not stated</td></tr>
           <tr><th scope="row">Source code and licence</th><td>Source available: server and app both under the PolyForm Shield License 1.0.0.</td><td>Not stated</td></tr>
           <tr><th scope="row">Account required</th><td>No</td><td>No (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>).</td></tr>
@@ -158,22 +159,21 @@
 
     <h2>Where is Moshi the better choice?</h2>
     <ul>
-      <li><strong>tmux:</strong> Moshi supports tmux today. Muxr&rsquo;s tmux support is coming soon.</li>
       <li><strong>Push notifications and voice input:</strong> Moshi sends push notifications when agents need you and offers on-device voice dictation. Both are coming soon in Muxr.</li>
       <li><strong>Apple Watch:</strong> Moshi runs on Apple Watch and lets you approve agents from the Lock Screen and the watch.</li>
-      <li><strong>No server install:</strong> Moshi connects straight to your host over SSH, Mosh or Eternal Terminal. Muxr needs <code>muxrd</code> running on the machine.</li>
+      <li><strong>No server install:</strong> Moshi connects straight to your host over SSH, Mosh or Eternal Terminal. Muxr needs <code>muxrd</code> on the machine.</li>
     </ul>
 
     <h2>Where is Muxr the better choice?</h2>
     <ul>
-      <li><strong>Price model:</strong> Muxr is free with one server, and Pro is a one-time purchase with no subscription. Moshi&rsquo;s paid plans are monthly, yearly or a lifetime price.</li>
-      <li><strong>Self-hosting and source:</strong> You run the server yourself, and the code is source available under the PolyForm Shield License 1.0.0. Moshi does not state its source code or licence.</li>
-      <li><strong>No SSH between the app and the server:</strong> The app connects to <code>muxrd</code> over gRPC and TLS with a per-device token and QR pairing.</li>
-      <li><strong>Tablet layout:</strong> Muxr has a persistent pane rail beside the terminal on tablets. The Moshi pages we checked do not state a tablet layout.</li>
+      <li><strong>Price model:</strong> Muxr is free with one server; Pro is a one-time purchase, no subscription. Moshi&rsquo;s paid plans are monthly, yearly or lifetime.</li>
+      <li><strong>Self-hosting and source:</strong> You run the server yourself, and the code is source available. Moshi does not state its source code or licence.</li>
+      <li><strong>No SSH between the app and the server:</strong> gRPC over TLS, a per-device token and QR pairing.</li>
+      <li><strong>Tablet layout:</strong> a persistent pane rail beside the terminal; the Moshi pages we checked do not state a tablet layout.</li>
     </ul>
 
     <h2>Can I use both?</h2>
-    <p>Yes. Moshi needs nothing on the server, so it can sit beside <code>muxrd</code> on the same machine. You could keep Moshi for tmux sessions and use Muxr for zellij or herdr.</p>
+    <p>Yes. Moshi needs nothing on the server, so it can sit beside <code>muxrd</code> on the same machine. Keep Moshi for push notifications and Apple Watch, and use Muxr for native session, tab and pane controls.</p>
 
     <p class="trademark-note">Details about Moshi are taken from <a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>, the <a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>, the <a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>, the <a href="https://getmoshi.app/docs/zellij" target="_blank" rel="noopener noreferrer">zellij docs</a>, the <a href="https://getmoshi.app/guides/herdr" target="_blank" rel="noopener noreferrer">herdr guide</a> and the <a href="https://getmoshi.app/guides/tmux" target="_blank" rel="noopener noreferrer">tmux guide</a> as published on 15 November 2026 and may have changed. &ldquo;Not stated&rdquo; means those pages say nothing about it. Moshi is a trademark of its owner; Muxr is not affiliated with it.</p>
 

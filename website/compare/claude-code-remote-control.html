@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Muxr vs Claude Code Remote Control · Muxr</title>
-  <meta name="description" content="Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij or herdr session and shows the real terminal. Side by side.">
+  <meta name="description" content="Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij, herdr, tmux or rex session and shows the real terminal.">
   <link rel="icon" type="image/svg+xml" href="/assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
   <link rel="canonical" href="https://muxr.app/compare/claude-code-remote-control.html">
@@ -12,12 +12,12 @@
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Muxr">
   <meta property="og:title" content="Muxr vs Claude Code Remote Control">
-  <meta property="og:description" content="Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij or herdr session and shows the real terminal. Side by side.">
+  <meta property="og:description" content="Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij, herdr, tmux or rex session and shows the real terminal.">
   <meta property="og:url" content="https://muxr.app/compare/claude-code-remote-control.html">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,9 +30,9 @@
       {
         "@type": "Article",
         "headline": "Muxr vs Claude Code Remote Control",
-        "description": "Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij or herdr session and shows the real terminal. Side by side.",
+        "description": "Remote Control continues a Claude Code session in the Claude app. Muxr attaches to your zellij, herdr, tmux or rex session and shows the real terminal.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {
           "@id": "https://muxr.app/#organization"
         },
@@ -121,15 +121,15 @@
     </nav>
 
     <h1>Muxr vs Claude Code Remote Control</h1>
-    <p class="updated">Last updated: 15 November 2026. Published by the makers of Muxr.</p>
+    <p class="updated">Last updated: 6 December 2026. Published by the makers of Muxr.</p>
 
-    <p class="article-lead">Claude Code Remote Control is Anthropic's built-in way to continue a Claude Code session from the Claude app, and it shows a conversation view. Muxr attaches to the zellij or herdr session the agent runs in and shows the real terminal, for any program.</p>
+    <p class="article-lead">Claude Code Remote Control is Anthropic's built-in way to continue a Claude Code session from the Claude app, and it shows a conversation view. Muxr attaches to the zellij, herdr, tmux or rex session the agent runs in and shows the real terminal, for any program.</p>
 
     <div class="verdict">
       <p class="verdict-title">Short answer</p>
       <ul>
         <li>Pick Remote Control if you use Claude Code only, do not need the terminal, and want nothing to self-host. It is made by Anthropic.</li>
-        <li>Pick Muxr if the agent runs in a zellij or herdr session and you want the terminal itself, or you use other agents and tools in the same session.</li>
+        <li>Pick Muxr if the agent runs in a zellij, herdr, tmux or rex session and you want the terminal itself, or you use other agents and tools in the same session.</li>
         <li>You can use both. Push notifications are coming soon in Muxr.</li>
       </ul>
     </div>
@@ -142,11 +142,11 @@
         </thead>
         <tbody>
           <tr><th scope="row">Made by</th><td>F0X IT LLC</td><td>Anthropic (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
-          <tr><th scope="row">What you see</th><td>The real terminal, drawn from the zellij or herdr session</td><td>The conversation. A terminal emulator is not described (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
-          <tr><th scope="row">Which agents</th><td>Any program in a zellij or herdr pane. On herdr, an agents list shows the agents herdr reports</td><td>Claude Code only (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
+          <tr><th scope="row">What you see</th><td>The real terminal, drawn from the zellij, herdr, tmux or rex session</td><td>The conversation. A terminal emulator is not described (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
+          <tr><th scope="row">Which agents</th><td>Any program in a zellij, herdr, tmux or rex pane. On herdr, tmux and rex, an agents list shows the agents they report</td><td>Claude Code only (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
           <tr><th scope="row">Where traffic goes</th><td>From your phone to your own server over gRPC with TLS. It does not pass through any server run by F0X IT LLC</td><td>The local session makes outbound HTTPS requests only. Traffic goes through the Anthropic API, and the transcript is stored on Anthropic's servers while connected (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
-          <tr><th scope="row">What must be running</th><td>zellij or herdr, plus <code>muxrd</code> on your own machine</td><td>The computer must stay on with <code>claude</code> running (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
-          <tr><th scope="row">Plan or price needed</th><td>None to start: the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server</td><td>A paid Claude plan. API keys are not supported (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
+          <tr><th scope="row">What must be running</th><td>zellij, herdr, tmux or rex, plus <code>muxrd</code> on your own machine</td><td>The computer must stay on with <code>claude</code> running (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
+          <tr><th scope="row">Plan or price needed</th><td>None to start: the free app has every terminal and session feature, with one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server, the server monitor and every theme</td><td>A paid Claude plan. API keys are not supported (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
           <tr><th scope="row">Notifications</th><td><span class="soon">Coming soon</span></td><td>Not stated</td></tr>
           <tr><th scope="row">Works with other terminal programs</th><td>Yes, anything that runs in the session</td><td>No. Works with Claude Code only (<a href="https://code.claude.com/docs/en/remote-control" target="_blank" rel="noopener noreferrer nofollow">Anthropic documentation</a>, 15 November 2026)</td></tr>
           <tr><th scope="row">Account required</th><td>No</td><td>Not stated. A paid Claude plan is needed, as above</td></tr>
