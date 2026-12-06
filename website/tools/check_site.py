@@ -45,9 +45,9 @@ WORD_EXCEPTIONS = {"about.html": (300, 500), "faq.html": (400, 1800)}
 
 PRICE_SENTENCE = ("Muxr Pro is a one-time $19.99 purchase, "
                   "50% off ($9.99) until January 13, 2027.")
-DISAMBIGUATION = ("Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client "
-                  "and is unrelated to the npm package @trymuxr/cli at "
-                  "trymuxr.com.")
+DISAMBIGUATION = ("Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and "
+                  "rex client and is unrelated to the npm package "
+                  "@trymuxr/cli at trymuxr.com.")
 
 # Pages in these sections compare Muxr with other products and must say, in
 # their visible text, who published them.

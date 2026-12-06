@@ -1,15 +1,21 @@
 # Muxr
 
-> Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij and herdr terminal-multiplexer sessions through muxrd, a self-hosted server daemon you run on your own machine. It connects over TLS with token authentication and QR pairing.
+> Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions through muxrd, a self-hosted server daemon you run on your own machine. It connects over TLS with token authentication and QR pairing.
 
 - Platforms: iPhone, iPad, Android phones and tablets
-- Supported multiplexers: zellij and herdr
+- Supported multiplexers: zellij 0.45.1 and 0.46.x; the herdr 0.9.x server (0.9.0 to 0.9.5, not herdr-core); tmux 3.5a or newer (muxrd 0.5.6 or later; floating panes need tmux 3.7); a running Rex server 1.0.1 or newer (muxrd 0.5.7 or later, 0.5.8 or later on macOS; one pane at a time)
 - How it connects: the app talks to muxrd, a self-hosted server daemon, over TLS with token authentication and QR pairing
-- Price: Muxr is free to download with one server included. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.
+- Sessions screen: sessions grouped by multiplexer, with agents counts, a pane map, and attach, view-only attach, rename and kill
+- Terminal key rail on phones: esc, ctrl, alt and tab with swipe-up alternates, an arrow nub, and a panel with tabs and pane actions (split right and split down need muxrd 0.5.7)
+- Hardware and Bluetooth keyboards: arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with their Ctrl, Alt and Shift forms, reach the terminal
+- Server monitor (Muxr Pro): cpu, load, memory, disks, disk IO, network and a process list with signals, read over the existing connection to your own muxrd (monitoring is off by default in muxrd 0.5.6 or later)
+- Themes: 97 colour schemes, dark and light, for the app and the terminal; three are free
+- Price: Muxr is free to download, with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.
+- What Muxr Pro unlocks: more than one server, the server monitor and every theme; no subscription, no account
 - Licence: source available. The server (muxr-core) and the app (muxr-app) are both under the PolyForm Shield License 1.0.0: free for any use, including at work, except to provide a competing product
 - Publisher: F0X IT LLC
-- Coming soon: tmux support, push notifications, voice input and desktop apps
-- Not to be confused with: Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
+- Coming soon: push notifications, voice input and desktop apps
+- Not to be confused with: Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
 
 ## Start here
 

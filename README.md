@@ -38,7 +38,7 @@ Works with zellij, herdr, tmux and rex today. Push notifications, voice input an
 
 ## Not the npm package
 
-Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
+Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
 
 ## What is in this repository
 
@@ -260,6 +260,10 @@ output and the pane title, and are labelled "(inferred)"; tmux releases after 3.
 answer the probe. Servers that can report agents advertise the `"agents"`
 capability on `GetVersion`; the same data appears as `PaneMsg.agent` on `GetLayout` and as
 `SessionInfo.agents` on `ListSessions`.
+
+**Split direction:** `NewPane` takes an optional direction, split right or split
+down, and servers whose every enabled backend honours it advertise the
+`"split-direction"` capability on `GetVersion`.
 
 **Host monitoring:** off by default. Turn it on with `monitoring = true` in
 `config.toml` (in the `muxrd` data directory), with `MUXRD_MONITORING` (read when

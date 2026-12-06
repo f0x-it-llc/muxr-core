@@ -30,15 +30,16 @@ use this file and nothing else: if a fact is not here, it is not published.
 ## Muxr
 
 Verified against this repository, the muxr-app repository and the store listings.
+Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
 
 ### What it is
 
 - Muxr is a mobile app for iPhone, iPad and Android phones and tablets that
-  attaches to remote zellij and herdr terminal-multiplexer sessions.
-  (website/llms.txt; App Store listing)
-- It talks to `muxrd`, a daemon you run on your own machine next to zellij or
-  herdr. `muxrctl` is the terminal UI that sets the daemon up and pairs a phone.
-  (README.md)
+  attaches to remote zellij, herdr, tmux and rex terminal-multiplexer
+  sessions. (README.md; muxrd/src/multiplexer/detect.rs)
+- It talks to `muxrd`, a daemon you run on your own machine next to zellij,
+  herdr, tmux or rex. `muxrctl` is the terminal UI that sets the daemon up and
+  pairs a phone. (README.md)
 - Publisher: F0X IT LLC. (App Store listing seller line)
 - Store listings:
   - App Store: https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967
@@ -80,9 +81,42 @@ Verified against this repository, the muxr-app repository and the store listings
   drives is the one herdr's site calls "Herdr TUI". Do not use the phrase
   "Herdr TUI" about Muxr, and do not say Muxr works where the Herdr mobile app
   does not.
-- muxrd auto-detects whichever of zellij and herdr is installed. (README.md)
-- tmux: coming soon. Not available today.
-- Without zellij or herdr: Muxr does nothing. It is not a general SSH client.
+- tmux: yes, since muxrd 0.5.6. muxrd needs tmux 3.5a or newer on `PATH`; it
+  compares only the major and minor version, so any 3.5 release passes.
+  (muxrd/src/multiplexer/tmux/paths.rs `TmuxVersion::FLOOR`; README.md)
+- tmux limits: floating panes need tmux 3.7; moving a pane between tiled and
+  floating needs 3.8, and so does detecting that a command has finished (from
+  shell prompt marks, OSC 133). (muxrd/src/multiplexer/tmux/commands.rs
+  `FLOATING_NEEDS`, `MOVE_NEEDS`; muxrd/src/multiplexer/tmux/watch.rs
+  `pane_command_running`, tmux 3.8+; README.md)
+- tmux: the phone attaches as a normal tmux client, so window size and focus
+  are shared with the other clients of the session. No running tmux server is
+  needed for muxrd to start. (muxrd/src/multiplexer/tmux/attach.rs "Focus is
+  session-wide"; README.md)
+- rex: yes, since muxrd 0.5.7. muxrd needs a running Rex server 1.0.1 or newer
+  whose control API revision is 31 or newer; muxrd itself speaks revision 31.
+  (muxrd/src/multiplexer/rex/mod.rs; muxrd/src/multiplexer/rex/api.rs
+  `API_REVISION`; muxrd/src/multiplexer/detect.rs `check_rex`)
+- rex: muxrd detects Rex by its server socket and never starts a Rex server.
+  It drives Rex only over that socket, never through the `rex` command.
+  (muxrd/src/multiplexer/detect.rs `probe_rex`; README.md)
+- rex limits: attaching on rex shows one pane at a time, like herdr. Rex has no
+  spaces, and muxrd cannot scroll a rex pane over RPC.
+  (muxrd/src/multiplexer/rex/backend.rs `scroll_pane`; README.md)
+- rex on macOS: muxrd finds the Rex socket on macOS from muxrd 0.5.8. Socket
+  locations, in order: `MUXRD_REX_SOCKET` (an absolute path, which wins), then
+  `$XDG_RUNTIME_DIR/rex/server.sock`, then on macOS
+  `~/Library/Application Support/rex/server.sock`, then
+  `~/.local/state/rex/run/server.sock`; of the defaults the first whose socket
+  exists is used. (muxrd/src/multiplexer/rex/paths.rs)
+- muxrd auto-detects whichever of zellij, herdr, tmux and rex is available and
+  serves all of them; `--backend` restricts it to one.
+  (muxrd/src/multiplexer/detect.rs; README.md)
+- Agents list backends: herdr, tmux and rex report agents; zellij does not.
+  (muxrd/src/multiplexer/herdr/backend.rs, tmux/backend.rs and rex/backend.rs
+  `supports_agents`; muxrd/src/multiplexer/mod.rs, default `false`)
+- Without zellij, herdr, tmux or rex: Muxr does nothing. It is not a general
+  SSH client.
 
 ### How it connects
 
@@ -104,16 +138,57 @@ Verified against this repository, the muxr-app repository and the store listings
 
 ### Features shipped
 
-- Sessions: browse, open, create, rename and close sessions, tabs and panes;
-  switch spaces on herdr. (index.html)
-- Terminal with a key bar (Ctrl, Alt, Esc, arrows and more) and touch gestures:
-  tap to focus, tap again for the keyboard, double-tap a pane to toggle its
-  fullscreen, long-press text to select it, swipe back. (guide.html, which is
-  the authority for gestures)
+- Sessions screen: backend version chips under the app bar; sessions grouped
+  by multiplexer in collapsible cards; one row per session, with an agents
+  count chip where the backend reports agents. An info button opens the
+  session's layout, clients, agents and a pane map, with attach, view-only
+  attach, rename and kill. Each multiplexer has a create button, except herdr,
+  which is one session. Tablets show the list and the detail side by side.
+  (muxr-app CHANGELOG.md, 1.0.4)
+- tmux and rex sessions appear in the app when the server lists that backend.
+  (muxr-app CHANGELOG.md, 1.0.4)
+- Terminal key rail on phones: esc, ctrl, alt and tab keys with swipe-up
+  alternates; an arrow nub (drag for arrows, hold for Home, Page Up, Page Down,
+  End, Delete); a context key; and a panel with tabs and pane actions (split
+  right, split down, zoom, float, next pane, rename, detach, close).
+  (muxr-app CHANGELOG.md, 1.0.4)
+- Split right and split down need muxrd 0.5.7 or later. Zoom and float are not
+  offered on herdr and rex. (muxr-app CHANGELOG.md, 1.0.4)
+- Split direction on the server: since muxrd 0.5.7, `NewPane` takes an
+  optional direction (right or down), and muxrd advertises the
+  `split-direction` capability only when every enabled backend honours it.
+  (muxrd/src/grpc/token_ops.rs; muxrd/proto/README.md "Capabilities")
+- Hardware and Bluetooth keyboards: arrows, Home, End, Page Up, Page Down,
+  Insert, Delete, F1 to F12 and their Ctrl, Alt and Shift forms reach the
+  terminal. (muxr-app CHANGELOG.md, 1.0.4)
+- Touch gestures in the terminal: tap to focus, tap again for the keyboard,
+  double-tap a pane to toggle its fullscreen, long-press text to select it,
+  swipe back. (guide.html, which is the authority for gestures)
 - Tablet layout: a persistent pane rail beside the terminal. (index.html)
-- Agents list: on herdr, Muxr lists the coding agents running in a session,
-  most urgent first (blocked, then done, working, idle), with counts.
+- Agents list: on herdr, tmux and rex, Muxr lists the coding agents running in
+  a session, most urgent first (blocked, then done, working, idle), with
+  counts. On tmux, agents that wait for the terminal to answer a probe (Claude
+  Code today) are inferred and labelled "(inferred)".
   (README.md § gRPC contract "Agent inventory")
+- Server monitor (Muxr Pro): a vitals row on Sessions (cpu, memory, fullest
+  disk); a monitor screen with cpu, load, memory, disks, disk IO and network; a
+  cpu page with per-core use and history; a process list with filter and sort;
+  Terminate, Kill and other signals, which a read-only token cannot send. The
+  app reads these over the existing connection to the user's own muxrd;
+  nothing goes to muxr.app. (muxr-app CHANGELOG.md, 1.0.4)
+- Host monitoring on the server, since muxrd 0.5.6: off by default. Turn it on
+  with `monitoring = true` in the config file, with the environment variable
+  `MUXRD_MONITORING` (read at start, overrides the file), or with `m` on the
+  muxrctl dashboard, which takes effect while muxrd runs and is saved to the
+  config file. (muxrd/src/config.rs `DEFAULT_MONITORING`, `MONITORING_ENV`,
+  `set_monitoring`; muxrctl/src/app/update/mod.rs)
+- A read-only token may watch vitals, read vitals history and watch the
+  process list, but sees no command lines and may not signal a process
+  (`SignalProcess` answers `PERMISSION_DENIED`). (muxrd/src/grpc/monitor_ops.rs;
+  README.md § gRPC contract "Host monitoring")
+- Themes: 97 colour schemes, dark and light, applied to the app and the
+  terminal. Muxr Dark, Muxr Light and Gruvbox Dark are free; the rest need Muxr
+  Pro. A theme credits page names the authors. (muxr-app CHANGELOG.md, 1.0.4)
 - On zellij there is no agents list: zellij reports no agents. A coding agent
   running in a zellij pane appears as a terminal like any other pane.
   (README.md: `ListAgents` "answers an empty list on a backend that reports no
@@ -179,7 +254,6 @@ Verified against this repository, the muxr-app repository and the store listings
 
 ### Coming soon (not available today; never give a date)
 
-- tmux support
 - push notifications. The app does not deliver notifications today. The server
   side already has the plumbing (muxrd can register devices and a relay
   exists, and privacy.html describes an optional "Muxr Push" relay), but
@@ -195,12 +269,14 @@ Verified against this repository, the muxr-app repository and the store listings
 
 ### Price
 
-- Free to download. The free app is the full app with one server.
+- Free to download. The free app has every terminal and session feature, with
+  one server and three themes. (muxr-app CHANGELOG.md, 1.0.4)
 - Use this sentence verbatim wherever a price appears:
 
   > Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.
 
-- Pro unlocks more than one server. No subscription.
+- Muxr Pro unlocks more than one server, the server monitor, and every theme.
+  No subscription, no account. (muxr-app CHANGELOG.md, 1.0.4)
 - A purchase is made through the App Store or Google Play and belongs to that
   store account. (The App Store listing shows "Muxr Pro $9.99" today.)
 - muxrd is free to use under its licence; you host it yourself.
@@ -242,7 +318,7 @@ Verified against this repository, the muxr-app repository and the store listings
 
 Use this sentence verbatim:
 
-> Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
+> Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.
 
 About that other product, for reference only (do not describe it on our pages
 beyond the sentence above):
