@@ -3,21 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Zellij and herdr terminal for iPhone, iPad, Android · Muxr</title>
-  <meta name="description" content="Muxr attaches your iPhone, iPad or Android device to remote zellij and herdr sessions, and the coding agents running in them, with TLS and QR pairing.">
+  <title>Zellij, herdr, tmux and rex for iPhone, iPad, Android · Muxr</title>
+  <meta name="description" content="Muxr attaches your iPhone, iPad or Android device to remote zellij, herdr, tmux and rex sessions, and the coding agents in them, with TLS and QR pairing.">
   <link rel="icon" type="image/svg+xml" href="assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="favicon.png">
   <link rel="canonical" href="https://muxr.app/">
   <link rel="alternate" type="text/markdown" href="/index.html.md">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Muxr">
-  <meta property="og:title" content="Zellij and herdr terminal for iPhone, iPad, Android">
-  <meta property="og:description" content="Muxr attaches your iPhone, iPad or Android device to remote zellij and herdr sessions, and the coding agents running in them, with TLS and QR pairing.">
+  <meta property="og:title" content="Zellij, herdr, tmux and rex for iPhone, iPad, Android">
+  <meta property="og:description" content="Muxr attaches your iPhone, iPad or Android device to remote zellij, herdr, tmux and rex sessions, and the coding agents in them, with TLS and QR pairing.">
   <meta property="og:url" content="https://muxr.app/">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="apple-itunes-app" content="app-id=6815185967">
   <script type="application/ld+json">
@@ -45,8 +45,8 @@
         "@type": "MobileApplication",
         "@id": "https://muxr.app/#app",
         "name": "Muxr",
-        "description": "Muxr is a mobile app for iPhone, iPad and Android that attaches to remote zellij and herdr terminal-multiplexer sessions through muxrd, a self-hosted server daemon. It also lets you watch and steer the coding agents, such as Claude Code and Codex, that run in those sessions.",
-        "disambiguatingDescription": "Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.",
+        "description": "Muxr is a mobile app for iPhone, iPad and Android that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions through muxrd, a self-hosted server daemon. It also lets you watch and steer the coding agents, such as Claude Code and Codex, that run in those sessions.",
+        "disambiguatingDescription": "Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.",
         "sameAs": [
           "https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967",
           "https://play.google.com/store/apps/details?id=com.it.f0x.muxr"
@@ -122,8 +122,8 @@
           <div class="hero-copy">
             <span class="eyebrow">self-hosted · source-available backend</span>
             <h1>Mu<span>xr</span></h1>
-            <p class="hero-tagline">Attach to your remote zellij and herdr sessions from your iPhone, iPad or Android device.</p>
-            <p class="hero-sub">Muxr attaches to your <code>zellij</code> and <code>herdr</code> sessions, with full session, tab and pane control and touch-native gestures. That includes the sessions where your coding agents (Claude Code, Codex and others) run, so you can watch and steer them from your phone.</p>
+            <p class="hero-tagline">Attach to your remote zellij, herdr, tmux and rex sessions from your iPhone, iPad or Android device.</p>
+            <p class="hero-sub">Muxr attaches to your <code>zellij</code>, <code>herdr</code>, <code>tmux</code> and <code>rex</code> sessions, with sessions grouped by multiplexer, tab and pane control, touch-native gestures and a key rail. That includes the sessions where your coding agents (Claude Code, Codex and others) run, so you can watch and steer them from your phone.</p>
 
             <div class="ascii-box">┌──────────────────────────────┐
 │  muxr · remote attach        │
@@ -158,7 +158,7 @@
         <div class="section-head">
           <span class="eyebrow">// features</span>
           <h2>Built for remote terminal control</h2>
-          <p>Everything you need to drive a herdr or zellij server from a touch device, secured and self-hosted. The server and the app are source available under PolyForm Shield 1.0.0.</p>
+          <p>Everything you need to drive a zellij, herdr, tmux or rex server from a touch device, secured and self-hosted. The server and the app are source available under PolyForm Shield 1.0.0.</p>
         </div>
 
         <div class="feature-grid">
@@ -188,8 +188,8 @@
                 <rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="11" y1="9" x2="11" y2="20"/>
               </svg>
             </div>
-            <h3 class="feature-title">Full session, tab &amp; pane control</h3>
-            <p class="feature-desc">Create, rename, and close sessions, tabs, and panes — or switch spaces on herdr. Drive the whole multiplexer, not just a single attached pane.</p>
+            <h3 class="feature-title">Sessions, grouped by multiplexer</h3>
+            <p class="feature-desc">Backend version chips sit under the app bar, and sessions are grouped by multiplexer in collapsible cards, one row per session with an agents count where the backend reports agents. An info button opens a session's layout, clients, agents and pane map, with attach, view-only attach, rename and kill. Each multiplexer has a create button, except herdr, which is one session. Tablets show the list and the detail side by side.</p>
           </article>
 
           <article class="feature-card">
@@ -199,7 +199,17 @@
               </svg>
             </div>
             <h3 class="feature-title">Touch-native gestures</h3>
-            <p class="feature-desc">Tap to focus, tap again for the keyboard, double-tap a pane to toggle its fullscreen, long-press text to select it, swipe back to peel immersive layers. A modifier key bar covers Ctrl, Alt, Esc, arrows.</p>
+            <p class="feature-desc">Tap to focus, tap again for the keyboard, double-tap a pane to toggle its fullscreen, long-press text to select it, swipe back to peel immersive layers.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>
+              </svg>
+            </div>
+            <h3 class="feature-title">Key rail &amp; hardware keyboards</h3>
+            <p class="feature-desc">On phones a key rail carries esc, ctrl, alt and tab with swipe-up alternates, an arrow nub (drag for arrows, hold for Home, Page Up, Page Down, End, Delete), a context key and a panel with tabs and pane actions: split right, split down, zoom, float, next pane, rename, detach, close. Hardware and Bluetooth keyboards send arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with their Ctrl, Alt and Shift forms.</p>
           </article>
 
           <article class="feature-card">
@@ -221,6 +231,26 @@
             <h3 class="feature-title">Read-only tokens &amp; biometrics</h3>
             <p class="feature-desc">Mint per-device tokens, read-only or read-write — mutating RPCs fail closed on read-only. Saved credentials are gated behind a biometric unlock for one-tap reconnect.</p>
           </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12h4l3-8 4 16 3-8h4"/>
+              </svg>
+            </div>
+            <h3 class="feature-title">Server monitor (Muxr Pro)</h3>
+            <p class="feature-desc">A vitals row on Sessions shows cpu, memory and the fullest disk. The monitor screen adds load, disks, disk IO and network, a cpu page with per-core use and history, and a process list with filter, sort and signals, which a read-only token cannot send. It needs muxrd 0.5.6 or later with monitoring turned on, and the data travels over your own connection; nothing goes to muxr.app.</p>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18" fill="currentColor"/>
+              </svg>
+            </div>
+            <h3 class="feature-title">Themes</h3>
+            <p class="feature-desc">97 colour schemes, dark and light, applied to the app and the terminal. Muxr Dark, Muxr Light and Gruvbox Dark are free; the rest come with Muxr Pro. A theme credits page names the authors.</p>
+          </article>
         </div>
       </div>
     </section>
@@ -233,9 +263,10 @@
         <div class="section-head">
           <span class="eyebrow">// coding agents</span>
           <h2>Can I check on my coding agents from my phone?</h2>
-          <p>Yes. Run your coding agent, such as Claude Code or Codex, inside zellij or herdr on your own machine, then attach to that session from Muxr and see its real terminal.</p>
+          <p>Yes. Run your coding agent, such as Claude Code or Codex, inside zellij, herdr, tmux or rex on your own machine, then attach to that session from Muxr and see its real terminal.</p>
         </div>
-        <p>On herdr, an agents list shows which agents are blocked, done, working or idle, most urgent first. On zellij the agent appears as a terminal like any other pane, because zellij reports no agents. Muxr does not integrate with any specific agent: it shows the terminal the agent runs in. Push notifications are coming soon.</p>
+        <p>On herdr, tmux and rex, an agents list shows which agents are blocked, done, working or idle, most urgent first. On tmux, agents that wait for the terminal to answer a probe (Claude Code today) are inferred and labelled "(inferred)". On zellij the agent appears as a terminal like any other pane, because zellij reports no agents. Muxr does not integrate with any specific agent: it shows the terminal the agent runs in.
+        Push notifications are coming soon.</p>
         <p><a href="/how-to/claude-code-and-codex-on-your-phone.html">How to use Claude Code and Codex from your phone</a> · <a href="/compare/claude-code-remote-control.html">Muxr and Claude Code Remote Control compared</a></p>
       </div>
     </section>
@@ -248,7 +279,7 @@
         <div class="section-head">
           <span class="eyebrow">// three steps</span>
           <h2>From bare server to pocket terminal</h2>
-          <p>Self-host the source available backend, pair once, and you are driving herdr or zellij from anywhere on your network.</p>
+          <p>Self-host the source available backend, pair once, and you are driving zellij, herdr, tmux or rex from anywhere on your network.</p>
         </div>
 
         <div class="flow-steps">
@@ -256,7 +287,7 @@
             <div class="flow-step-num">01</div>
             <div class="flow-step-body">
               <div class="flow-step-title">Run the server</div>
-              <div class="flow-step-desc">Build or Docker-run <code>muxrd</code> next to your herdr or zellij install — it auto-detects whichever is present. It binds <code>127.0.0.1:50051</code> by default — put the machine on your tailnet and bind its Tailscale address in the setup wizard.</div>
+              <div class="flow-step-desc">Build or Docker-run <code>muxrd</code> next to zellij, herdr, tmux or rex — it auto-detects whichever is available and serves all of them. It binds <code>127.0.0.1:50051</code> by default — put the machine on your tailnet and bind its Tailscale address in the setup wizard.</div>
             </div>
           </div>
           <div class="flow-step">
@@ -295,13 +326,13 @@
               <tr><td></td><th scope="col">Muxr</th><th scope="col">Moshi</th></tr>
             </thead>
             <tbody>
-              <tr><th scope="row">Price model</th><td>Free app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. <a href="/pricing.html">Pricing</a></td><td>Free tier, then Pro. Website: Pro $9.99 per month, $89.99 per year, Lifetime $199 once (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>). App Store: Pro Monthly listed at $6.99, $7.99 and $9.99; Pro Yearly at $69.99 and $89.99; Pro Lifetime $249.00 (<a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>).</td></tr>
+              <tr><th scope="row">Price model</th><td>Free app with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server, the server monitor and every theme. <a href="/pricing.html">Pricing</a></td><td>Free tier, then Pro. Website: Pro $9.99 per month, $89.99 per year, Lifetime $199 once (<a href="https://getmoshi.app/pricing" target="_blank" rel="noopener noreferrer">Moshi pricing page</a>). App Store: Pro Monthly listed at $6.99, $7.99 and $9.99; Pro Yearly at $69.99 and $89.99; Pro Lifetime $249.00 (<a href="https://apps.apple.com/us/app/id6757859949" target="_blank" rel="noopener noreferrer">Moshi App Store listing</a>).</td></tr>
               <tr><th scope="row">Subscription</th><td>None</td><td>Monthly and yearly plans, or a lifetime price (prices in the row above).</td></tr>
               <tr><th scope="row">Connection</th><td>muxrd, a daemon on your own machine; gRPC over TLS with a per-device token. No SSH between app and server. Pairing by QR code.</td><td>SSH, Mosh or Eternal Terminal straight to your host, with no relay (<a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">getmoshi.app</a>).</td></tr>
-              <tr><th scope="row">Server install</th><td>Required: you install muxrd next to zellij or herdr.</td><td>None required; an optional hook adds agent context.</td></tr>
-              <tr><th scope="row">zellij</th><td>Yes</td><td>Yes, with a session picker and shortcut panel.</td></tr>
+              <tr><th scope="row">Server install</th><td>Required: you install muxrd next to zellij, herdr, tmux or rex. tmux needs muxrd 0.5.6 or later; a running Rex server 1.0.1 or newer needs muxrd 0.5.7 or later (0.5.8 or later on macOS).</td><td>None required; an optional hook adds agent context.</td></tr>
+              <tr><th scope="row">zellij</th><td>Yes, zellij 0.45.1 and 0.46.x.</td><td>Yes, with a session picker and shortcut panel.</td></tr>
               <tr><th scope="row">herdr</th><td>Yes, the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.</td><td>Yes, with a workspace picker and shortcut panel.</td></tr>
-              <tr><th scope="row">tmux</th><td><span class="soon">Coming soon</span></td><td>Yes</td></tr>
+              <tr><th scope="row">tmux</th><td>Yes, tmux 3.5a or newer with muxrd 0.5.6 or later. Floating panes need tmux 3.7; moving a pane between tiled and floating needs 3.8.</td><td>Yes</td></tr>
               <tr><th scope="row">Push notifications</th><td><span class="soon">Coming soon</span></td><td>Yes, when agents need you.</td></tr>
             </tbody>
           </table>
@@ -324,15 +355,15 @@
 
         <div class="faq-item">
           <h3>What is Muxr?</h3>
-          <p>Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij and herdr terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to zellij or herdr. <a href="/about.html">More about Muxr</a></p>
+          <p>Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to zellij, herdr, tmux or rex. <a href="/about.html">More about Muxr</a></p>
         </div>
         <div class="faq-item">
-          <h3>Does Muxr support tmux?</h3>
-          <p>tmux support is coming soon. It is not available today. See the <a href="/roadmap.html">roadmap</a>.</p>
+          <h3>Does Muxr support tmux and rex?</h3>
+          <p>Yes. tmux works with tmux 3.5a or newer and muxrd 0.5.6 or later; floating panes need tmux 3.7, and moving a pane between tiled and floating needs 3.8. rex works with a running Rex server 1.0.1 or newer and muxrd 0.5.7 or later (0.5.8 or later on macOS), one pane at a time, with no spaces and no scrolling a rex pane over RPC. See the <a href="/roadmap.html">roadmap</a>.</p>
         </div>
         <div class="faq-item">
           <h3>How much does Muxr cost?</h3>
-          <p>Muxr is free to download, and the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. <a href="/pricing.html">Pricing</a></p>
+          <p>Muxr is free to download, with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pro unlocks more than one server, the server monitor and every theme. <a href="/pricing.html">Pricing</a></p>
         </div>
         <div class="faq-item">
           <h3>Does my traffic go through your servers?</h3>
@@ -340,7 +371,7 @@
         </div>
         <div class="faq-item">
           <h3>Is Muxr related to trymuxr or the @trymuxr/cli npm package?</h3>
-          <p>Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
+          <p>Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
         </div>
         <p><a href="/faq.html">All questions and answers</a></p>
       </div>
@@ -353,8 +384,8 @@
       <div class="container container-narrow">
         <div class="section-head">
           <span class="eyebrow">// session log</span>
-          <h2>It speaks herdr and zellij</h2>
-          <p>The server relays over your multiplexer's native IPC — zellij's Unix-domain sockets or herdr's wire protocol — so what you see on the phone is the real session state.</p>
+          <h2>It speaks zellij, herdr, tmux and rex</h2>
+          <p>The server relays over your multiplexer's native IPC — zellij's Unix-domain sockets, herdr's control and wire sockets, tmux as a normal tmux client, or the Rex server socket — so what you see on the phone is the real session state. It auto-detects whichever of the four is available and serves all of them; <code>--backend</code> restricts it to one. It never starts a Rex server.</p>
         </div>
 
         <div class="terminal-block">
