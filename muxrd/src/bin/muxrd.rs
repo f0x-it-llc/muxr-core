@@ -117,6 +117,11 @@ fn main() -> Result<()> {
 /// Both ring and aws-lc-rs are pulled in transitively (zellij-utils brings
 /// aws-lc-rs, tonic's tls-ring brings ring).  Without an explicit default
 /// provider, rustls 0.23 panics when building the TLS config.
+///
+/// rustls 0.23.48 deprecates the ring provider (it has no post-quantum key
+/// exchange). Moving to another provider changes the server's TLS stack and
+/// is a decision of its own, so the deprecation is acknowledged here.
+#[allow(deprecated)]
 fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -1123,8 +1128,9 @@ fn cmd_status(_bind_override: Option<&str>) -> Result<()> {
             // The control socket is unresponsive.  This does NOT automatically
             // mean the daemon is gone: there is a window during `start
             // --daemonize` where the pidfile already exists (the launcher
-            // recorded the daemon's pid) but the control socket isn't bound yet.  Cross-check the pid before
-            // declaring the daemon dead — `status` must never delete a live
+            // recorded the daemon's pid) but the control socket isn't bound
+            // yet.  Cross-check the pid before declaring the daemon dead —
+            // `status` must never delete a live
             // daemon's pidfile (review Major C).
             match read_pidfile() {
                 Some(pid) if pid_is_alive(pid) => {
@@ -1454,7 +1460,7 @@ mod tests {
     #[test]
     fn cert_identity_self_signed_returns_some() {
         // Install the ring crypto provider so TLS ops work in the test runtime.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        install_crypto_provider();
 
         let result = cert_identity(&CertSource::SelfSigned, &[]);
         assert!(
