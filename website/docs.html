@@ -17,7 +17,7 @@
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="apple-itunes-app" content="app-id=6815185967">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -69,6 +69,7 @@
     <div class="doc-header">
       <span class="eyebrow">Documentation</span>
       <h1>Quick <span>Start</span></h1>
+      <p class="updated">Last updated: 6 December 2026</p>
       <p class="doc-lead">Five steps from a bare server to a terminal on your phone.</p>
     </div>
 
@@ -102,7 +103,14 @@
           <p>Run this on the machine whose sessions you want to reach:</p>
           <div class="code-block"><pre><code>curl -fsSL https://raw.githubusercontent.com/f0x-it-llc/muxr-core/main/install.sh | bash</code></pre></div>
           <p>It installs <code>muxrd</code>, the server, and <code>muxrctl</code>, its setup TUI.</p>
-          <p>Prerequisite: zellij <code>0.45.1</code> or <code>0.46.0</code> (muxrd refuses other versions) or herdr on the server.</p>
+          <p>Prerequisite: at least one of four multiplexers on the server. <code>muxrd</code> detects whichever is installed and serves all of them.</p>
+          <ul>
+            <li><strong>zellij</strong> <code>0.45.1</code> or a later 0.45.x, or 0.46.x; muxrd refuses other versions.</li>
+            <li><strong>herdr</strong>: the herdr 0.9.x server (<code>0.9.0</code> to <code>0.9.5</code>). herdr-core is not supported.</li>
+            <li><strong>tmux</strong> <code>3.5a</code> or newer, with muxrd 0.5.6 or later. Floating panes need tmux 3.7; moving a pane between tiled and floating needs 3.8.</li>
+            <li><strong>rex</strong>: a running Rex server <code>1.0.1</code> or newer, with muxrd 0.5.7 or later (0.5.8 or later on macOS). One pane at a time, no spaces, and no scrolling a rex pane over RPC.</li>
+          </ul>
+          <p>Details for tmux and rex: <a href="advanced.html#tmux-rex">Advanced setup</a>.</p>
         </section>
 
         <section id="tailscale">

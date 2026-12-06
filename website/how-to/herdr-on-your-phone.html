@@ -17,7 +17,7 @@
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -32,7 +32,7 @@
         "headline": "How to use herdr from your phone or tablet",
         "description": "Reach your herdr agents from an iPhone, iPad or Android device: the herdr project's own app, Muxr and community clients, and how to set Muxr up.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {"@id": "https://muxr.app/#organization"},
         "publisher": {"@id": "https://muxr.app/#organization"},
         "mainEntityOfPage": {"@type": "WebPage", "@id": "https://muxr.app/how-to/herdr-on-your-phone.html"}
@@ -99,7 +99,7 @@
     </nav>
 
     <h1>How to use herdr from your phone or tablet</h1>
-    <p class="updated">Last updated: 15 November 2026</p>
+    <p class="updated">Last updated: 6 December 2026</p>
 
     <p class="article-lead">You can reach herdr sessions from a phone with the herdr project's own <a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">mobile app</a>, with Muxr, or with a community client. The herdr mobile app says it <a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">"works with herdr-core"</a>, as published on 15 November 2026.</p>
 
@@ -109,7 +109,7 @@
 
     <h2>Which herdr does Muxr work with?</h2>
     <p>Muxr works with the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.</p>
-    <p>The Muxr server, <code>muxrd</code>, drives a <code>herdr</code> binary that you install yourself, over herdr's public Unix sockets. Version 0.9.0 is the supported floor and 0.9.5 is the newest release tested. <code>muxrd</code> also works with zellij and detects whichever of the two is installed.</p>
+    <p>The Muxr server, <code>muxrd</code>, drives a <code>herdr</code> binary that you install yourself, over herdr's public Unix sockets. Version 0.9.0 is the supported floor and 0.9.5 is the newest release tested. <code>muxrd</code> also works with zellij 0.45.1 and 0.46.x, with tmux 3.5a or newer (<code>muxrd</code> 0.5.6 or later; floating panes need tmux 3.7, moving a pane between tiled and floating needs 3.8) and with a running Rex server 1.0.1 or newer (<code>muxrd</code> 0.5.7 or later, 0.5.8 or later on macOS; one pane at a time, no spaces, no scrolling a rex pane over RPC). It detects whichever of the four is available and serves all of them.</p>
 
     <h2>How do I set it up?</h2>
     <ol>
@@ -124,16 +124,16 @@
     <p>The full walk-through, with screenshots, is the <a href="/docs.html">quick start</a>.</p>
 
     <h2>What can I do once connected?</h2>
-    <p>You can create, rename and close sessions, tabs and panes, switch spaces on herdr, and type into a pane with a key bar for Ctrl, Alt, Esc and the arrows. Muxr shows the terminal that your agent runs in. It does not integrate with any specific agent.</p>
+    <p>A herdr server is one session, so Muxr does not create, rename or kill it from the phone. Inside it you can create, rename and close tabs and panes, switch spaces, and type with the key rail on phones (esc, ctrl, alt and tab keys, an arrow nub, a context key and a panel with tabs and pane actions) or with a hardware keyboard. Zoom and float are not offered on herdr. Muxr shows the terminal that your agent runs in. It does not integrate with any specific agent.</p>
     <p>On herdr, the agents list shows the coding agents running in a session, most urgent first: blocked, then done, working and idle, with a count for each.</p>
-    <p>For a watch-only device, create a read-only token in <code>muxrctl</code>. A read-only token can navigate tabs, panes and spaces and scroll, but it cannot type or change the session.</p>
+    <p>For a watch-only device, create a read-only token in <code>muxrctl</code>. A read-only token can switch tabs, panes and spaces, but it cannot scroll, type or change the session.</p>
 
     <h2>Will my phone alert me when an agent is blocked?</h2>
     <p>Not yet. Push notifications are <span class="soon">Coming soon</span> in Muxr, and the app does not deliver notifications today.</p>
     <p>If alerts are the main thing you need, pick a client that offers them now. According to their own pages, Collie sends push when an agent pauses or finishes, Sherpr gives on-device notifications, and Whip and herdrup offer push through a relay. The table below links each source.</p>
 
     <h2>What other herdr phone clients are there?</h2>
-    <p>The table lists herdr clients as published on 15 November 2026, the herdr project's own app first. "Not stated" means the client's pages say nothing about it. Muxr is free to download, and the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
+    <p>The table lists herdr clients as published on 15 November 2026, the herdr project's own app first. "Not stated" means the client's pages say nothing about it. Muxr is free to download, with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
     <div class="compare-wrap">
       <table class="compare-table">
         <caption>herdr clients for phones and tablets</caption>

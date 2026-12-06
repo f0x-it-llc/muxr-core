@@ -45,9 +45,9 @@ WORD_EXCEPTIONS = {"about.html": (300, 500), "faq.html": (400, 1800)}
 
 PRICE_SENTENCE = ("Muxr Pro is a one-time $19.99 purchase, "
                   "50% off ($9.99) until January 13, 2027.")
-DISAMBIGUATION = ("Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client "
-                  "and is unrelated to the npm package @trymuxr/cli at "
-                  "trymuxr.com.")
+DISAMBIGUATION = ("Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and "
+                  "rex client and is unrelated to the npm package "
+                  "@trymuxr/cli at trymuxr.com.")
 
 # Pages in these sections compare Muxr with other products and must say, in
 # their visible text, who published them.
@@ -70,13 +70,9 @@ OTHER_PRODUCTS = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in [
 # Exact exceptions to the "open source" rule: whole sentences that call Blink
 # Shell open source (CLAIMS.md records it as such, with its source link) and
 # name Muxr only by contrast. Keyed by page; a sentence is exempt only when it
-# equals one of these strings after whitespace normalisation.
+# equals one of these strings after whitespace normalisation. Each entry must
+# be a sentence that is on its page today; drop it when the page changes.
 OPEN_SOURCE_EXCEPTIONS = {
-    "compare/blink-shell.html": {
-        "Blink Shell is a general SSH and Mosh terminal for iPhone and iPad, "
-        "and it is open source under GPL-3.0; Muxr is a zellij and herdr "
-        "client for iOS and Android that needs a daemon on the server.",
-    },
     "compare/index.html": {
         "An open-source SSH and Mosh terminal for iOS against Muxr.",
     },

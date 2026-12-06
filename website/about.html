@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>What is Muxr? · Muxr</title>
-  <meta name="description" content="Muxr is a mobile app that attaches to zellij and herdr sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.">
+  <meta name="description" content="Muxr is a mobile app for zellij, herdr, tmux and rex sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.">
   <link rel="icon" type="image/svg+xml" href="/assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
   <link rel="canonical" href="https://muxr.app/about.html">
@@ -12,12 +12,12 @@
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Muxr">
   <meta property="og:title" content="What is Muxr?">
-  <meta property="og:description" content="Muxr is a mobile app that attaches to zellij and herdr sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.">
+  <meta property="og:description" content="Muxr is a mobile app for zellij, herdr, tmux and rex sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.">
   <meta property="og:url" content="https://muxr.app/about.html">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,9 +30,9 @@
       {
         "@type": "Article",
         "headline": "What is Muxr?",
-        "description": "Muxr is a mobile app that attaches to zellij and herdr sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.",
+        "description": "Muxr is a mobile app for zellij, herdr, tmux and rex sessions on your own machine. Who makes it, how it connects, what it costs and what it is not.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {"@id": "https://muxr.app/#organization"},
         "publisher": {"@id": "https://muxr.app/#organization"},
         "mainEntityOfPage": {"@type": "WebPage", "@id": "https://muxr.app/about.html"}
@@ -97,31 +97,35 @@
     </nav>
 
     <h1>What is Muxr?</h1>
-    <p class="updated">Last updated: 15 November 2026</p>
+    <p class="updated">Last updated: 6 December 2026</p>
 
-    <p class="article-lead">Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij and herdr terminal-multiplexer sessions. It talks to <code>muxrd</code>, a daemon you run on your own machine next to zellij or herdr.</p>
+    <p class="article-lead">Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions. It talks to <code>muxrd</code>, a daemon you run on your own machine next to them.</p>
 
     <h2>Who makes Muxr?</h2>
     <p>Muxr is published by F0X IT LLC. It is source available. The server, <a href="https://github.com/f0x-it-llc/muxr-core" target="_blank" rel="noopener noreferrer">muxr-core</a>, and the app, <a href="https://github.com/f0x-it-llc/muxr-app" target="_blank" rel="noopener noreferrer">muxr-app</a>, are both under the PolyForm Shield License 1.0.0: free for any use, including at work, except to provide a product that competes with Muxr.</p>
 
     <h2>What does Muxr work with?</h2>
-    <p>Muxr works with zellij. Muxr works with the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported. The server detects whichever of zellij and herdr is installed. Without one of them Muxr does nothing, because it is not a general SSH client.</p>
+    <p>muxrd serves whichever of the four is available. Without one, Muxr does nothing: it is not a general SSH client.</p>
     <ul>
-      <li><strong>Phones and tablets:</strong> iOS 15.0 and iPadOS 15.0 or later, and Android 10 or later.</li>
+      <li><strong>zellij:</strong> 0.45.1 and 0.46.x.</li>
+      <li><strong>herdr:</strong> Muxr works with the herdr 0.9.x server (0.9.0 to 0.9.5). herdr-core is not supported.</li>
+      <li><strong>tmux:</strong> 3.5a or newer with muxrd 0.5.6 or later; floating panes need 3.7, moving a pane between tiled and floating 3.8.</li>
+      <li><strong>rex:</strong> a running Rex server 1.0.1 or newer with muxrd 0.5.7 or later (0.5.8 or later on macOS); one pane at a time, no spaces, no scrolling a rex pane over RPC.</li>
+      <li><strong>Phones and tablets:</strong> iOS and iPadOS 15.0 or later, and Android 10 or later.</li>
       <li><strong>Server:</strong> x86_64 Linux, aarch64 Linux and Apple Silicon macOS have pre-built binaries. Intel Macs build from source. Windows is not supported.</li>
-      <li><strong>Not available yet:</strong> tmux support, push notifications, voice input and desktop apps for macOS, Linux and Windows <span class="soon">Coming soon</span></li>
+      <li><strong>Not available yet:</strong> push notifications, voice input and desktop apps for macOS, Linux and Windows <span class="soon">Coming soon</span></li>
     </ul>
 
     <h2>How does Muxr connect?</h2>
     <p>The app talks to <code>muxrd</code> over gRPC protected by TLS, signed in with a per-device bearer token. No SSH is used between the app and the server. You pair a phone by scanning a QR code shown by <code>muxrctl</code>.</p>
-    <p>The server listens on 127.0.0.1:50051 by default. A tailnet such as Tailscale is the recommended way to reach it from a phone; a LAN address or a public domain also work. Terminal traffic goes from the phone to your own server and does not pass through any server run by F0X IT LLC. The <a href="/docs.html">quick start</a> walks through the setup.</p>
+    <p>The server listens on 127.0.0.1:50051 by default. A tailnet such as Tailscale is the recommended way to reach it from a phone; a LAN address or a public domain also work. Terminal traffic goes from the phone to your own server and does not pass through any server run by F0X IT LLC.</p>
 
     <h2>What does Muxr cost?</h2>
-    <p>Muxr is free to download, and the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
-    <p>Pro unlocks more than one server. There is no subscription, and the purchase is made through the App Store or Google Play. The <code>muxrd</code> server is free to use under its licence; you host it yourself.</p>
+    <p>Muxr is free to download, with every terminal and session feature, one server and three themes. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.</p>
+    <p>Pro unlocks more than one server, the server monitor and every theme. There is no subscription; you buy it through the App Store or Google Play. The <code>muxrd</code> server is free to use under its licence; you host it yourself.</p>
 
     <h2>Is Muxr related to trymuxr or @trymuxr/cli?</h2>
-    <p>Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
+    <p>Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
 
     <h2>Where can I get Muxr?</h2>
     <p>Get the app from the <a href="https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967" target="_blank" rel="noopener noreferrer">App Store</a> or <a href="https://play.google.com/store/apps/details?id=com.it.f0x.muxr" target="_blank" rel="noopener noreferrer">Google Play</a>, then install the server from the <a href="/docs.html">quick start</a>. Questions go to <a href="mailto:support@muxr.app">support@muxr.app</a>.</p>

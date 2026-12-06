@@ -25,8 +25,21 @@ Work through the list top to bottom. A page that misses an item is not done.
 - [ ] Muxr is "source available". Never write the hyphenated or spaced
       open-source phrase about Muxr. (It is correct for a product CLAIMS.md
       records as open-source, such as Blink Shell, with its source link.)
-- [ ] tmux, push notifications, voice input and desktop apps are "coming soon"
-      with no date. Use the `.soon` badge in tables.
+- [ ] Muxr works with four multiplexers: zellij, herdr, tmux and rex. Name
+      them in that order. Wherever a page says what Muxr works with, give the
+      versions and limits from CLAIMS.md "What it works with", and the minimum
+      muxrd version wherever CLAIMS.md gives one: zellij 0.45.1 and 0.46.x;
+      the herdr 0.9.x server (0.9.0 to 0.9.5), never herdr-core; tmux 3.5a or
+      newer with muxrd 0.5.6 or later (floating panes need tmux 3.7, moving a
+      pane between tiled and floating needs 3.8); a running Rex server 1.0.1
+      or newer with muxrd 0.5.7 or later (0.5.8 or later on macOS), one pane at
+      a time, no spaces, no scrolling a rex pane over RPC. Never call tmux or
+      rex "coming soon".
+- [ ] Push notifications, voice input and desktop apps are "coming soon" with
+      no date. Use the `.soon` badge in tables.
+- [ ] No dated first-mover statement ("the first", "first to", "before any
+      other") about Muxr unless CLAIMS.md holds that exact sentence with a date
+      and a source. Copy it verbatim; never write one of your own.
 - [ ] Where the price appears, use this sentence verbatim:
       `Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027.`
 - [ ] Where the name could be confused with trymuxr, use the sentence from
@@ -134,6 +147,9 @@ Fixed, so pages can link to siblings before they exist.
   zellij-on-iphone-and-ipad.html
   zellij-on-android.html
   herdr-on-your-phone.html
+  tmux-on-your-phone.html
+  rex-on-your-phone.html
+  rex-on-android.html
   claude-code-and-codex-on-your-phone.html
 
 /compare/
@@ -154,6 +170,7 @@ Fixed, so pages can link to siblings before they exist.
 /best/
   zellij-mobile-clients.html
   herdr-mobile-clients.html
+  rex-mobile-clients.html
   apps-for-coding-agents-on-your-phone.html
 ```
 

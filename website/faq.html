@@ -3,21 +3,21 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Muxr FAQ: zellij and herdr on your phone · Muxr</title>
-  <meta name="description" content="Short answers about Muxr: zellij and herdr on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and how it compares with other apps.">
+  <title>Muxr FAQ: zellij, herdr, tmux and rex on your phone · Muxr</title>
+  <meta name="description" content="Short answers about Muxr: zellij, herdr, tmux and rex on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and other apps.">
   <link rel="icon" type="image/svg+xml" href="/assets/img/logo.svg">
   <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
   <link rel="canonical" href="https://muxr.app/faq.html">
   <link rel="alternate" type="text/markdown" href="/faq.html.md">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Muxr">
-  <meta property="og:title" content="Muxr FAQ: zellij and herdr on your phone">
-  <meta property="og:description" content="Short answers about Muxr: zellij and herdr on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and how it compares with other apps.">
+  <meta property="og:title" content="Muxr FAQ: zellij, herdr, tmux and rex on your phone">
+  <meta property="og:description" content="Short answers about Muxr: zellij, herdr, tmux and rex on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and other apps.">
   <meta property="og:url" content="https://muxr.app/faq.html">
   <meta property="og:image" content="https://muxr.app/assets/img/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Muxr, a zellij and herdr terminal client for iPhone, iPad and Android">
+  <meta property="og:image:alt" content="Muxr, a zellij, herdr, tmux and rex terminal client for iPhone, iPad and Android">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -29,10 +29,10 @@
     "@graph": [
       {
         "@type": "Article",
-        "headline": "Muxr FAQ: zellij and herdr on your phone",
-        "description": "Short answers about Muxr: zellij and herdr on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and how it compares with other apps.",
+        "headline": "Muxr FAQ: zellij, herdr, tmux and rex on your phone",
+        "description": "Short answers about Muxr: zellij, herdr, tmux and rex on iPhone, iPad and Android, coding agents, setup, price, licence, privacy and other apps.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-24",
+        "dateModified": "2026-12-06",
         "author": {
           "@id": "https://muxr.app/#organization"
         },
@@ -56,7 +56,7 @@
           {
             "@type": "ListItem",
             "position": 2,
-            "name": "Muxr FAQ: zellij and herdr on your phone",
+            "name": "Muxr FAQ: zellij, herdr, tmux and rex on your phone",
             "item": "https://muxr.app/faq.html"
           }
         ]
@@ -69,7 +69,7 @@
             "name": "What is Muxr?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij and herdr terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to zellij or herdr. More about Muxr"
+              "text": "Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to them. More about Muxr"
             }
           },
           {
@@ -85,7 +85,7 @@
             "name": "Is Muxr related to trymuxr or the @trymuxr/cli npm package?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com."
+              "text": "Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com."
             }
           },
           {
@@ -93,7 +93,7 @@
             "name": "Which phones and tablets does Muxr run on, and which OS versions?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Muxr runs on iPhone and iPad with iOS 15.0 or iPadOS 15.0 or later, and on Android phones and tablets with Android 10 or later. Get it from the App Store or Google Play."
+              "text": "Muxr runs on iPhone and iPad with iOS or iPadOS 15.0 or later, and on Android phones and tablets with Android 10 or later. Get it from the App Store or Google Play."
             }
           },
           {
@@ -109,7 +109,7 @@
             "name": "Does Muxr work with zellij?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. muxrd works with zellij 0.45.1 and 0.46.0. The how-to guides cover iPhone and iPad and Android."
+              "text": "Yes. muxrd works with zellij 0.45.1 and 0.46.x. The how-to guides cover iPhone and iPad and Android."
             }
           },
           {
@@ -125,15 +125,23 @@
             "name": "Does Muxr support tmux?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "tmux support is coming soon. It is not available today. See the roadmap."
+              "text": "Yes, since muxrd 0.5.6, with tmux 3.5a or newer. Floating panes need tmux 3.7; moving a pane between tiled and floating needs 3.8."
             }
           },
           {
             "@type": "Question",
-            "name": "Can I use Muxr without zellij or herdr?",
+            "name": "Does Muxr work with Rex?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "No. Without zellij or herdr on the server Muxr does nothing, because it is not a general SSH client. The server detects whichever of the two is installed."
+              "text": "Yes, since muxrd 0.5.7 (0.5.8 on macOS), with a running Rex server 1.0.1 or newer. On rex Muxr shows one pane at a time, Rex has no spaces, and muxrd cannot scroll a rex pane over RPC."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I use Muxr without zellij, herdr, tmux or rex?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "No. Without one of the four on the server Muxr does nothing: it is not a general SSH client. muxrd serves whichever is available."
             }
           },
           {
@@ -157,7 +165,7 @@
             "name": "What does the agents list show, and on which backend?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "On herdr, Muxr lists the coding agents running in a session, most urgent first (blocked, then done, working, idle), with counts. On zellij there is no agents list, because zellij reports no agents; an agent running in a zellij pane appears as a terminal like any other pane."
+              "text": "On herdr, tmux and rex, Muxr lists the coding agents running in a session, most urgent first (blocked, then done, working, idle), with counts. On tmux, agents that wait on a terminal probe (Claude Code today) are labelled (inferred). zellij reports no agents, so there an agent appears as a terminal like any other pane."
             }
           },
           {
@@ -165,7 +173,7 @@
             "name": "Does Muxr notify me when an agent needs input?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Not today. Push notifications are coming soon, and the app does not deliver notifications yet. See the roadmap."
+              "text": "Not today. Push notifications are coming soon. See the roadmap."
             }
           },
           {
@@ -213,7 +221,7 @@
             "name": "Do I need to open a port?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "With a tailnet you bind muxrd to the server's tailnet address on port 50051, as the quick start shows. The default address, 127.0.0.1:50051, is unreachable from a phone. A public domain exposes muxrd to the open internet and is the least recommended route. Advanced setup"
+              "text": "With a tailnet you bind muxrd to the server's tailnet address on port 50051, as the quick start shows. The default, 127.0.0.1:50051, is unreachable from a phone. A public domain exposes muxrd to the open internet and is the least recommended route. Advanced setup"
             }
           },
           {
@@ -229,7 +237,7 @@
             "name": "Can I connect to more than one server?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes, with Muxr Pro. The free app is the full app with one server. Pricing"
+              "text": "Yes, with Muxr Pro. The free app has one server. Pricing"
             }
           },
           {
@@ -237,7 +245,7 @@
             "name": "How much does Muxr cost?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Muxr is free to download, and the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pricing"
+              "text": "Muxr is free to download. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. Pricing"
             }
           },
           {
@@ -253,7 +261,7 @@
             "name": "What does the free version include?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "The free app is the full app with one server. The muxrd server is free to use under its licence, and you host it yourself."
+              "text": "The free app has every terminal and session feature, with one server and three themes. The muxrd server is free to use under its licence; you host it yourself."
             }
           },
           {
@@ -261,7 +269,23 @@
             "name": "What does Pro add?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Pro unlocks more than one server, with saved servers you can switch between."
+              "text": "Pro unlocks more than one server, with saved servers you can switch between, the server monitor and every theme."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What is the server monitor and what does it need?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "A Muxr Pro screen with your server's cpu, load, memory, disks, disk IO, network and processes. It needs muxrd 0.5.6 or later with monitoring turned on; it is off by default. Nothing goes to muxr.app."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can I change the theme?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. 97 colour schemes, dark and light, restyle the app and the terminal; Muxr Dark, Muxr Light and Gruvbox Dark are free, the rest need Muxr Pro."
             }
           },
           {
@@ -277,7 +301,7 @@
             "name": "Can I use Muxr at work?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Yes. Both the app and the server are free to use at work under the PolyForm Shield License 1.0.0. The one limit is that you may not use them to provide a product that competes with Muxr."
+              "text": "Yes. The PolyForm Shield License 1.0.0 covers work use of the app and the server; its one limit is on providing a product that competes with Muxr."
             }
           },
           {
@@ -301,7 +325,7 @@
             "name": "How does the app tell me a newer muxrd exists?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "When the server reports a newer release, server settings in the app shows the muxrd version with a chip that reads \"<version> available\". After you connect or switch servers, the app bar also shows \"muxrd <version> is available\" for six seconds, once per connect. The app does not update the server; it only shows what the server reports."
+              "text": "When the server reports a newer release, server settings shows a chip reading \"<version> available\" by the muxrd version, and after a connect or server switch the app bar shows \"muxrd <version> is available\" for six seconds, once per connect. The app only shows what the server reports; it does not update the server. Usage guide"
             }
           },
           {
@@ -309,7 +333,7 @@
             "name": "Does muxrd contact any outside service by itself?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "From version 0.5.5, muxrd asks the project's release page on GitHub once a day whether a newer version exists. The request comes from your own server, goes to the code host and not to muxr.app, and carries only a muxrd/<version> user agent. Nothing is downloaded or installed. To turn it off, set update_check = false in the config file or set the environment variable MUXRD_UPDATE_CHECK to off."
+              "text": "From version 0.5.5, muxrd asks the project's release page on GitHub once a day whether a newer version exists. The request comes from your own server, goes to the code host, not muxr.app, and carries only a muxrd/<version> user agent. Nothing is downloaded or installed. To turn it off, set update_check = false in the config file or the environment variable MUXRD_UPDATE_CHECK to off. Advanced setup"
             }
           },
           {
@@ -325,7 +349,7 @@
             "name": "What does a read-only token allow?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "A read-only token can navigate tabs, panes and spaces, scroll, and resize its own terminal. It cannot type or change the session."
+              "text": "A read-only token can never type, or change or close anything. What it can move around in depends on the multiplexer: on tmux it can only watch."
             }
           },
           {
@@ -349,7 +373,7 @@
             "name": "How is Muxr different from Moshi?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "As published on 15 November 2026, Moshi connects by SSH, Mosh or Eternal Terminal and needs no server install, while Muxr needs muxrd and uses no SSH. In our judgement Moshi is the better pick if you need tmux today, push notifications, voice input or Apple Watch. Compare in detail"
+              "text": "As published on 15 November 2026, Moshi connects by SSH, Mosh or Eternal Terminal and needs no server install, while Muxr needs muxrd and uses no SSH. In our judgement Moshi is the better pick if you need push notifications, voice input or Apple Watch. Compare in detail"
             }
           },
           {
@@ -357,7 +381,7 @@
             "name": "How is Muxr different from Termius or Blink Shell?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "As published on 15 November 2026, Termius is a general SSH client for desktop and mobile, and Blink Shell is a terminal for iOS with SSH and Mosh. Muxr is not a general SSH client and attaches to zellij and herdr sessions. Read the Termius comparison or the Blink Shell comparison."
+              "text": "As published on 15 November 2026, Termius is a general SSH client for desktop and mobile, and Blink Shell is a terminal for iOS with SSH and Mosh. Muxr is not a general SSH client and attaches to zellij, herdr, tmux and rex sessions. Read the Termius comparison or the Blink Shell comparison."
             }
           },
           {
@@ -373,7 +397,7 @@
             "name": "How is Muxr different from the Herdr mobile app?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "As published on 15 November 2026, the Herdr mobile app is free, made by the herdr project and connects over SSH to herdr-core. Muxr works with the herdr 0.9.x server, not herdr-core, and also works with zellij. In our judgement the Herdr mobile app is the better pick if you run herdr-core. Compare in detail"
+              "text": "As published on 15 November 2026, the Herdr mobile app is free, made by the herdr project and connects over SSH to herdr-core. Muxr works with the herdr 0.9.x server, not herdr-core, and also works with zellij, tmux and rex. In our judgement the Herdr mobile app is the better pick if you run herdr-core. Compare in detail"
             }
           },
           {
@@ -381,7 +405,7 @@
             "name": "What if pairing fails or the QR code will not scan?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Check that muxrd is running, that the phone can reach the server and that the token has not been revoked. If the camera cannot read the code, enter the server address and token by hand on the Connect screen. Support: pairing fails"
+              "text": "Check that muxrd is running, the phone can reach the server and the token is not revoked. If the camera cannot read the code, type the server address and token on the Connect screen. Support: pairing fails"
             }
           },
           {
@@ -389,7 +413,7 @@
             "name": "What does a TLS fingerprint mismatch mean?",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "The certificate the server presents no longer matches the fingerprint the app pinned, usually because the self-signed certificate was regenerated. If the change was intentional, remove the saved server in the app and pair again by QR. Support: TLS fingerprint mismatch"
+              "text": "The certificate the server presents no longer matches the fingerprint the app pinned, usually because the self-signed certificate was regenerated. If you meant the change, remove the saved server and pair again by QR. Support: TLS fingerprint mismatch"
             }
           },
           {
@@ -450,20 +474,20 @@
     <nav class="breadcrumb" aria-label="Breadcrumb">
       <ol>
         <li><a href="/index.html">Home</a></li>
-        <li><span aria-current="page">Muxr FAQ: zellij and herdr on your phone</span></li>
+        <li><span aria-current="page">Muxr FAQ: zellij, herdr, tmux and rex on your phone</span></li>
       </ol>
     </nav>
 
-    <h1>Muxr FAQ: zellij and herdr on your phone</h1>
-    <p class="updated">Last updated: 24 November 2026</p>
+    <h1>Muxr FAQ: zellij, herdr, tmux and rex on your phone</h1>
+    <p class="updated">Last updated: 6 December 2026</p>
 
-    <p class="article-lead">Muxr is a mobile app that attaches to zellij and herdr sessions on your own machine, with a daemon called muxrd on that machine. These short answers cover what it works with, how it connects, what it costs and how it differs from other apps.</p>
+    <p class="article-lead">Short answers about Muxr, a mobile app for zellij, herdr, tmux and rex sessions on your own machine.</p>
 
     <h2 id="basics">What is Muxr, in short?</h2>
 
     <div class="faq-item">
       <h3 id="what-is-muxr">What is Muxr?</h3>
-      <p>Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij and herdr terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to zellij or herdr. <a href="/about.html">More about Muxr</a></p>
+      <p>Muxr is a mobile app for iPhone, iPad and Android phones and tablets that attaches to remote zellij, herdr, tmux and rex terminal-multiplexer sessions. It talks to muxrd, a daemon you run on your own machine next to them. <a href="/about.html">More about Muxr</a></p>
     </div>
 
     <div class="faq-item">
@@ -473,12 +497,12 @@
 
     <div class="faq-item">
       <h3 id="trymuxr">Is Muxr related to trymuxr or the @trymuxr/cli npm package?</h3>
-      <p>Muxr by F0X IT LLC (muxr.app) is a zellij and herdr client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
+      <p>Muxr by F0X IT LLC (muxr.app) is a zellij, herdr, tmux and rex client and is unrelated to the npm package @trymuxr/cli at trymuxr.com.</p>
     </div>
 
     <div class="faq-item">
       <h3 id="platforms">Which phones and tablets does Muxr run on, and which OS versions?</h3>
-      <p>Muxr runs on iPhone and iPad with iOS 15.0 or iPadOS 15.0 or later, and on Android phones and tablets with Android 10 or later. Get it from the <a href="https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967" target="_blank" rel="noopener noreferrer">App Store</a> or <a href="https://play.google.com/store/apps/details?id=com.it.f0x.muxr" target="_blank" rel="noopener noreferrer">Google Play</a>.</p>
+      <p>Muxr runs on iPhone and iPad with iOS or iPadOS 15.0 or later, and on Android phones and tablets with Android 10 or later. Get it from the <a href="https://apps.apple.com/app/muxr-zellij-herdr-client/id6815185967" target="_blank" rel="noopener noreferrer">App Store</a> or <a href="https://play.google.com/store/apps/details?id=com.it.f0x.muxr" target="_blank" rel="noopener noreferrer">Google Play</a>.</p>
     </div>
 
     <div class="faq-item">
@@ -490,7 +514,7 @@
 
     <div class="faq-item">
       <h3 id="zellij">Does Muxr work with zellij?</h3>
-      <p>Yes. muxrd works with zellij 0.45.1 and 0.46.0. The how-to guides cover <a href="/how-to/zellij-on-iphone-and-ipad.html">iPhone and iPad</a> and <a href="/how-to/zellij-on-android.html">Android</a>.</p>
+      <p>Yes. muxrd works with zellij 0.45.1 and 0.46.x. The how-to guides cover <a href="/how-to/zellij-on-iphone-and-ipad.html">iPhone and iPad</a> and <a href="/how-to/zellij-on-android.html">Android</a>.</p>
     </div>
 
     <div class="faq-item">
@@ -500,12 +524,17 @@
 
     <div class="faq-item">
       <h3 id="tmux">Does Muxr support tmux?</h3>
-      <p>tmux support is coming soon. It is not available today. See the <a href="/roadmap.html">roadmap</a>.</p>
+      <p>Yes, since muxrd 0.5.6, with tmux 3.5a or newer. Floating panes need tmux 3.7; moving a pane between tiled and floating needs 3.8.</p>
     </div>
 
     <div class="faq-item">
-      <h3 id="without-multiplexer">Can I use Muxr without zellij or herdr?</h3>
-      <p>No. Without zellij or herdr on the server Muxr does nothing, because it is not a general SSH client. The server detects whichever of the two is installed.</p>
+      <h3 id="rex">Does Muxr work with Rex?</h3>
+      <p>Yes, since muxrd 0.5.7 (0.5.8 on macOS), with a running Rex server 1.0.1 or newer. On rex Muxr shows one pane at a time, Rex has no spaces, and muxrd cannot scroll a rex pane over RPC.</p>
+    </div>
+
+    <div class="faq-item">
+      <h3 id="without-multiplexer">Can I use Muxr without zellij, herdr, tmux or rex?</h3>
+      <p>No. Without one of the four on the server Muxr does nothing: it is not a general SSH client. muxrd serves whichever is available.</p>
     </div>
 
     <div class="faq-item">
@@ -522,12 +551,12 @@
 
     <div class="faq-item">
       <h3 id="agents-list">What does the agents list show, and on which backend?</h3>
-      <p>On herdr, Muxr lists the coding agents running in a session, most urgent first (blocked, then done, working, idle), with counts. On zellij there is no agents list, because zellij reports no agents; an agent running in a zellij pane appears as a terminal like any other pane.</p>
+      <p>On herdr, tmux and rex, Muxr lists the coding agents running in a session, most urgent first (blocked, then done, working, idle), with counts. On tmux, agents that wait on a terminal probe (Claude Code today) are labelled (inferred). zellij reports no agents, so there an agent appears as a terminal like any other pane.</p>
     </div>
 
     <div class="faq-item">
       <h3 id="notifications">Does Muxr notify me when an agent needs input?</h3>
-      <p>Not today. Push notifications are coming soon, and the app does not deliver notifications yet. See the <a href="/roadmap.html">roadmap</a>.</p>
+      <p>Not today. Push notifications are coming soon. See the <a href="/roadmap.html">roadmap</a>.</p>
     </div>
 
     <div class="faq-item">
@@ -559,7 +588,7 @@
 
     <div class="faq-item">
       <h3 id="open-a-port">Do I need to open a port?</h3>
-      <p>With a tailnet you bind muxrd to the server's tailnet address on port 50051, as the quick start shows. The default address, 127.0.0.1:50051, is unreachable from a phone. A public domain exposes muxrd to the open internet and is the least recommended route. <a href="/advanced.html">Advanced setup</a></p>
+      <p>With a tailnet you bind muxrd to the server's tailnet address on port 50051, as the quick start shows. The default, 127.0.0.1:50051, is unreachable from a phone. A public domain exposes muxrd to the open internet and is the least recommended route. <a href="/advanced.html">Advanced setup</a></p>
     </div>
 
     <div class="faq-item">
@@ -569,14 +598,14 @@
 
     <div class="faq-item">
       <h3 id="multiple-servers">Can I connect to more than one server?</h3>
-      <p>Yes, with Muxr Pro. The free app is the full app with one server. <a href="/pricing.html">Pricing</a></p>
+      <p>Yes, with Muxr Pro. The free app has one server. <a href="/pricing.html">Pricing</a></p>
     </div>
 
     <h2 id="price-licence">What does Muxr cost, and what is the licence?</h2>
 
     <div class="faq-item">
       <h3 id="cost">How much does Muxr cost?</h3>
-      <p>Muxr is free to download, and the free app is the full app with one server. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. <a href="/pricing.html">Pricing</a></p>
+      <p>Muxr is free to download. Muxr Pro is a one-time $19.99 purchase, 50% off ($9.99) until January 13, 2027. <a href="/pricing.html">Pricing</a></p>
     </div>
 
     <div class="faq-item">
@@ -586,12 +615,22 @@
 
     <div class="faq-item">
       <h3 id="free-version">What does the free version include?</h3>
-      <p>The free app is the full app with one server. The muxrd server is free to use under its licence, and you host it yourself.</p>
+      <p>The free app has every terminal and session feature, with one server and three themes. The muxrd server is free to use under its licence; you host it yourself.</p>
     </div>
 
     <div class="faq-item">
       <h3 id="pro">What does Pro add?</h3>
-      <p>Pro unlocks more than one server, with saved servers you can switch between.</p>
+      <p>Pro unlocks more than one server, with saved servers you can switch between, the server monitor and every theme.</p>
+    </div>
+
+    <div class="faq-item">
+      <h3 id="server-monitor">What is the server monitor and what does it need?</h3>
+      <p>A Muxr Pro screen with your server's cpu, load, memory, disks, disk IO, network and processes. It needs muxrd 0.5.6 or later with monitoring turned on; it is off by default. Nothing goes to muxr.app.</p>
+    </div>
+
+    <div class="faq-item">
+      <h3 id="themes">Can I change the theme?</h3>
+      <p>Yes. 97 colour schemes, dark and light, restyle the app and the terminal; Muxr Dark, Muxr Light and Gruvbox Dark are free, the rest need Muxr Pro.</p>
     </div>
 
     <div class="faq-item">
@@ -601,7 +640,7 @@
 
     <div class="faq-item">
       <h3 id="at-work">Can I use Muxr at work?</h3>
-      <p>Yes. Both the app and the server are free to use at work under the PolyForm Shield License 1.0.0. The one limit is that you may not use them to provide a product that competes with Muxr.</p>
+      <p>Yes. The PolyForm Shield License 1.0.0 covers work use of the app and the server; its one limit is on providing a product that competes with Muxr.</p>
     </div>
 
     <h2 id="security-privacy">Is Muxr secure and private?</h2>
@@ -618,12 +657,12 @@
 
     <div class="faq-item">
       <h3 id="update-notice">How does the app tell me a newer muxrd exists?</h3>
-      <p>When the server reports a newer release, server settings in the app shows the muxrd version with a chip that reads <code>&lt;version&gt; available</code>. After you connect or switch servers, the app bar also shows <code>muxrd &lt;version&gt; is available</code> for six seconds, once per connect. The app does not update the server; it only shows what the server reports. <a href="/guide.html#settings">Usage guide</a></p>
+      <p>When the server reports a newer release, server settings shows a chip reading <code>&lt;version&gt; available</code> by the muxrd version, and after a connect or server switch the app bar shows <code>muxrd &lt;version&gt; is available</code> for six seconds, once per connect. The app only shows what the server reports; it does not update the server. <a href="/guide.html#settings">Usage guide</a></p>
     </div>
 
     <div class="faq-item">
       <h3 id="outside-contact">Does muxrd contact any outside service by itself?</h3>
-      <p>From version 0.5.5, <code>muxrd</code> asks the project's release page on GitHub once a day whether a newer version exists. The request comes from your own server, goes to the code host and not to muxr.app, and carries only a <code>muxrd/&lt;version&gt;</code> user agent. Nothing is downloaded or installed. To turn it off, set <code>update_check = false</code> in the config file or set the environment variable <code>MUXRD_UPDATE_CHECK</code> to <code>off</code>. <a href="/advanced.html#update-check">Advanced setup</a></p>
+      <p>From version 0.5.5, <code>muxrd</code> asks the project's release page on GitHub once a day whether a newer version exists. The request comes from your own server, goes to the code host, not muxr.app, and carries only a <code>muxrd/&lt;version&gt;</code> user agent. Nothing is downloaded or installed. To turn it off, set <code>update_check = false</code> in the config file or the environment variable <code>MUXRD_UPDATE_CHECK</code> to <code>off</code>. <a href="/advanced.html#update-check">Advanced setup</a></p>
     </div>
 
     <div class="faq-item">
@@ -633,7 +672,7 @@
 
     <div class="faq-item">
       <h3 id="read-only">What does a read-only token allow?</h3>
-      <p>A read-only token can navigate tabs, panes and spaces, scroll, and resize its own terminal. It cannot type or change the session.</p>
+      <p>A read-only token can never type, or change or close anything. What it can move around in depends on the multiplexer: on tmux it can only watch.</p>
     </div>
 
     <div class="faq-item">
@@ -650,12 +689,12 @@
 
     <div class="faq-item">
       <h3 id="moshi">How is Muxr different from Moshi?</h3>
-      <p>As published on 15 November 2026, <a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">Moshi</a> connects by SSH, Mosh or Eternal Terminal and needs no server install, while Muxr needs muxrd and uses no SSH. In our judgement Moshi is the better pick if you need tmux today, push notifications, voice input or Apple Watch. <a href="/compare/moshi.html">Compare in detail</a></p>
+      <p>As published on 15 November 2026, <a href="https://getmoshi.app/" target="_blank" rel="noopener noreferrer">Moshi</a> connects by SSH, Mosh or Eternal Terminal and needs no server install, while Muxr needs muxrd and uses no SSH. In our judgement Moshi is the better pick if you need push notifications, voice input or Apple Watch. <a href="/compare/moshi.html">Compare in detail</a></p>
     </div>
 
     <div class="faq-item">
       <h3 id="termius-blink">How is Muxr different from Termius or Blink Shell?</h3>
-      <p>As published on 15 November 2026, <a href="https://termius.com/" target="_blank" rel="noopener noreferrer">Termius</a> is a general SSH client for desktop and mobile, and <a href="https://blink.sh/" target="_blank" rel="noopener noreferrer">Blink Shell</a> is a terminal for iOS with SSH and Mosh. Muxr is not a general SSH client and attaches to zellij and herdr sessions. Read the <a href="/compare/termius.html">Termius comparison</a> or the <a href="/compare/blink-shell.html">Blink Shell comparison</a>.</p>
+      <p>As published on 15 November 2026, <a href="https://termius.com/" target="_blank" rel="noopener noreferrer">Termius</a> is a general SSH client for desktop and mobile, and <a href="https://blink.sh/" target="_blank" rel="noopener noreferrer">Blink Shell</a> is a terminal for iOS with SSH and Mosh. Muxr is not a general SSH client and attaches to zellij, herdr, tmux and rex sessions. Read the <a href="/compare/termius.html">Termius comparison</a> or the <a href="/compare/blink-shell.html">Blink Shell comparison</a>.</p>
     </div>
 
     <div class="faq-item">
@@ -665,19 +704,19 @@
 
     <div class="faq-item">
       <h3 id="herdr-mobile">How is Muxr different from the Herdr mobile app?</h3>
-      <p>As published on 15 November 2026, the <a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">Herdr mobile app</a> is free, made by the herdr project and connects over SSH to herdr-core. Muxr works with the herdr 0.9.x server, not herdr-core, and also works with zellij. In our judgement the Herdr mobile app is the better pick if you run herdr-core. <a href="/compare/herdr-mobile.html">Compare in detail</a></p>
+      <p>As published on 15 November 2026, the <a href="https://herdr.dev/mobile" target="_blank" rel="noopener noreferrer">Herdr mobile app</a> is free, made by the herdr project and connects over SSH to herdr-core. Muxr works with the herdr 0.9.x server, not herdr-core, and also works with zellij, tmux and rex. In our judgement the Herdr mobile app is the better pick if you run herdr-core. <a href="/compare/herdr-mobile.html">Compare in detail</a></p>
     </div>
 
     <h2 id="troubleshooting">What if something goes wrong?</h2>
 
     <div class="faq-item">
       <h3 id="pairing-fails">What if pairing fails or the QR code will not scan?</h3>
-      <p>Check that muxrd is running, that the phone can reach the server and that the token has not been revoked. If the camera cannot read the code, enter the server address and token by hand on the Connect screen. <a href="/support.html#faq">Support: pairing fails</a></p>
+      <p>Check that muxrd is running, the phone can reach the server and the token is not revoked. If the camera cannot read the code, type the server address and token on the Connect screen. <a href="/support.html#faq">Support: pairing fails</a></p>
     </div>
 
     <div class="faq-item">
       <h3 id="tls-mismatch">What does a TLS fingerprint mismatch mean?</h3>
-      <p>The certificate the server presents no longer matches the fingerprint the app pinned, usually because the self-signed certificate was regenerated. If the change was intentional, remove the saved server in the app and pair again by QR. <a href="/support.html#faq">Support: TLS fingerprint mismatch</a></p>
+      <p>The certificate the server presents no longer matches the fingerprint the app pinned, usually because the self-signed certificate was regenerated. If you meant the change, remove the saved server and pair again by QR. <a href="/support.html#faq">Support: TLS fingerprint mismatch</a></p>
     </div>
 
     <div class="faq-item">
