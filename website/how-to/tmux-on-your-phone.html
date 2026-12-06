@@ -151,7 +151,7 @@
       <li>Open a session's info button for its layout, clients, agents and a pane map, with attach (view only with a read-only token), and rename and kill where the session allows them.</li>
       <li>On a tablet, keep a persistent pane rail beside the terminal, and see the session list and its detail side by side.</li>
     </ul>
-    <p>A read-only token can navigate tabs and panes, scroll, and resize its own terminal, but it cannot type or change the session.</p>
+    <p>On tmux, a read-only token can only watch: it follows the session's window and pane, and its own view redraws at its size. tmux focus is shared by all the session's clients, so it cannot switch tabs or panes or zoom. Its scroll-wheel input is dropped, and it cannot type or change the session.</p>
 
     <h2>Does Muxr show the coding agents in tmux?</h2>
     <p>Yes. tmux reports agents, so Muxr lists the coding agents running in a session, most urgent first: blocked, then done, working and idle, with counts. Agents that wait for the terminal to answer a probe (Claude Code today) are inferred and labelled "(inferred)".</p>

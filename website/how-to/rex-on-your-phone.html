@@ -136,7 +136,7 @@
       <li>on macOS, <code>~/Library/Application Support/rex/server.sock</code></li>
       <li><code>~/.local/state/rex/run/server.sock</code></li>
     </ol>
-    <p><code>muxrd</code> finds the Rex socket on macOS from 0.5.8, so a Mac needs that release or later. <code>--backend rex</code> restricts <code>muxrd</code> to Rex. <a href="/advanced.html#tmux-rex">Advanced setup</a> has the details.</p>
+    <p>Run <code>muxrd</code> as the socket's owner, with no group or other access to the socket or its directory. <code>muxrd</code> finds the Rex socket on macOS from 0.5.8, so a Mac needs that release or later. <code>--backend rex</code> restricts <code>muxrd</code> to Rex. <a href="/advanced.html#tmux-rex">Advanced setup</a> has the details.</p>
 
     <h2>What can I do on Rex from my phone?</h2>
     <ul>
@@ -159,7 +159,7 @@
     </ul>
 
     <h2>Can someone watch without typing?</h2>
-    <p>Yes. Create a read-only token in <code>muxrctl</code> and pair the other phone with it. A read-only token can navigate tabs and panes and resize its own terminal, but it cannot type or change the session.</p>
+    <p>Yes. Create a read-only token in <code>muxrctl</code> and pair the other phone with it. A read-only token can switch tabs and panes, but cannot scroll, type or change anything.</p>
 
     <h2>Does the same server work with my other multiplexers?</h2>
     <p>Yes. <code>muxrd</code> detects whichever of zellij, herdr, tmux and rex is available and serves all of them, and the app groups sessions by multiplexer. It works with zellij 0.45.1 and 0.46.x, and with the herdr 0.9.x server (0.9.0 to 0.9.5); herdr-core is not supported. It works with tmux 3.5a or newer from <code>muxrd</code> 0.5.6; floating panes need tmux 3.7, and moving a pane between tiled and floating needs 3.8.</p>

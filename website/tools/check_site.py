@@ -70,13 +70,9 @@ OTHER_PRODUCTS = re.compile(r"\b(?:" + "|".join(re.escape(name) for name in [
 # Exact exceptions to the "open source" rule: whole sentences that call Blink
 # Shell open source (CLAIMS.md records it as such, with its source link) and
 # name Muxr only by contrast. Keyed by page; a sentence is exempt only when it
-# equals one of these strings after whitespace normalisation.
+# equals one of these strings after whitespace normalisation. Each entry must
+# be a sentence that is on its page today; drop it when the page changes.
 OPEN_SOURCE_EXCEPTIONS = {
-    "compare/blink-shell.html": {
-        "Blink Shell is a general SSH and Mosh terminal for iPhone and iPad, "
-        "and it is open source under GPL-3.0; Muxr is a zellij, herdr, tmux "
-        "and rex client for iOS and Android that needs a daemon on the server.",
-    },
     "compare/index.html": {
         "An open-source SSH and Mosh terminal for iOS against Muxr.",
     },

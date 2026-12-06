@@ -32,7 +32,7 @@
         "headline": "Is Muxr safe? Security and privacy explained",
         "description": "Is Muxr safe? Terminal traffic goes straight to your own server over TLS, with per-device tokens. How pairing, read-only tokens and saved credentials work.",
         "datePublished": "2026-11-15",
-        "dateModified": "2026-11-15",
+        "dateModified": "2026-12-06",
         "author": {"@id": "https://muxr.app/#organization"},
         "publisher": {"@id": "https://muxr.app/#organization"},
         "mainEntityOfPage": {"@type": "WebPage", "@id": "https://muxr.app/security.html"}
@@ -97,12 +97,12 @@
     </nav>
 
     <h1>Is Muxr safe? Security and privacy explained</h1>
-    <p class="updated">Last updated: 15 November 2026</p>
+    <p class="updated">Last updated: 6 December 2026</p>
 
     <p class="article-lead">Muxr sends your terminal traffic straight from your phone to <code>muxrd</code> on your own machine, over TLS, signed in with a per-device token. It does not pass through any server run by F0X IT LLC.</p>
 
     <h2>Does my terminal traffic pass through Muxr's servers?</h2>
-    <p>No. The app talks to <code>muxrd</code>, the daemon you run next to zellij or herdr. Keystrokes and output go from the phone to your server and nowhere else. No SSH is used between the app and the server.</p>
+    <p>No. The app talks to <code>muxrd</code>, the daemon you run next to zellij, herdr, tmux or rex. Keystrokes and output go from the phone to your server and nowhere else. No SSH is used between the app and the server.</p>
 
     <h2>How is the connection protected?</h2>
     <p>The app talks to <code>muxrd</code> over gRPC protected by TLS. The server offers three certificate modes:</p>
@@ -117,7 +117,7 @@
     <p>With a per-device bearer token. You mint and revoke tokens in <code>muxrctl</code>. The token secret is shown once and kept on the server as a hash, so revoke a token and mint a new one if you lose it.</p>
 
     <h2>What can a read-only token do?</h2>
-    <p>A read-only token can navigate tabs, panes and spaces, scroll, and resize its own terminal. It cannot type or otherwise change the session.</p>
+    <p>A read-only token can never type, or change or close anything: creating, renaming, closing, pane fullscreen and process signals are refused. What it can move around in depends on the multiplexer. On zellij it switches tabs and panes and scrolls. On herdr it switches tabs, panes and spaces, and on rex tabs and panes, but it cannot scroll on either. On tmux it can only watch: tmux focus is shared by every client of the session, so it cannot switch tabs or panes, and its scroll-wheel input is dropped.</p>
     <p>There is a deliberate trade-off. Reads are not gated by the read-only check, so a read-only token can list every herdr space and read the tab and pane structure of any space, not just the one its connection is viewing. Pane content still requires an attach, and neither call changes anything or moves focus.</p>
 
     <h2>How are saved credentials protected on the phone?</h2>

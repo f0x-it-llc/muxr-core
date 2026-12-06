@@ -15,6 +15,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import check_site
 
@@ -212,11 +213,15 @@ class CheckSiteTest(unittest.TestCase):
         self.assertFails(errors, "'Muxr is open source.'")
 
     def test_open_source_exception_is_exact(self):
-        allowed = next(iter(check_site.OPEN_SOURCE_EXCEPTIONS[PAGE]))
-        self.assertEqual(
-            self.run_with_page(main=f"<p>{allowed}</p>"), [])
-        errors = self.run_with_page(
-            main="<p>" + allowed.replace("Blink Shell is", "Muxr is") + "</p>")
+        allowed = ("Blink Shell is open source under GPL-3.0; Muxr is a "
+                   "zellij, herdr, tmux and rex client.")
+        with mock.patch.dict(check_site.OPEN_SOURCE_EXCEPTIONS,
+                             {PAGE: {allowed}}):
+            self.assertEqual(
+                self.run_with_page(main=f"<p>{allowed}</p>"), [])
+            errors = self.run_with_page(
+                main="<p>" + allowed.replace("Blink Shell is", "Muxr is")
+                + "</p>")
         self.assertFails(errors, '"open source" in a sentence naming Muxr')
 
     def test_open_source_about_another_product_passes(self):

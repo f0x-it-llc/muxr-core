@@ -112,6 +112,13 @@ Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
   `~/Library/Application Support/rex/server.sock`, then
   `~/.local/state/rex/run/server.sock`; of the defaults the first whose socket
   exists is used. (muxrd/src/multiplexer/rex/paths.rs)
+- rex socket ownership: muxrd must run as the user that owns the Rex server
+  socket, and the socket and its directory must not be accessible to group or
+  others (the directory must also be owned by that user). Otherwise muxrd
+  refuses the socket and names the reason: owned by another uid, or unsafe
+  permissions (use an owner-only directory, `chmod 700`). Rex itself creates
+  the socket owner-only. (muxrd/src/multiplexer/rex/paths.rs `check_socket`,
+  `check_dir`, `check_file`)
 - Search phrasing rule: a page that mentions Rex says "Rex by Superlogical" or
   "Rex terminal" at least once, because other products are also called Rex.
   Facts about Rex itself come from the "Rex (Superlogical)" section below.
@@ -204,11 +211,55 @@ Updated 6 December 2026 for app 1.0.4 and muxrd 0.5.8.
   agents")
 - Muxr does not integrate with any specific agent. It shows the terminal the
   agent runs in. Which agents herdr reports is up to herdr.
-- Read-only tokens: can navigate tabs, panes and spaces, scroll, and resize
-  their own terminal; cannot type or change the session. A read-only token can
-  also list every herdr space and read any space's tab and pane structure, not
-  only the space it is viewing; pane content still requires an attach.
-  (README.md § gRPC contract)
+- Read-only tokens, on every multiplexer: cannot type, and cannot create,
+  rename, close or kill anything, toggle pane fullscreen, or signal a process;
+  those calls are refused. Reads (sessions, layout, agents) are allowed, and
+  attach is view only. What a read-only attach can move around in depends on
+  the multiplexer (lines below). (muxrd/src/grpc/mod.rs, `reject_if_read_only`
+  on every mutating RPC; muxrd/src/relay/inbound.rs `read_only_denies`,
+  `handle_input_frame`; README.md § gRPC contract)
+- Publish this short form on general pages: "A read-only token can never type,
+  or change or close anything. What it can move around in depends on the
+  multiplexer: on tmux it can only watch."
+- Read-only on zellij: switches tabs and panes for its own view, scrolls with
+  the wheel, and resizes its own terminal. The scroll moves the pane's shared
+  viewport, so other clients watching that pane see it too.
+  (muxrd/src/multiplexer/zellij.rs `ZellijMuxSender`, `send_mouse`;
+  muxrd/src/relay/inbound.rs `read_only_denies` lets `SwitchTab` and
+  `FocusPane` through, `handle_mouse_frame` forwards wheel events)
+- Read-only on herdr: switches tabs, panes and spaces. It cannot scroll: herdr
+  drops wheel scrolling from a read-only (observe) attach, because the scroll
+  position is shared by every client. Its resize redraws only its own view;
+  the pane keeps its owner's size. (muxrd/src/multiplexer/herdr/relay.rs
+  `AttachMode::Observe`)
+- Read-only on herdr, reads: a read-only token can also list every herdr space
+  and read any space's tab and pane structure, not only the space it is
+  viewing; pane content still requires an attach. (README.md § gRPC contract)
+- Read-only on tmux: the phone attaches with `tmux attach-session -r`. It
+  cannot switch tabs (windows) or panes or zoom, because tmux focus is shared
+  by every client of the session: muxrd refuses those changes ("read-only
+  attach cannot change shared tmux focus"). Its scroll-wheel input is dropped,
+  so it cannot scroll. It can watch: it shows whichever window and pane the
+  session is on and follows them as other clients move, and a resize redraws
+  its own view at its size without resizing the window. Reads such as the
+  session's layout and pane map still work. (muxrd/src/multiplexer/tmux/attach.rs
+  module comment "Read-only", `refuse_focus`, `refuse_input`, `attach_args`)
+- **DO NOT PUBLISH — owner to confirm:** muxrd's `ScrollPane` RPC is allowed for
+  read-only tokens on every backend, and on tmux it puts the pane into copy
+  mode, which every client of the session sees. The app does not use it on a
+  server that advertises `mouse-input` (every muxrd that serves tmux does); it
+  sends wheel input, which a tmux read-only attach drops.
+  (muxrd/src/grpc/pane_ops.rs `scroll_pane_impl`;
+  muxrd/src/multiplexer/tmux/commands.rs `scroll`; muxrd/src/grpc/token_ops.rs
+  capabilities; muxr-app src/features/terminal/presentation/pages.rs
+  `resolve_wheel_route`)
+- Read-only on rex: moves between tabs and panes without changing the
+  session's focus, so desktop clients do not follow it (read-write attaches
+  do). It cannot scroll: its wheel input is dropped, and muxrd cannot scroll a
+  rex pane over RPC. Its resize changes nothing on Rex; it is shown at the
+  size the terminal already has. (muxrd/src/multiplexer/rex/relay.rs module
+  comment "Focus and re-point" and "Read-only"; muxrd/src/multiplexer/rex/backend.rs
+  `scroll_pane`)
 - Saved credentials are kept in the iOS Keychain or Android Keystore, gated
   behind device biometrics. (privacy.html; guide.html)
 - No account. No analytics, no ads, no crash reporting. (privacy.html)
@@ -594,6 +645,7 @@ own sections.
 
 Fetched and verified 6 December 2026. Pages show "as published on
 6 December 2026" for every line here.
+Re-check before each deploy and at each muxrd or Rex release.
 
 - A terminal app and multiplexer by Superlogical, Inc. —
   https://www.superlogical.com/rex — 6 Dec 2026 — verified
@@ -614,6 +666,9 @@ Fetched and verified 6 December 2026. Pages show "as published on
   Play — 6 Dec 2026 — verified
 - Connects over SSH, Unix sockets or Tailscale. —
   https://www.superlogical.com/rex — 6 Dec 2026 — verified
+- Rex installation guide, the link the Rex how-to uses for Rex:
+  https://www.superlogical.com/rex/docs/linux/installation — 6 Dec 2026 —
+  verified as the link this repository's README.md uses (not re-fetched)
 - The Rex server the publisher serves today is 1.0.1 and reports control API
   revision 31 (measured against a running server). muxrd requires revision 31
   or newer (see Muxr, "What it works with"). — measured — 6 Dec 2026 — verified
@@ -623,6 +678,9 @@ Fetched and verified 6 December 2026. Pages show "as published on
   iPhone or iPad. It is Rex's own app, made by Superlogical.
 
 ### rexpocket
+
+Fetched and verified 6 December 2026.
+Re-check before each deploy and at each muxrd or Rex release.
 
 - An open-source Android client for Rex that connects over the local network, a
   built-in Tailscale node or the host's SSH daemon. —

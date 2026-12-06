@@ -50,7 +50,7 @@
 - [Muxr vs Moshi](https://muxr.app/compare/moshi.html.md): self-hosted daemon or SSH terminal
 - [Muxr vs Zelmux](https://muxr.app/compare/zelmux.html.md): two zellij clients
 - [Muxr vs Termius](https://muxr.app/compare/termius.html.md): zellij client or SSH manager
-- [Muxr vs Blink Shell](https://muxr.app/compare/blink-shell.html.md): zellij and herdr on iOS
+- [Muxr vs Blink Shell](https://muxr.app/compare/blink-shell.html.md): zellij, herdr, tmux and rex on iOS
 - [Muxr vs the zellij web client](https://muxr.app/compare/zellij-web-client.html.md): the browser client that ships with zellij
 - [Muxr vs an SSH app running zellij attach](https://muxr.app/compare/ssh-and-zellij.html.md): a general SSH app with zellij on the server
 - [Muxr vs the Herdr mobile app](https://muxr.app/compare/herdr-mobile.html.md): the herdr project's own app

@@ -251,7 +251,8 @@
 
           <div class="callout callout-note">
             <div class="callout-title">Read-only token</div>
-            <p>A read-only token can switch tabs, panes and spaces, scroll and copy, but cannot type or change the session: create, rename, close and pane fullscreen are hidden.</p>
+            <p>A read-only token can never type, or change or close anything: create, rename, close and pane fullscreen are hidden. It can still select and copy text.</p>
+            <p>What it can move around in depends on the multiplexer. On zellij it switches tabs and panes and scrolls. On herdr it switches tabs, panes and spaces, and on rex tabs and panes, but it cannot scroll on either. On tmux it can only watch: tmux focus is shared by every client of the session, so it cannot switch tabs or panes, and it cannot scroll.</p>
           </div>
         </section>
 
