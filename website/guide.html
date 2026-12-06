@@ -135,7 +135,7 @@
                 <li><strong>Vitals row</strong> — cpu, memory and fullest disk, from the <a href="#server-monitor">server monitor</a>.</li>
               </ul>
             </div>
-            <figure class="shot shot-sm"><div class="shot-frame"><img src="assets/img/screenshots/sessions.webp" width="640" height="1391" alt="The Sessions screen listing zellij and herdr sessions" loading="lazy" decoding="async"></div><figcaption class="shot-caption">Sessions screen</figcaption></figure>
+            <figure class="shot shot-sm"><div class="shot-frame"><img src="assets/img/screenshots/sessions-cockpit.webp" width="640" height="1390" alt="The Sessions screen: version chips, a vitals row, and sessions grouped under zellij, herdr, tmux and rex" loading="lazy" decoding="async"></div><figcaption class="shot-caption">Sessions screen</figcaption></figure>
           </div>
         </section>
 
@@ -181,21 +181,26 @@
         <section id="key-rail">
           <span id="keyboard-bar"></span>
           <h2>Key rail</h2>
-          <p>On phones, the terminal has a key rail: a key capsule, an arrow nub, a context key and a panel.</p>
-          <table class="data-table" aria-label="Key rail reference">
-            <thead>
-              <tr><th>Part</th><th>What it does</th></tr>
-            </thead>
-            <tbody>
-              <tr><td>Key capsule</td><td><kbd class="kbd">esc</kbd>, <kbd class="kbd">ctrl</kbd>, <kbd class="kbd">alt</kbd> and <kbd class="kbd">tab</kbd>; swipe up on a key for its alternate</td></tr>
-              <tr><td>Arrow nub</td><td>Drag for the arrow keys; hold for Home, Page Up, Page Down, End and Delete</td></tr>
-              <tr><td>Panel</td><td>Tabs and pane actions: split right, split down, zoom, float, next pane, rename, detach and close</td></tr>
-            </tbody>
-          </table>
-          <p>Split right and down need <code>muxrd</code> 0.5.7 or later; zoom and float are not offered on herdr and rex.</p>
+          <div class="device-figure">
+            <div class="device-figure-body">
+              <p>On phones, the terminal has a key rail: a key capsule, an arrow nub, a context key and a panel.</p>
+              <table class="data-table" aria-label="Key rail reference">
+                <thead>
+                  <tr><th>Part</th><th>What it does</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Key capsule</td><td><kbd class="kbd">esc</kbd>, <kbd class="kbd">ctrl</kbd>, <kbd class="kbd">alt</kbd> and <kbd class="kbd">tab</kbd>; swipe up on a key for its alternate</td></tr>
+                  <tr><td>Arrow nub</td><td>Drag for the arrow keys; hold for Home, Page Up, Page Down, End and Delete</td></tr>
+                  <tr><td>Panel</td><td>Tabs and pane actions: split right, split down, zoom, float, next pane, rename, detach and close</td></tr>
+                </tbody>
+              </table>
+              <p>Split right and down need <code>muxrd</code> 0.5.7 or later; zoom and float are not offered on herdr and rex.</p>
 
-          <h3 id="hardware-keyboards">Hardware keyboards</h3>
-          <p>On a hardware or Bluetooth keyboard, arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with Ctrl, Alt and Shift, reach the terminal.</p>
+              <h3 id="hardware-keyboards">Hardware keyboards</h3>
+              <p>On a hardware or Bluetooth keyboard, arrows, Home, End, Page Up, Page Down, Insert, Delete and F1 to F12, with Ctrl, Alt and Shift, reach the terminal.</p>
+            </div>
+            <figure class="shot shot-sm"><div class="shot-frame"><img src="assets/img/screenshots/terminal-key-rail.webp" width="640" height="1390" alt="The terminal with the key rail above the keyboard and its panel open: tabs, split right, split down, next pane, rename, detach and close" loading="lazy" decoding="async"></div><figcaption class="shot-caption">Key rail and its panel</figcaption></figure>
+          </div>
         </section>
 
         <!-- 7 · Fullscreen vs immersive -->
@@ -207,14 +212,24 @@
         <!-- 8 · Server monitor -->
         <section id="server-monitor">
           <h2>Server monitor</h2>
-          <p>With Muxr Pro, Muxr watches the machine <code>muxrd</code> runs on: a vitals row on Sessions; a monitor screen with cpu, load, memory, disks, disk IO and network; a cpu page with per-core use and history; and a process list with filter and sort that sends Terminate, Kill and other signals (not with a read-only token).</p>
-          <p>It reads these over your existing connection to <code>muxrd</code>; nothing goes to muxr.app. Monitoring needs <code>muxrd</code> 0.5.6 or later and is off by default: <a href="/advanced.html#monitoring">turn it on</a>.</p>
+          <div class="device-figure">
+            <div class="device-figure-body">
+              <p>With Muxr Pro, Muxr watches the machine <code>muxrd</code> runs on: a vitals row on Sessions; a monitor screen with cpu, load, memory, disks, disk IO and network; a cpu page with per-core use and history; and a process list with filter and sort that sends Terminate, Kill and other signals (not with a read-only token).</p>
+              <p>It reads these over your existing connection to <code>muxrd</code>; nothing goes to muxr.app. Monitoring needs <code>muxrd</code> 0.5.6 or later and is off by default: <a href="/advanced.html#monitoring">turn it on</a>.</p>
+            </div>
+            <figure class="shot shot-sm"><div class="shot-frame"><img src="assets/img/screenshots/monitor.webp" width="640" height="1390" alt="The server monitor: cpu with load and per-core bars, memory, disks with disk IO, and network" loading="lazy" decoding="async"></div><figcaption class="shot-caption">Server monitor</figcaption></figure>
+          </div>
         </section>
 
         <!-- 9 · Themes -->
         <section id="themes">
           <h2>Themes</h2>
-          <p>App settings has 97 colour schemes, dark and light, for the app and the terminal. Muxr Dark, Muxr Light and Gruvbox Dark are free; the rest need Muxr Pro. A credits page names the authors.</p>
+          <div class="device-figure">
+            <div class="device-figure-body">
+              <p>App settings has 97 colour schemes, dark and light, for the app and the terminal. Muxr Dark, Muxr Light and Gruvbox Dark are free; the rest need Muxr Pro. A credits page names the authors.</p>
+            </div>
+            <figure class="shot shot-sm"><div class="shot-frame"><img src="assets/img/screenshots/themes.webp" width="640" height="1390" alt="The theme picker with dark and light tabs and a list of colour schemes" loading="lazy" decoding="async"></div><figcaption class="shot-caption">Theme picker</figcaption></figure>
+          </div>
         </section>
 
         <!-- 10 · Tablet differences -->
