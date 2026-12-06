@@ -789,6 +789,7 @@ mod tests {
             Some("/nonexistent-muxrd-test/rex.sock".into()),
             None,
             None,
+            false,
             |_| false,
         )
         .unwrap();

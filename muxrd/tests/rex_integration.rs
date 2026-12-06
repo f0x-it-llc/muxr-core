@@ -19,7 +19,8 @@
 //! ```
 //!
 //! `<sock>` is the server's `server.sock` (by default
-//! `~/.local/state/rex/run/server.sock`). The socket must pass muxrd's
+//! `$XDG_RUNTIME_DIR/rex/server.sock` or `~/.local/state/rex/run/server.sock`, and
+//! on macOS `~/Library/Application Support/rex/server.sock`). The socket must pass muxrd's
 //! ownership check: owned by the caller, no group or world access.
 //!
 //! The suite was proven on rex 1.0.1 (API revision 31) on the devbox rig (a
