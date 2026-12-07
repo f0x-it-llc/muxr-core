@@ -1042,6 +1042,7 @@ fn pane_agent_mark(info: &PaneInfo, marks: AgentMarks<'_>) -> Option<AgentMark> 
         kind: agent_kind(Some(agent), info.display_agent.as_deref()),
         name: names.get(info.pane_id.as_str()).map(|n| n.to_string()),
         status: neutral_status(info.agent_status),
+        state_since_unix_s: 0,
     })
 }
 
@@ -1166,6 +1167,7 @@ fn agent_snapshot(
         focused: a.focused,
         change_seq: a.state_change_seq,
         completion_seq: a.completion_seq,
+        state_since_unix_s: 0,
     }
 }
 
@@ -2192,11 +2194,13 @@ mod tests {
                     kind: "claude".into(),
                     name: Some("planner".into()),
                     status: AgentStatus::Working,
+                    state_since_unix_s: 0,
                 }),
                 Some(AgentMark {
                     kind: "codex".into(),
                     name: None,
                     status: AgentStatus::Idle,
+                    state_since_unix_s: 0,
                 }),
                 None,
             ]

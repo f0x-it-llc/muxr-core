@@ -106,7 +106,7 @@ use tonic::{Request, Response, Status};
 
 use crate::multiplexer::events::{AgentStatusChanged, EventScope, MuxEvent};
 use crate::multiplexer::{
-    AgentSnapshot, AgentSummary, UnknownSession, resolve_session_kind, sort_agents,
+    AgentSince, AgentSnapshot, AgentSummary, UnknownSession, resolve_session_kind, sort_agents,
 };
 use crate::proto::{AgentEvent, AgentList, AgentMsg, SessionRef, agent_event};
 use crate::relay::TOKEN_RECHECK_INTERVAL;
@@ -167,6 +167,8 @@ struct Watch {
     /// The backend and bare session the id resolved to: only bus events of
     /// this scope concern the stream.
     scope: EventScope,
+    /// Where the fast path takes `state_since_unix_s` from.
+    since: Arc<AgentSince>,
     lister: AgentLister,
     /// The bearer token the auth layer validated at open; `None` fails closed on
     /// the first re-check, as in the relay.
@@ -181,6 +183,22 @@ struct Watch {
 type WatchTx = mpsc::Sender<AgentEvent>;
 
 impl MuxrService {
+    /// A lister that reads `bare`'s agents from `backend` and stamps them with
+    /// `state_since_unix_s` before anyone sees them.
+    fn stamping_lister(
+        &self,
+        scope: EventScope,
+        backend: Arc<dyn crate::multiplexer::MuxBackend>,
+        bare: String,
+    ) -> AgentLister {
+        let since = Arc::clone(&self.agent_since);
+        Arc::new(move || {
+            let mut agents = backend.list_agents(&bare)?;
+            since.stamp_agents(&scope, &mut agents);
+            Ok(agents)
+        })
+    }
+
     // ── ListAgents ────────────────────────────────────────────────────────────
 
     /// List every agent in a session, most urgent first, with summary counts.
@@ -192,10 +210,10 @@ impl MuxrService {
         request: Request<SessionRef>,
     ) -> Result<Response<AgentList>, Status> {
         let session = request.into_inner().session;
-        let (backend, bare) = self.resolve_session(&session)?;
+        let (kind, backend, bare) = resolve_session_kind(&self.backends, &session)?;
         log::debug!("ListAgents: session='{session}'");
 
-        let lister: AgentLister = Arc::new(move || backend.list_agents(&bare));
+        let lister = self.stamping_lister(EventScope::new(kind, bare.clone()), backend, bare);
         let mut snapshots = query_agents("ListAgents", &session, &lister).await?;
 
         let list = build_agent_list(&mut snapshots);
@@ -235,8 +253,13 @@ impl MuxrService {
         let validate: TokenValidator = Arc::new(|t: &str| crate::ipc::validate_session_token(t));
         let watch = Watch {
             session,
-            scope: EventScope::new(kind, bare.clone()),
-            lister: Arc::new(move || backend.list_agents(&bare)),
+            lister: self.stamping_lister(
+                EventScope::new(kind, bare.clone()),
+                backend,
+                bare.clone(),
+            ),
+            scope: EventScope::new(kind, bare),
+            since: Arc::clone(&self.agent_since),
             token,
             validate,
             tuning: WatchTuning::default(),
@@ -555,13 +578,16 @@ impl WatchState {
         &mut self,
         session: &str,
         scope: &EventScope,
+        since: &AgentSince,
         recv: Result<MuxEvent, RecvError>,
     ) -> bool {
         match recv {
             Ok(MuxEvent::AgentStatusChanged(ev)) if ev.scope != *scope => {}
             Ok(MuxEvent::PaneClosed(closed)) if closed.scope != *scope => {}
             Ok(MuxEvent::AgentStatusChanged(ev)) => {
-                if let Some(msg) = apply_status(&self.held, &ev) {
+                if let Some(mut msg) = apply_status(&self.held, &ev) {
+                    msg.state_since_unix_s =
+                        since.observe(scope, msg.pane_id, &msg.kind, ev.status);
                     self.held.insert(msg.pane_id, msg.clone());
                     self.outbox.push_back(changed_event(msg));
                 }
@@ -570,6 +596,7 @@ impl WatchState {
                 self.stale.insert(ev.pane);
             }
             Ok(MuxEvent::PaneClosed(closed)) => {
+                since.forget(scope, closed.pane);
                 self.stale.remove(&closed.pane);
                 if let Some(flight) = self.reading.as_mut() {
                     flight.closed.insert(closed.pane);
@@ -674,7 +701,7 @@ async fn watch_loop(
             }
             () = tokio::time::sleep_until(reread_due), if reread_wanted => st.start_read(&w),
             recv = events.recv() => {
-                if !st.on_bus(&session, &w.scope, recv) {
+                if !st.on_bus(&session, &w.scope, &w.since, recv) {
                     break 'run Flow::BusClosed;
                 }
             }
@@ -730,6 +757,7 @@ pub(super) fn agent_msg(a: &AgentSnapshot) -> AgentMsg {
         change_seq: a.change_seq,
         completion_seq: a.completion_seq.unwrap_or_default(),
         has_completion_seq: a.completion_seq.is_some(),
+        state_since_unix_s: a.state_since_unix_s,
     }
 }
 
@@ -980,6 +1008,7 @@ pub(super) mod tests {
             focused: false,
             change_seq,
             completion_seq: None,
+            state_since_unix_s: 0,
         }
     }
 
@@ -1071,6 +1100,26 @@ pub(super) mod tests {
             (2, 1, 0, 1, 0, 0)
         );
         assert_eq!(summary.kinds, vec!["cli-a".to_owned(), "cli-b".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn list_agents_stamps_state_since_and_keeps_it_while_the_status_holds() {
+        let service = herdr_service(AgentsBackend {
+            agents: two_agents(),
+            ..Default::default()
+        });
+        let first = service
+            .list_agents_impl(session_ref("herdr:herdr"))
+            .await
+            .expect("ListAgents must succeed")
+            .into_inner();
+        assert!(first.agents.iter().all(|a| a.state_since_unix_s > 0));
+        let again = service
+            .list_agents_impl(session_ref("herdr:herdr"))
+            .await
+            .expect("ListAgents must succeed")
+            .into_inner();
+        assert_eq!(first.agents, again.agents);
     }
 
     #[tokio::test]
@@ -1470,6 +1519,7 @@ pub(super) mod tests {
         Watch {
             session: "herdr:herdr".to_owned(),
             scope: herdr_scope(),
+            since: Arc::default(),
             lister: lister_for(inv),
             token: token.map(str::to_owned),
             validate: Arc::new(move |_| Ok(valid.load(Ordering::SeqCst))),
@@ -1836,6 +1886,10 @@ pub(super) mod tests {
         let fast = changed(recv(&mut rx).await);
         let mut expected_fast = held_before;
         expected_fast.status = status_wire(status) as i32;
+        // The status moved, so the fast path stamps it (the test lister is not
+        // the stamping one, so the held row carried 0).
+        assert!(fast.state_since_unix_s > 0, "the new status is stamped");
+        expected_fast.state_since_unix_s = fast.state_since_unix_s;
         assert_eq!(
             fast, expected_fast,
             "first: the held row with the new status, nothing else moved"

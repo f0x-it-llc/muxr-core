@@ -113,6 +113,7 @@ ignore values it does not know.
 | `push-notifications` | The server has a notification relay configured; `notification_relay_url` names it. | Push is unsupported. |
 | `agents` | At least one served backend reports agents: `ListAgents` can return entries, and `PaneMsg.agent` and `SessionInfo.agents` may be set. | `ListAgents` answers empty and those fields stay unset. |
 | `agents-stream` | `WatchAgents` delivers live agent changes. | `WatchAgents` sends its one snapshot and ends; poll `ListAgents` instead. |
+| `agent-state-since` | At least one served backend reports agents: `AgentMsg.state_since_unix_s` and `AgentMark.state_since_unix_s` are filled (see [Time in state](#agent-state-since)). | Both fields are 0; show no duration. |
 | `split-direction` | Every enabled backend honours `NewPaneReq.direction`: `RIGHT` puts the new pane to the right of the pane it splits, `DOWN` below it. | The field is ignored and the backend places the pane itself. |
 | `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
@@ -437,6 +438,21 @@ ends only when the client goes away or the server stops.
 completion. proto3 cannot tell 0 from unset, and an agent that has never
 completed has no completion counter, so `has_completion_seq` is its
 presence flag: read `completion_seq` only when `has_completion_seq` is true.
+
+<a id="agent-state-since"></a>
+### Time in state
+
+`AgentMsg.state_since_unix_s` is the Unix second (server wall clock) at
+which muxrd first saw the agent in its current status; a client shows
+"needs you - 2m" as its own clock minus this value. `0` means unknown. It is
+"since muxrd saw it", not the agent's own clock: an agent already in a status
+when muxrd starts, or when a backend is first polled, is stamped at that
+observation. The stamp changes only when the status (or the agent's kind)
+changes, never on a title, summary or output change, and an agent that leaves
+the inventory and returns is stamped afresh. `ListAgents`, the `WatchAgents`
+events and the `AgentMark` on `GetLayout`'s `PaneMsg.agent` carry the same
+value for the same agent. Advertised by the `agent-state-since` capability;
+the field is additive, so older clients ignore it.
 
 ## Host vitals
 

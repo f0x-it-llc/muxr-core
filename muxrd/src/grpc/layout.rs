@@ -67,7 +67,9 @@ impl MuxrService {
         let session = req.session;
         let connection_id = req.connection_id;
         let space_id = req.space_id;
-        let (backend, bare) = self.resolve_session(&session)?;
+        let (kind, backend, bare) =
+            crate::multiplexer::resolve_session_kind(&self.backends, &session)?;
+        let scope = crate::multiplexer::events::EventScope::new(kind, bare.clone());
         // FS3: full connection_id must not appear in info/warn logs.
         log::info!(
             "GetLayout: session='{session}' connection_id={}…",
@@ -85,7 +87,7 @@ impl MuxrService {
         // one. Either way a pure read: no focus moves anywhere.
         if is_space_scoped(&space_id) {
             return self
-                .space_scoped_layout(&session, &connection_id, &backend, &bare, &space_id)
+                .space_scoped_layout(&session, &connection_id, &backend, &bare, &space_id, &scope)
                 .await;
         }
 
@@ -104,7 +106,7 @@ impl MuxrService {
         // single backend-owned parse — and the ephemeral branch delegates to
         // `self.backend.query_layout()`, which parses internally. The gRPC layer is
         // backend-agnostic: it never touches the zellij JSON wire format.
-        let (snapshot, via_relay, relay_conn_id) = {
+        let (mut snapshot, via_relay, relay_conn_id) = {
             // Try per-connection lookup first, then session-scoped fallback.
             let relay_entry: Option<(
                 String,
@@ -254,6 +256,7 @@ impl MuxrService {
         }
 
         // ── Build proto from LayoutSnapshot + B-FOCUS override ────────────────
+        self.agent_since.stamp_layout(&scope, &mut snapshot);
         let layout = build_layout(&snapshot, relay_vs.as_ref());
 
         // FS3: relay_conn_id is the matched relay's connection_id (same 32-char secret);
@@ -332,6 +335,7 @@ impl MuxrService {
         backend: &std::sync::Arc<dyn MuxBackend>,
         bare: &str,
         space_id: &str,
+        scope: &crate::multiplexer::events::EventScope,
     ) -> Result<Response<Layout>, Status> {
         validate_space_id(space_id)?;
         if rejects_space_scope(space_id, backend.supports_spaces()) {
@@ -346,7 +350,8 @@ impl MuxrService {
 
         // Query first: an unknown id fails here (`not_found`) before we even ask
         // the own-space question below.
-        let snapshot = space_query_layout(backend, bare, space_id).await?;
+        let mut snapshot = space_query_layout(backend, bare, space_id).await?;
+        self.agent_since.stamp_layout(scope, &mut snapshot);
 
         // ── Is the named space the caller's OWN? ─────────────────────────────
         // Same per-connection rule GetSpaces uses (`connection_space`, exact
@@ -978,6 +983,7 @@ mod tests {
             kind: "cli-a".to_owned(),
             name: Some("reviewer".to_owned()),
             status: AgentStatus::Done,
+            state_since_unix_s: 0,
         });
 
         let tabs = build_tab_msgs(&snap, None);

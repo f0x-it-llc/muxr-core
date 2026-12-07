@@ -116,6 +116,9 @@ pub struct MuxrService {
     monitor: Option<crate::monitor::MonitorHandle>,
     /// The server-wide caps on concurrent `WatchVitals` and `WatchProcesses` streams.
     watch_slots: monitor_ops::WatchSlots,
+    /// When each agent entered its current status, the one source of
+    /// `state_since_unix_s` on `ListAgents`, `WatchAgents` and `GetLayout`.
+    agent_since: std::sync::Arc<crate::multiplexer::AgentSince>,
 }
 
 impl Default for MuxrService {
@@ -148,6 +151,7 @@ impl MuxrService {
             update: crate::update::UpdateState::default(),
             monitor: None,
             watch_slots: monitor_ops::WatchSlots::default(),
+            agent_since: std::sync::Arc::default(),
         }
     }
 
@@ -179,6 +183,7 @@ impl MuxrService {
             update: crate::update::UpdateState::default(),
             monitor: None,
             watch_slots: monitor_ops::WatchSlots::default(),
+            agent_since: std::sync::Arc::default(),
         }
     }
 

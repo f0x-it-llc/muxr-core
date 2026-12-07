@@ -5,10 +5,11 @@
 //! completion from one already seen.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::multiplexer::types::{AgentMark, AgentStatus};
+use crate::multiplexer::events::EventScope;
+use crate::multiplexer::types::{AgentMark, AgentSnapshot, AgentStatus, LayoutSnapshot};
 
 /// One pane's agent record.
 #[derive(Debug, Clone)]
@@ -125,7 +126,132 @@ impl AgentState {
             kind: row.kind.clone(),
             name: row.display_kind.clone(),
             status: row.status,
+            state_since_unix_s: 0,
         })
+    }
+}
+
+/// A source of the current wall-clock Unix second. Injected so tests never sleep.
+pub type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The current Unix second, 0 if the system clock is before the epoch.
+pub fn unix_now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What was last observed for one agent.
+#[derive(Debug, Clone)]
+struct Seen {
+    kind: String,
+    status: AgentStatus,
+    since: u64,
+}
+
+/// Wall-clock stamps of when each agent entered its current status.
+///
+/// The one place every surface (`ListAgents`, `WatchAgents`, `GetLayout` pane
+/// marks) takes the stamp from, so they cannot disagree. The value is "since
+/// muxrd saw it": an agent first observed at startup or on a backend's first
+/// poll is stamped at that observation. The stamp moves only when the status
+/// (or the agent's kind) changes, and an agent that left the inventory and
+/// came back is stamped afresh.
+pub struct AgentSince {
+    clock: WallClock,
+    seen: Mutex<HashMap<(EventScope, u32), Seen>>,
+}
+
+impl std::fmt::Debug for AgentSince {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentSince").finish_non_exhaustive()
+    }
+}
+
+impl Default for AgentSince {
+    fn default() -> Self {
+        Self::with_clock(Arc::new(unix_now_s))
+    }
+}
+
+impl AgentSince {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A tracker reading time from `clock`.
+    pub fn with_clock(clock: WallClock) -> Self {
+        Self {
+            clock,
+            seen: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(EventScope, u32), Seen>> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn observe_in(
+        &self,
+        map: &mut HashMap<(EventScope, u32), Seen>,
+        scope: &EventScope,
+        pane: u32,
+        kind: &str,
+        status: AgentStatus,
+    ) -> u64 {
+        let key = (scope.clone(), pane);
+        match map.get(&key) {
+            Some(seen) if seen.status == status && seen.kind == kind => seen.since,
+            _ => {
+                let since = (self.clock)();
+                map.insert(
+                    key,
+                    Seen {
+                        kind: kind.to_owned(),
+                        status,
+                        since,
+                    },
+                );
+                since
+            }
+        }
+    }
+
+    /// Record that `pane` in `scope` is an agent of `kind` in `status` and
+    /// return its stamp.
+    pub fn observe(&self, scope: &EventScope, pane: u32, kind: &str, status: AgentStatus) -> u64 {
+        self.observe_in(&mut self.lock(), scope, pane, kind, status)
+    }
+
+    /// Stamp a session's whole inventory. Agents of `scope` missing from
+    /// `agents` are forgotten, so one that returns is stamped afresh.
+    pub fn stamp_agents(&self, scope: &EventScope, agents: &mut [AgentSnapshot]) {
+        let mut map = self.lock();
+        for agent in agents.iter_mut() {
+            agent.state_since_unix_s =
+                self.observe_in(&mut map, scope, agent.pane, &agent.kind, agent.status);
+        }
+        let present: std::collections::HashSet<u32> = agents.iter().map(|a| a.pane).collect();
+        map.retain(|(s, pane), _| s != scope || present.contains(pane));
+    }
+
+    /// Stamp the agent marks of a layout snapshot. Never forgets anything: a
+    /// layout may cover only part of the session.
+    pub fn stamp_layout(&self, scope: &EventScope, layout: &mut LayoutSnapshot) {
+        let mut map = self.lock();
+        for pane in layout.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
+            if let Some(mark) = pane.agent.as_mut() {
+                mark.state_since_unix_s =
+                    self.observe_in(&mut map, scope, pane.id, &mark.kind, mark.status);
+            }
+        }
+    }
+
+    /// Forget one pane's agent (it closed).
+    pub fn forget(&self, scope: &EventScope, pane: u32) {
+        self.lock().remove(&(scope.clone(), pane));
     }
 }
 
@@ -147,6 +273,127 @@ mod tests {
             last_output: None,
             session: session.into(),
         }
+    }
+
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn fake_clock() -> (Arc<AtomicU64>, AgentSince) {
+        let now = Arc::new(AtomicU64::new(1000));
+        let c = Arc::clone(&now);
+        let since = AgentSince::with_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+        (now, since)
+    }
+
+    fn snap(pane: u32, status: AgentStatus) -> AgentSnapshot {
+        AgentSnapshot {
+            pane,
+            tab_id: 1,
+            space_id: String::new(),
+            space_name: String::new(),
+            tab_name: "t".into(),
+            kind: "claude".into(),
+            name: None,
+            display_kind: None,
+            status,
+            title: None,
+            summary: None,
+            cwd: None,
+            focused: false,
+            change_seq: 0,
+            completion_seq: None,
+            state_since_unix_s: 0,
+        }
+    }
+
+    fn scope() -> EventScope {
+        EventScope::new(crate::cli::BackendKind::Tmux, "work")
+    }
+
+    #[test]
+    fn since_moves_only_when_the_status_changes() {
+        let (now, since) = fake_clock();
+        let mut list = vec![snap(1, AgentStatus::Working)];
+        since.stamp_agents(&scope(), &mut list);
+        assert_eq!(list[0].state_since_unix_s, 1000);
+        now.store(1050, Ordering::SeqCst);
+        let mut again = vec![snap(1, AgentStatus::Working)];
+        again[0].title = Some("new title".into());
+        again[0].summary = Some("new summary".into());
+        again[0].change_seq = 9;
+        since.stamp_agents(&scope(), &mut again);
+        assert_eq!(again[0].state_since_unix_s, 1000);
+        let mut changed = vec![snap(1, AgentStatus::Blocked)];
+        since.stamp_agents(&scope(), &mut changed);
+        assert_eq!(changed[0].state_since_unix_s, 1050);
+    }
+
+    #[test]
+    fn removed_and_readded_agent_gets_a_new_stamp() {
+        let (now, since) = fake_clock();
+        let mut list = vec![snap(1, AgentStatus::Idle)];
+        since.stamp_agents(&scope(), &mut list);
+        now.store(2000, Ordering::SeqCst);
+        since.stamp_agents(&scope(), &mut []);
+        now.store(3000, Ordering::SeqCst);
+        let mut back = vec![snap(1, AgentStatus::Idle)];
+        since.stamp_agents(&scope(), &mut back);
+        assert_eq!(back[0].state_since_unix_s, 3000);
+        // A close event forgets too.
+        now.store(4000, Ordering::SeqCst);
+        since.forget(&scope(), 1);
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Idle),
+            4000
+        );
+    }
+
+    #[test]
+    fn no_agents_stamps_nothing_and_scopes_are_independent() {
+        let (now, since) = fake_clock();
+        let mut none: Vec<AgentSnapshot> = Vec::new();
+        since.stamp_agents(&scope(), &mut none);
+        assert!(none.is_empty());
+        let other = EventScope::new(crate::cli::BackendKind::Tmux, "other");
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Idle),
+            1000
+        );
+        now.store(1100, Ordering::SeqCst);
+        assert_eq!(since.observe(&other, 1, "claude", AgentStatus::Idle), 1100);
+        // Sweeping `other` leaves `scope()` alone.
+        since.stamp_agents(&other, &mut []);
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Idle),
+            1000
+        );
+    }
+
+    #[test]
+    fn layout_marks_share_the_stamp_with_the_inventory() {
+        use crate::multiplexer::types::{PaneSnapshot, TabSnapshot};
+        let (now, since) = fake_clock();
+        let mut list = vec![snap(4, AgentStatus::Blocked)];
+        since.stamp_agents(&scope(), &mut list);
+        now.store(1500, Ordering::SeqCst);
+        let pane = PaneSnapshot {
+            id: 4,
+            agent: Some(AgentMark {
+                kind: "claude".into(),
+                name: None,
+                status: AgentStatus::Blocked,
+                state_since_unix_s: 0,
+            }),
+            ..Default::default()
+        };
+        let mut layout = LayoutSnapshot {
+            tabs: vec![TabSnapshot {
+                panes: vec![pane],
+                ..Default::default()
+            }],
+        };
+        since.stamp_layout(&scope(), &mut layout);
+        let mark = layout.tabs[0].panes[0].agent.as_ref().unwrap();
+        assert_eq!(mark.state_since_unix_s, list[0].state_since_unix_s);
     }
 
     #[test]

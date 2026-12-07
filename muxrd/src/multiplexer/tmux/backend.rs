@@ -634,6 +634,7 @@ impl MuxBackend for TmuxBackend {
                 focused: pane.active && window.is_some_and(|w| w.active),
                 change_seq: row.change_seq,
                 completion_seq: row.completion_seq,
+                state_since_unix_s: 0,
             });
         }
         sort_agents(&mut agents);
@@ -1363,6 +1364,7 @@ mod tests {
                 kind: "claude".into(),
                 name: Some("Claude".into()),
                 status: AgentStatus::Working,
+                state_since_unix_s: 0,
             })
         );
         assert_eq!(layout.tabs[0].name, "main");

@@ -43,7 +43,7 @@ pub mod tmux;
 pub mod types;
 mod zellij;
 
-pub use agent_state::AgentState;
+pub use agent_state::{AgentSince, AgentState};
 pub use rex::backend::RexBackend;
 pub use tmux::backend::TmuxBackend;
 pub use tmux::watch::spawn_tmux_event_kernel;

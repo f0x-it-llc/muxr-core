@@ -101,6 +101,11 @@ impl MuxrService {
         if self.backends.iter().any(|(_, b)| b.supports_pane_text()) {
             capabilities.push("pane-text".to_owned());
         }
+        // Additive capability flag — agents carry `state_since_unix_s`; the
+        // same condition as "agents".
+        if self.backends.iter().any(|(_, b)| b.supports_agents()) {
+            capabilities.push("agent-state-since".to_owned());
+        }
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -620,6 +625,16 @@ mod tests {
             caps.iter().any(|c| c == "mouse-input"),
             "existing flags kept"
         );
+        assert!(
+            caps.iter().any(|c| c == "agent-state-since"),
+            "an agents backend must advertise agent-state-since: {caps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zellij_only_server_does_not_advertise_agent_state_since() {
+        let caps = capabilities(&MuxrService::new()).await;
+        assert!(!caps.iter().any(|c| c == "agent-state-since"), "{caps:?}");
     }
 
     // ── "agents-stream" capability ───────────────────────────────────────────

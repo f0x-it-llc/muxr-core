@@ -644,6 +644,7 @@ pub(super) fn agent_mark_msg(mark: &crate::multiplexer::AgentMark) -> crate::pro
         kind: mark.kind.clone(),
         name: mark.name.clone().unwrap_or_default(),
         status: agent_status_msg(mark.status) as i32,
+        state_since_unix_s: mark.state_since_unix_s,
     }
 }
 
@@ -1415,6 +1416,7 @@ mod tests {
             kind: "cli-a".to_owned(),
             name: Some("reviewer".to_owned()),
             status: AgentStatus::Blocked,
+            state_since_unix_s: 0,
         });
         assert_eq!(named.kind, "cli-a");
         assert_eq!(named.name, "reviewer");
@@ -1424,6 +1426,7 @@ mod tests {
             kind: "cli-b".to_owned(),
             name: None,
             status: AgentStatus::Idle,
+            state_since_unix_s: 0,
         });
         assert_eq!(anon.name, "");
         assert_eq!(anon.status, crate::proto::AgentStatus::Idle as i32);

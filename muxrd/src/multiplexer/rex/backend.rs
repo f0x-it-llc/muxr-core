@@ -706,6 +706,7 @@ impl RexBackend {
                 focused: place.focused,
                 change_seq: row.change_seq,
                 completion_seq: row.completion_seq,
+                state_since_unix_s: 0,
             });
         }
         sort_agents(&mut agents);

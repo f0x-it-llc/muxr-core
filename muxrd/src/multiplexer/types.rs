@@ -361,6 +361,9 @@ pub struct AgentMark {
     pub name: Option<String>,
     /// Current activity status.
     pub status: AgentStatus,
+    /// Unix second at which muxrd first observed `status`; 0 = not stamped.
+    /// Filled by [`crate::multiplexer::AgentSince`], never by a backend.
+    pub state_since_unix_s: u64,
 }
 
 /// A session-wide, source-neutral snapshot of one agent.
@@ -396,6 +399,9 @@ pub struct AgentSnapshot {
     pub change_seq: u64,
     /// Monotonic counter of the agent's last completion, when it has one.
     pub completion_seq: Option<u64>,
+    /// Unix second at which muxrd first observed `status`; 0 = not stamped.
+    /// Filled by [`crate::multiplexer::AgentSince`], never by a backend.
+    pub state_since_unix_s: u64,
 }
 
 impl AgentSnapshot {
@@ -928,6 +934,7 @@ mod tests {
             focused: false,
             change_seq,
             completion_seq: None,
+            state_since_unix_s: 0,
         }
     }
 
