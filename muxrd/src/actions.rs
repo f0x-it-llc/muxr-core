@@ -201,6 +201,27 @@ pub fn write_to_pane(session: &str, pane: PaneId, bytes: Vec<u8>) -> Result<Acti
     )
 }
 
+/// The `DumpScreen` action [`dump_screen`] sends: the viewport of `pane` only
+/// (no scrollback), without ANSI styling, and no file path, so the server
+/// answers with the text as `Log` lines instead of writing a file — what
+/// `zellij action dump-screen --pane-id <id>` does without `--path`.
+pub fn dump_screen_action(pane: PaneId) -> Action {
+    Action::DumpScreen {
+        file_path: None,
+        include_scrollback: false,
+        pane_id: Some(pane),
+        ansi: false,
+    }
+}
+
+/// `DumpScreen` for one pane — its visible text, read over the same
+/// non-attached CLI connection as every other action (no client joins the
+/// session, so no focus moves and nothing is resized). The text arrives in
+/// [`ActionAck::info`]; a `LogError` (an unknown pane) is a failed ack.
+pub fn dump_screen(session: &str, pane: PaneId) -> Result<ActionAck> {
+    send_action(session, dump_screen_action(pane))
+}
+
 /// `FocusPaneByPaneId { pane_id }` — focus a specific pane (allowed for read-only).
 pub fn focus_pane(session: &str, pane: PaneId) -> Result<ActionAck> {
     send_action(session, Action::FocusPaneByPaneId { pane_id: pane })
@@ -759,6 +780,26 @@ mod tests {
                     assert!(!start_suppressed);
                 }
                 other => panic!("expected NewPane, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn dump_screen_reads_one_pane_viewport_as_plain_text_without_a_file() {
+        for pane in [PaneId::Terminal(7), PaneId::Plugin(2)] {
+            match dump_screen_action(pane) {
+                Action::DumpScreen {
+                    file_path,
+                    include_scrollback,
+                    pane_id,
+                    ansi,
+                } => {
+                    assert_eq!(file_path, None, "the text must come back as Log lines");
+                    assert!(!include_scrollback, "the viewport only");
+                    assert_eq!(pane_id, Some(pane), "the named pane, never the focused one");
+                    assert!(!ansi, "plain text");
+                }
+                other => panic!("expected DumpScreen, got {other:?}"),
             }
         }
     }

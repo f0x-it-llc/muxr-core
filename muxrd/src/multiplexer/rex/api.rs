@@ -1055,6 +1055,13 @@ impl OwnBlockResult {
 /// string; a larger `max_bytes` is lowered to it.
 pub const MAX_PAGE_BYTES: u64 = 983_040;
 
+/// The arguments of a `com.superlogical.terminal.format` that reads a
+/// terminal's output as plain text, the first `max_bytes` of it in `content`
+/// (the rest through `blob_read`).
+pub fn text_format_args(max_bytes: u64) -> Value {
+    serde_json::json!({ "format": "text", "max_bytes": max_bytes })
+}
+
 /// `com.superlogical.terminal.format`. With `max_bytes` set, `content` may be
 /// only the first part: `id` is then set and the rest is read with
 /// `blob_read`.
@@ -1333,6 +1340,14 @@ mod tests {
         assert_eq!(
             block_call_payload("session:s", "block:b", json!({})),
             json!({"session_id": "session:s", "block_id": "block:b", "args": {}})
+        );
+    }
+
+    #[test]
+    fn text_format_asks_for_plain_text_in_pages() {
+        assert_eq!(
+            text_format_args(4096),
+            json!({"format": "text", "max_bytes": 4096})
         );
     }
 

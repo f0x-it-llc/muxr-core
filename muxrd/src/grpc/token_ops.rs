@@ -96,6 +96,11 @@ impl MuxrService {
         if self.event_bus.is_some() {
             capabilities.push("agents-stream".to_owned());
         }
+        // Additive capability flag — GetPaneText reads text on at least one
+        // served backend; on the others it answers ok:false `unsupported:`.
+        if self.backends.iter().any(|(_, b)| b.supports_pane_text()) {
+            capabilities.push("pane-text".to_owned());
+        }
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -481,14 +486,40 @@ mod tests {
         );
     }
 
-    /// A zellij-only server advertises `mouse-input` and `split-direction`.
+    /// A zellij-only server advertises `mouse-input`, `split-direction` and
+    /// `pane-text`.
     #[tokio::test]
-    async fn zellij_only_server_advertises_mouse_input_and_split_direction() {
+    async fn zellij_only_server_advertises_mouse_input_split_direction_and_pane_text() {
         let service = MuxrService::new().with_notify_relay_url(Some(RELAY.to_owned()));
         assert_eq!(
             version(&service).await.capabilities,
-            ["mouse-input", "split-direction"]
+            ["mouse-input", "split-direction", "pane-text"]
         );
+    }
+
+    // ── "pane-text" capability ───────────────────────────────────────────────
+
+    /// Advertised iff at least one served backend reads pane text: a set whose
+    /// backends all keep the unsupported default hides it, and one reading
+    /// backend beside them shows it.
+    #[tokio::test]
+    async fn pane_text_is_advertised_iff_a_served_backend_reads_it() {
+        use crate::grpc::helpers::create_test_support::RecordingCreates;
+
+        let without = || Arc::new(RecordingCreates::default()) as _;
+        let none = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Herdr, without()),
+            (BackendKind::Tmux, without()),
+        ]));
+        let info = version(&none).await;
+        assert!(!has(&info, "pane-text"), "{:?}", info.capabilities);
+
+        let one = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Herdr, without()),
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+        ]));
+        let info = version(&one).await;
+        assert!(has(&info, "pane-text"), "{:?}", info.capabilities);
     }
 
     // ── latest_version ───────────────────────────────────────────────────────

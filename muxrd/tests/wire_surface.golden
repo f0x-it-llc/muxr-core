@@ -192,6 +192,16 @@ field muxr.v1.PaneTarget.connection_id = 4 optional string
 field muxr.v1.PaneTarget.is_plugin = 3 optional bool
 field muxr.v1.PaneTarget.pane_id = 2 optional uint32
 field muxr.v1.PaneTarget.session = 1 optional string
+field muxr.v1.PaneText.cols = 4 optional uint32
+field muxr.v1.PaneText.error = 2 optional string
+field muxr.v1.PaneText.lines = 3 repeated string
+field muxr.v1.PaneText.ok = 1 optional bool
+field muxr.v1.PaneText.rows = 5 optional uint32
+field muxr.v1.PaneText.truncated = 6 optional bool
+field muxr.v1.PaneTextReq.is_plugin = 3 optional bool
+field muxr.v1.PaneTextReq.max_lines = 4 optional uint32
+field muxr.v1.PaneTextReq.pane_id = 2 optional uint32
+field muxr.v1.PaneTextReq.session = 1 optional message muxr.v1.SessionRef
 field muxr.v1.ProcessRow.command = 4 optional string
 field muxr.v1.ProcessRow.cpu_percent = 6 optional float
 field muxr.v1.ProcessRow.cpu_time_ms = 10 optional uint64
@@ -343,6 +353,7 @@ rpc muxr.v1.Muxr/CreateSpace (muxr.v1.CreateSpaceReq) returns (muxr.v1.ActionAck
 rpc muxr.v1.Muxr/CreateToken (muxr.v1.CreateTokenReq) returns (muxr.v1.TokenInfo)
 rpc muxr.v1.Muxr/FocusPane (muxr.v1.PaneTarget) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/GetLayout (muxr.v1.SessionRef) returns (muxr.v1.Layout)
+rpc muxr.v1.Muxr/GetPaneText (muxr.v1.PaneTextReq) returns (muxr.v1.PaneText)
 rpc muxr.v1.Muxr/GetSpaces (muxr.v1.SessionRef) returns (muxr.v1.SpaceList)
 rpc muxr.v1.Muxr/GetVersion (muxr.v1.Empty) returns (muxr.v1.VersionInfo)
 rpc muxr.v1.Muxr/GetVitalsHistory (muxr.v1.VitalsHistoryRequest) returns (muxr.v1.VitalsHistory)

@@ -16,7 +16,7 @@ the rules that need more than a line and the ones several RPCs share.
 | `muxr/v1/terminal.proto` | `ClientFrame`, `ServerFrame`, `AttachReq`, `Resize`, `MouseKind`, `MouseInput`, `ControlEvent` |
 | `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq` |
 | `muxr/v1/layout.proto` | `Layout`, `TabMsg`, `PaneMsg` |
-| `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq` |
+| `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq`, `PaneTextReq`, `PaneText` |
 | `muxr/v1/tab.proto` | `NewTabReq`, `RenameTabReq` |
 | `muxr/v1/space.proto` | `Space`, `SpaceList`, `SwitchSpaceReq`, `CreateSpaceReq`, `RenameSpaceReq`, `CloseSpaceReq` |
 | `muxr/v1/agent.proto` | `AgentStatus`, `AgentMark`, `AgentMsg`, `AgentSummary`, `AgentList`, `AgentEvent` |
@@ -71,8 +71,9 @@ a client can disable the controls the server would refuse.
 A **read-only** token may:
 
 - call every read: `ListSessions`, `GetLayout`, `GetSpaces`, `ListAgents`,
-  `WatchAgents`, `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` (command
-  lines empty, see [Host vitals](#host-vitals));
+  `WatchAgents`, `GetPaneText` (see [Pane text](#pane-text)), `WatchVitals`,
+  `GetVitalsHistory`, `WatchProcesses` (command lines empty, see
+  [Host vitals](#host-vitals));
 - navigate its own view: `GoToTab`, `FocusPane`, `ScrollPane`,
   `SwitchSpace`;
 - `AttachTerminal`, resume hints included (see [Resume hints](#resume-hints)).
@@ -113,6 +114,7 @@ ignore values it does not know.
 | `agents` | At least one served backend reports agents: `ListAgents` can return entries, and `PaneMsg.agent` and `SessionInfo.agents` may be set. | `ListAgents` answers empty and those fields stay unset. |
 | `agents-stream` | `WatchAgents` delivers live agent changes. | `WatchAgents` sends its one snapshot and ends; poll `ListAgents` instead. |
 | `split-direction` | Every enabled backend honours `NewPaneReq.direction`: `RIGHT` puts the new pane to the right of the pane it splits, `DOWN` below it. | The field is ignored and the backend places the pane itself. |
+| `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
 
 `NewPaneReq.direction` (`SplitDirection`) picks where a new tiled pane goes
@@ -309,6 +311,44 @@ without a hint can never silently send a floating pane down the tiled path.
 `target_is_focused_floating` is true only when the target is the focused,
 visible floating pane (`target_is_floating && floating_visible &&
 is_focused`).
+
+## Pane text
+
+`GetPaneText` (`PaneTextReq` → `PaneText`) reads a bounded plain-text
+snapshot of one pane without attaching to it: no client is created, and no
+focus moves and nothing is resized on any backend. It is advertised by the
+`pane-text` capability and is a read, permitted for read-only tokens: it
+discloses no more than an attach to the session already shows.
+
+- `PaneTextReq.session` is a `SessionRef`. `session` is resolved and
+  checked exactly as for `GetLayout`; `connection_id` follows the
+  [Routing](#routing) rules but never selects a relay, because the pane is
+  addressed by its id and the read moves nothing; `space_id` is ignored.
+- `pane_id` is `GetLayout`'s `PaneMsg.id`. A plugin pane (`is_plugin =
+  true`), which `GetLayout` never lists, is refused with `ok = false`.
+- `max_lines` counts lines from the bottom of the pane: 0 means 40, and
+  anything else is clamped to 1..=200.
+
+The answer's `lines` are the pane's last visible lines, top to bottom, as
+plain text: escape sequences and control characters are removed (a tab is
+kept), trailing whitespace is dropped and trailing blank lines are trimmed,
+so an empty pane answers `ok = true` with no lines. Each line is at most 512
+bytes, cut on a character boundary. `truncated` is true when lines past
+`max_lines` were left out or a line was cut. `cols` and `rows` are the pane's
+size in cells; 0 when the backend did not report it.
+
+`ok = false` means nothing was read; `error` says why. A pane the session
+does not hold is such an answer, not a status. A backend that cannot read
+pane text answers `ok = false` with `error` starting `unsupported:`. A
+missing `session` or a malformed session id answers `INVALID_ARGUMENT`, an
+unknown session `NOT_FOUND`, and a backend failure a terse `INTERNAL`.
+
+| Backend | Answers with | How it reads |
+|---|---|---|
+| zellij | text | the `DumpScreen` action of that pane's viewport, without a file path, over a non-attached CLI connection; the pane's size from the session's layout |
+| tmux | text | `capture-pane -p` on the pane, after checking that the session holds it |
+| rex | text | the terminal's `com.superlogical.terminal.format` output as `text`, read from its end, and its `com.superlogical.terminal.size`, on the connection that joins no session |
+| herdr | `unsupported:` | its API has no request that returns a pane's text |
 
 ## Closing a space
 

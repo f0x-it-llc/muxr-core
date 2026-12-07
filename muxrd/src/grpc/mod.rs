@@ -2,7 +2,8 @@
 //!
 //! Surface: `GetVersion`, `Login` (public, no bearer), `AttachTerminal` (bidi
 //! relay), `ListSessions`/`GetLayout`/`GetSpaces`/`ListAgents` (typed reads),
-//! `WatchAgents` (server-streaming read over the internal event bus), the
+//! `WatchAgents` (server-streaming read over the internal event bus), `GetPaneText`
+//! (a bounded pane text read), the
 //! host-vitals RPCs `WatchVitals`/`GetVitalsHistory`/`WatchProcesses`/`SignalProcess`
 //! (over the monitor handle; `SignalProcess` is the mutating one, refused for read-only
 //! tokens), and the pane/tab/session/space mutating ops.
@@ -21,11 +22,11 @@ use crate::proto::muxr_server::Muxr;
 use crate::proto::{
     ActionAck as ProtoAck, AgentList, ClientFrame, CloseSpaceReq, CreateSessionReq, CreateSpaceReq,
     Empty, Layout, ListPushTargetsReq, ListPushTargetsResp, LoginRequest, LoginResponse,
-    NewPaneReq, NewTabReq, PaneTarget, RegisterPushTargetReq, RemovePushTargetReq, RenamePaneReq,
-    RenameSessionReq, RenameSpaceReq, RenameTabReq, ResizePaneReq, ScrollReq, SessionList,
-    SessionRef, SignalProcessRequest, SpaceList, SwitchSpaceReq, TabTarget, ToggleFullscreenReq,
-    VersionInfo, VitalsHistory, VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest,
-    WriteToPaneReq,
+    NewPaneReq, NewTabReq, PaneTarget, PaneText, PaneTextReq, RegisterPushTargetReq,
+    RemovePushTargetReq, RenamePaneReq, RenameSessionReq, RenameSpaceReq, RenameTabReq,
+    ResizePaneReq, ScrollReq, SessionList, SessionRef, SignalProcessRequest, SpaceList,
+    SwitchSpaceReq, TabTarget, ToggleFullscreenReq, VersionInfo, VitalsHistory,
+    VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest, WriteToPaneReq,
 };
 
 mod agent_ops;
@@ -410,6 +411,15 @@ impl Muxr for MuxrService {
         request: Request<ToggleFullscreenReq>,
     ) -> Result<Response<ProtoAck>, Status> {
         self.toggle_pane_fullscreen_impl(request).await
+    }
+
+    /// A bounded plain-text snapshot of one pane, read without attaching.
+    /// Read-only allowed. See [`pane_ops`].
+    async fn get_pane_text(
+        &self,
+        request: Request<PaneTextReq>,
+    ) -> Result<Response<PaneText>, Status> {
+        self.get_pane_text_impl(request).await
     }
 
     // ── Tab ops (D2) ──────────────────────────────────────────────────────────

@@ -375,6 +375,17 @@ fn ack_err(error: impl Into<String>) -> ActionAck {
     }
 }
 
+/// The failed ack of a command that exited non-zero: its stderr, else its
+/// exit status.
+fn failed(out: &Output) -> ActionAck {
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    ack_err(if err.is_empty() {
+        format!("tmux exited with {}", out.status)
+    } else {
+        err
+    })
+}
+
 fn pane_arg(pane: u32) -> String {
     format!("%{pane}")
 }
@@ -466,12 +477,7 @@ impl Tmux {
                 String::from_utf8_lossy(&out.stdout).trim().to_owned(),
             ))
         } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            Ok(ack_err(if err.is_empty() {
-                format!("tmux exited with {}", out.status)
-            } else {
-                err
-            }))
+            Ok(failed(&out))
         }
     }
 
@@ -675,6 +681,23 @@ impl Tmux {
             "-t",
             &pane_arg(onto_tiled),
         ])
+    }
+
+    /// The visible text of a pane (`capture-pane -p`): one line per row, plain
+    /// text (no `-e`, so no escape sequences), in `info` untrimmed. Read over
+    /// the command line, never a control client: the text is the pane's own
+    /// and could forge a control block's `%end` (see `control.rs`). It
+    /// attaches nothing and moves no focus.
+    pub fn capture_pane(&self, pane: u32) -> Result<ActionAck> {
+        let out = self.run(&["capture-pane", "-p", "-t", &pane_arg(pane)])?;
+        if !out.status.success() {
+            return Ok(failed(&out));
+        }
+        Ok(ActionAck {
+            ok: true,
+            error: None,
+            info: Some(String::from_utf8_lossy(&out.stdout).into_owned()),
+        })
     }
 
     /// Enter copy mode on the pane and scroll it.
@@ -1091,6 +1114,23 @@ mod tests {
         assert_eq!(calls[0][4], "00");
         assert_eq!(calls[0][4 + 255], "ff");
         assert_eq!(calls[2][4], "00");
+    }
+
+    #[test]
+    fn capture_pane_returns_the_untrimmed_text_or_tmux_refusal() {
+        let f = Fake::new("3.5a");
+        f.set("out", "  indented\nlast\n");
+        let ack = f.tmux.capture_pane(9).unwrap();
+        assert!(ack.ok);
+        assert_eq!(ack.info.as_deref(), Some("  indented\nlast\n"));
+        assert_eq!(f.calls(), [v(&["capture-pane", "-p", "-t", "%9"])]);
+
+        f.set("out", "");
+        f.set("err", "can't find pane: %9\n");
+        f.set("code", "1");
+        let ack = f.tmux.capture_pane(9).unwrap();
+        assert!(!ack.ok);
+        assert_eq!(ack.error.as_deref(), Some("can't find pane: %9"));
     }
 
     #[test]

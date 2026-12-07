@@ -64,6 +64,7 @@
 //! | `toggle_pane_fullscreen` | `session.zoom_block` |
 //! | `resize_pane` | `session.resize_pane`, ratio moved by 0.05 |
 //! | `write_to_pane` | `com.superlogical.terminal.write` (UTF-8 only) |
+//! | `pane_text` | `com.superlogical.terminal.format` (`text`) + `blob_read` from the tail, `terminal.size` |
 //! | `scroll_pane` | failed ack: scrollback is the client's |
 //! | `new_tab` / `close_tab` / `go_to_tab` / `rename_tab` | `session.new_window` / `close_window` / `focus_window` / `set_window_label` |
 //! | `query_layout` | `session.view`, at the focused terminal's size |
@@ -85,15 +86,16 @@ use serde_json::{Value, json};
 
 use crate::multiplexer::events::EventBus;
 use crate::multiplexer::types::{
-    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir,
-    ResizeKind, ResumeTarget, ScrollDir, SplitDirection, UnknownSession, sort_agents,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, PaneTextRead,
+    PaneTextSnapshot, ResizeDir, ResizeKind, ResumeTarget, ScrollDir, SplitDirection,
+    UnknownSession, sort_agents,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
 use super::api::{
-    self, CreateSessionResult, CreatedWindow, ErrorCode, NewLayerResult, NewSplitResult,
-    ProgramStatus, SHELL_FLAVOR, ServerVersion, SessionList, SessionView, TerminalSize,
-    TerminalTitle, method,
+    self, BlobReadResult, CreateSessionResult, CreatedWindow, ErrorCode, FormatResult,
+    NewLayerResult, NewSplitResult, ProgramStatus, SHELL_FLAVOR, ServerVersion, SessionList,
+    SessionView, TerminalSize, TerminalTitle, method,
 };
 use super::control::{ControlClient, DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, RexError};
 use super::layout::{self, DEFAULT_GRID, Grid};
@@ -114,6 +116,11 @@ pub const FLOAT_BOUNDS: [f64; 4] = [0.1, 0.1, 0.8, 0.8];
 /// `session` leaves out every `block_event` and client event, which `all`
 /// adds (see the module docs).
 const SHARED_EVENT_SCOPE: &str = "session";
+/// The end of a terminal's text output a pane-text read keeps: room for the
+/// wire's 200 lines of 512 bytes.
+const PANE_TEXT_TAIL_BYTES: usize = 128 * 1024;
+/// The most `blob_read` pages one pane-text read makes.
+const PANE_TEXT_MAX_PAGES: usize = 16;
 
 // ─── Failures ────────────────────────────────────────────────────────────────
 
@@ -222,6 +229,19 @@ fn shell_block(label: Option<String>) -> Value {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The last `cap` bytes of `output` as text. When anything before them was
+/// left out (`output` is longer than `cap`, or the caller already `clipped`
+/// it), the text starts after the first newline, so no partial line leads,
+/// and the second value is `true`.
+fn tail_text(output: &[u8], cap: usize, clipped: bool) -> (String, bool) {
+    let clipped = clipped || output.len() > cap;
+    let mut tail = &output[output.len().saturating_sub(cap)..];
+    if clipped && let Some(pos) = tail.iter().position(|b| *b == b'\n') {
+        tail = &tail[pos + 1..];
+    }
+    (String::from_utf8_lossy(tail).into_owned(), clipped)
 }
 
 // ─── The connection ──────────────────────────────────────────────────────────
@@ -587,6 +607,58 @@ impl RexBackend {
         }
     }
 
+    /// The end of `block`'s output as plain text, at most
+    /// [`PANE_TEXT_TAIL_BYTES`], and whether older text was left out. One
+    /// `format` (`text`), then `blob_read` pages from the tail, as the attach
+    /// seed reads its output (`relay::build_seed`); on the shared connection,
+    /// so no client joins the session.
+    fn text_tail(&self, s: &Session, block: &str) -> Op<(String, bool)> {
+        let cap = PANE_TEXT_TAIL_BYTES;
+        let payload = api::block_call_payload(&s.id, block, api::text_format_args(cap as u64));
+        let first: FormatResult = decode(
+            self.call(s, method::TERMINAL_FORMAT, payload)?,
+            method::TERMINAL_FORMAT,
+        )?;
+        let content = first.content.into_bytes();
+        let Some(id) = first.id else {
+            return Ok(tail_text(&content, cap, false));
+        };
+        let total = first
+            .total
+            .and_then(|t| usize::try_from(t).ok())
+            .unwrap_or(content.len());
+        let start = total.saturating_sub(cap);
+        let mut tail = content.get(start..).map(<[u8]>::to_vec).unwrap_or_default();
+        let mut offset = start.max(content.len());
+        for _ in 0..PANE_TEXT_MAX_PAGES {
+            let args = json!({ "id": id, "offset": offset, "max_bytes": cap });
+            let payload = api::block_call_payload(&s.id, block, args);
+            let page: BlobReadResult = decode(
+                self.call(s, method::TERMINAL_BLOB_READ, payload)?,
+                method::TERMINAL_BLOB_READ,
+            )?;
+            offset += page.data.len();
+            tail.extend_from_slice(page.data.as_bytes());
+            if page.eof || page.data.is_empty() {
+                break;
+            }
+        }
+        Ok(tail_text(&tail, cap, start > 0))
+    }
+
+    /// `block`'s terminal size as `(cols, rows)`; `(0, 0)` when Rex refuses.
+    fn terminal_size(&self, s: &Session, block: &str) -> Op<(u32, u32)> {
+        let payload = api::block_call_payload(&s.id, block, json!({}));
+        match self.call(s, method::TERMINAL_SIZE, payload) {
+            Ok(value) => {
+                let size: TerminalSize = decode(value, method::TERMINAL_SIZE)?;
+                Ok((size.columns, size.rows))
+            }
+            Err(Fail::Refused(_)) => Ok((0, 0)),
+            Err(fatal) => Err(fatal),
+        }
+    }
+
     /// The agent inventory of `bare` (see the module docs).
     fn agents_of(&self, bare: &str) -> Op<Vec<AgentSnapshot>> {
         let s = self.session(bare)?;
@@ -736,6 +808,29 @@ impl MuxBackend for RexBackend {
             let payload = api::block_call_payload(&s.id, block, json!({ "data": text }));
             self.simple(s, method::TERMINAL_WRITE, payload)
         })
+    }
+
+    fn supports_pane_text(&self) -> bool {
+        true
+    }
+
+    fn pane_text(&self, session: &str, pane: PaneRef) -> Result<PaneTextRead> {
+        let read = self.block_in(session, pane).and_then(|block| {
+            let s = self.session(session)?;
+            let (text, clipped) = self.text_tail(&s, &block)?;
+            let (cols, rows) = self.terminal_size(&s, &block)?;
+            Ok(PaneTextSnapshot {
+                text,
+                cols,
+                rows,
+                clipped,
+            })
+        });
+        match read {
+            Ok(snapshot) => Ok(PaneTextRead::Text(snapshot)),
+            Err(Fail::Refused(why)) => Ok(PaneTextRead::Refused(format!("pane_text: {why}"))),
+            Err(Fail::Fatal(e)) => Err(e),
+        }
     }
 
     fn focus_pane(&self, session: &str, pane: PaneRef) -> Result<ActionAck> {
@@ -1610,6 +1705,102 @@ mod tests {
         assert_eq!(fake.calls().len(), before, "no call reached rex");
         drop(backend);
         fake.join();
+    }
+
+    #[test]
+    fn pane_text_reads_the_block_text_and_size_without_joining() {
+        let fake = FakeRex::start(1, |_, m, p| match m {
+            "com.superlogical.terminal.format" => {
+                Answer::Ok(json!({"content": "$ echo hi\nhi\n\n"}))
+            }
+            _ => standard(m, p),
+        });
+        let backend = fake.backend();
+        assert!(backend.supports_pane_text());
+        backend.query_layout(A).unwrap();
+        backend.query_layout(B).unwrap();
+        let a1 = pane_of(&backend, "block:a1");
+        let b1 = pane_of(&backend, "block:b1");
+        let before = fake.calls().len();
+
+        let read = backend.pane_text(A, a1).unwrap();
+        assert_eq!(
+            read,
+            PaneTextRead::Text(PaneTextSnapshot {
+                text: "$ echo hi\nhi\n\n".to_owned(),
+                cols: 100,
+                rows: 30,
+                clipped: false,
+            })
+        );
+        let calls = &fake.calls()[before..];
+        assert_eq!(calls[0].method, "com.superlogical.terminal.format");
+        assert_eq!(
+            calls[0].payload,
+            json!({"session_id": sid(A), "block_id": "block:a1",
+                   "args": {"format": "text", "max_bytes": PANE_TEXT_TAIL_BYTES}})
+        );
+        assert_eq!(calls[1].method, "com.superlogical.terminal.size");
+        assert_eq!(calls.len(), 2, "{calls:?}");
+
+        // A pane of another session is refused without a call.
+        let before = fake.calls().len();
+        let read = backend.pane_text(A, b1).unwrap();
+        assert!(
+            matches!(&read, PaneTextRead::Refused(why) if why.contains("not in this session")),
+            "{read:?}"
+        );
+        assert_eq!(fake.calls().len(), before);
+        let methods = fake.methods();
+        assert!(
+            !methods
+                .iter()
+                .any(|m| m == "session.attach" || m == "data.connect"),
+            "no client joins: {methods:?}"
+        );
+        drop(backend);
+        fake.join();
+    }
+
+    #[test]
+    fn pane_text_reads_a_long_output_from_its_tail() {
+        let total = PANE_TEXT_TAIL_BYTES + 1000;
+        let fake = FakeRex::start(1, move |_, m, p| match m {
+            "com.superlogical.terminal.format" => {
+                Answer::Ok(json!({"content": "old\n", "id": 7, "total": total, "eof": false}))
+            }
+            "com.superlogical.terminal.blob_read" => {
+                assert_eq!(p["args"]["offset"], 1000);
+                Answer::Ok(json!({"id": 7, "data": "partial\nnewest line\n",
+                                  "total": total, "eof": true}))
+            }
+            _ => standard(m, p),
+        });
+        let backend = fake.backend();
+        backend.query_layout(A).unwrap();
+        let a1 = pane_of(&backend, "block:a1");
+        let read = backend.pane_text(A, a1).unwrap();
+        let PaneTextRead::Text(snapshot) = read else {
+            panic!("expected text, got {read:?}");
+        };
+        assert_eq!(
+            snapshot.text, "newest line\n",
+            "the partial first line is dropped"
+        );
+        assert!(snapshot.clipped);
+        drop(backend);
+        fake.join();
+    }
+
+    #[test]
+    fn tail_text_cuts_to_a_line_start_only_when_clipped() {
+        assert_eq!(
+            tail_text(b"a\nb\n", 10, false),
+            ("a\nb\n".to_owned(), false)
+        );
+        assert_eq!(tail_text(b"xa\nb\n", 4, false), ("b\n".to_owned(), true));
+        assert_eq!(tail_text(b"a\nb\n", 10, true), ("b\n".to_owned(), true));
+        assert_eq!(tail_text(b"abc", 10, true), ("abc".to_owned(), true));
     }
 
     #[test]

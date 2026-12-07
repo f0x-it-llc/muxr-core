@@ -55,6 +55,9 @@ service Muxr {
   rpc TogglePaneFloating(PaneTarget) returns (ActionAck);
   // Refused for read-only tokens.
   rpc TogglePaneFullscreen(ToggleFullscreenReq) returns (ActionAck);
+  // A bounded plain-text snapshot of one pane, read without attaching
+  // (capability pane-text). Permitted for read-only tokens. See proto/README.md#pane-text.
+  rpc GetPaneText(PaneTextReq) returns (PaneText);
 
   // Tabs.
 

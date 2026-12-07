@@ -1,5 +1,5 @@
 // Pane operation requests: write, create, rename, resize, fullscreen and
-// scroll.
+// scroll, and the pane text read.
 syntax = "proto3";
 
 package muxr.v1;
@@ -89,4 +89,34 @@ enum ScrollDirection {
 message ScrollReq {
   PaneTarget target = 1;
   ScrollDirection direction = 2;
+}
+
+// See proto/README.md#pane-text.
+message PaneTextReq {
+  // `session` and `connection_id` as on every session RPC; `space_id` is ignored.
+  SessionRef session = 1;
+  // The id GetLayout's PaneMsg.id carries.
+  uint32 pane_id = 2;
+  // True for a plugin pane, which is never readable.
+  bool is_plugin = 3;
+  // How many lines to return, counted from the bottom: 0 = 40, clamped to 1..=200.
+  uint32 max_lines = 4;
+}
+
+// A bounded plain-text snapshot of one pane. See proto/README.md#pane-text.
+message PaneText {
+  // False when nothing was read.
+  bool ok = 1;
+  // Starts with "unsupported:" when the session's backend cannot read pane
+  // text; empty when ok.
+  string error = 2;
+  // The pane's last visible lines, top to bottom: plain text, no escape
+  // sequences, trailing blank lines trimmed, each at most 512 bytes.
+  repeated string lines = 3;
+  // The pane's size in cells; 0 when the backend did not report it.
+  uint32 cols = 4;
+  uint32 rows = 5;
+  // True when the answer leaves out text the pane shows: lines past
+  // max_lines, or bytes past 512 in a line.
+  bool truncated = 6;
 }

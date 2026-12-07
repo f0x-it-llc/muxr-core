@@ -48,10 +48,11 @@ pub use rex::backend::RexBackend;
 pub use tmux::backend::TmuxBackend;
 pub use tmux::watch::spawn_tmux_event_kernel;
 pub use types::{
-    ActionAck, AgentMark, AgentSnapshot, AgentStatus, AgentSummary, FullscreenHint, LayoutSnapshot,
-    MuxEvent, MuxMouseKind, MuxServerMsg, PaneFullscreenContext, PaneRef, PaneSnapshot, ResizeDir,
+    ActionAck, AgentMark, AgentSnapshot, AgentStatus, AgentSummary, BoundedPaneText,
+    FullscreenHint, LayoutSnapshot, MuxEvent, MuxMouseKind, MuxServerMsg, PANE_TEXT_UNSUPPORTED,
+    PaneFullscreenContext, PaneRef, PaneSnapshot, PaneTextRead, PaneTextSnapshot, ResizeDir,
     ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot, SplitDirection, TabSnapshot,
-    UnknownSession, UnknownSpace, sort_agents,
+    UnknownSession, UnknownSpace, bound_pane_text, pane_text_line_limit, sort_agents,
 };
 pub use zellij::ZellijBackend;
 
@@ -220,6 +221,30 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
         pane: PaneRef,
         bytes: Vec<u8>,
     ) -> anyhow::Result<ActionAck>;
+
+    /// Whether [`Self::pane_text`] reads pane text at all. **Default `false`**;
+    /// the `pane-text` capability is advertised when any served backend
+    /// returns `true`. An override must agree with [`Self::pane_text`].
+    fn supports_pane_text(&self) -> bool {
+        false
+    }
+
+    /// Read the visible text of `pane` in `session`, without attaching a
+    /// client, moving any focus or resizing anything.
+    ///
+    /// Returns the backend's raw text; the gRPC layer bounds it
+    /// ([`bound_pane_text`]). A pane the session does not hold, or one the
+    /// backend cannot read, is a [`PaneTextRead::Refused`]; `Err` is for
+    /// transport failures and an unknown session ([`UnknownSession`]).
+    ///
+    /// The **default refuses** with the [`PANE_TEXT_UNSUPPORTED`] prefix.
+    fn pane_text(&self, session: &str, pane: PaneRef) -> anyhow::Result<PaneTextRead> {
+        let _ = (session, pane);
+        Ok(PaneTextRead::Refused(format!(
+            "{PANE_TEXT_UNSUPPORTED} this backend cannot read pane text"
+        )))
+    }
+
     /// Move keyboard focus to the specified pane.
     fn focus_pane(&self, session: &str, pane: PaneRef) -> anyhow::Result<ActionAck>;
     /// Close the specified pane.

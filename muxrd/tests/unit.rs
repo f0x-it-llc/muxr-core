@@ -17,6 +17,9 @@
 //!   - attach eviction registry (`AttachReq.client_instance_id`): who evicts
 //!     whom, and that a torn-down relay never removes its successor's slot
 //!   - `TokenIdentity`: stable per token, distinct across tokens, redacted
+//!   - `GetPaneText` bounds (`bound_pane_text`, `pane_text_line_limit`): 0 means
+//!     40, the 200-line clamp, the 512-byte cut on a char boundary, and the
+//!     `unsupported:` refusal prefix
 
 // ─── validate_session_name ────────────────────────────────────────────────────
 
@@ -745,6 +748,67 @@ mod attach_eviction {
         assert_ne!(TokenIdentity::of(TOKEN_A), TokenIdentity::of(TOKEN_B));
         let debug = format!("{:?}", TokenIdentity::of(TOKEN_A));
         assert_eq!(debug, "TokenIdentity(<redacted>)");
+    }
+}
+
+// ─── GetPaneText bounds ───────────────────────────────────────────────────────
+
+mod pane_text {
+    use muxrd::multiplexer::{
+        PANE_TEXT_UNSUPPORTED, PaneTextSnapshot, bound_pane_text, pane_text_line_limit,
+    };
+
+    fn lines(n: usize) -> PaneTextSnapshot {
+        PaneTextSnapshot {
+            text: (1..=n).map(|i| format!("{i}\n")).collect(),
+            cols: 80,
+            rows: 24,
+            clipped: false,
+        }
+    }
+
+    #[test]
+    fn zero_max_lines_means_forty() {
+        assert_eq!(pane_text_line_limit(0), 40);
+        let bounded = bound_pane_text(&lines(41), 0);
+        assert_eq!(bounded.lines.len(), 40);
+        assert_eq!(bounded.lines[0], "2");
+        assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn max_lines_is_clamped_to_one_through_two_hundred() {
+        assert_eq!(pane_text_line_limit(1), 1);
+        assert_eq!(pane_text_line_limit(999), 200);
+        assert_eq!(bound_pane_text(&lines(500), 999).lines.len(), 200);
+        let one = bound_pane_text(&lines(3), 1);
+        assert_eq!(one.lines, ["3"]);
+        assert!(one.truncated);
+    }
+
+    #[test]
+    fn a_line_is_cut_to_512_bytes_on_a_char_boundary() {
+        // 4-byte chars: 512 is a boundary after 128 of them.
+        let wide = PaneTextSnapshot {
+            text: "🦀".repeat(200),
+            ..PaneTextSnapshot::default()
+        };
+        let bounded = bound_pane_text(&wide, 0);
+        assert_eq!(bounded.lines[0], "🦀".repeat(128));
+        assert!(bounded.truncated);
+        // 3-byte chars: 512 falls inside the 171st, so the cut keeps 170.
+        let euro = PaneTextSnapshot {
+            text: "€".repeat(200),
+            ..PaneTextSnapshot::default()
+        };
+        let bounded = bound_pane_text(&euro, 0);
+        assert_eq!(bounded.lines[0].len(), 510);
+        assert!(bounded.lines[0].chars().all(|c| c == '€'));
+    }
+
+    #[test]
+    fn the_unsupported_prefix_is_stable() {
+        assert_eq!(PANE_TEXT_UNSUPPORTED, "unsupported:");
     }
 }
 
