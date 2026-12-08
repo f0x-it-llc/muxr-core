@@ -2135,6 +2135,18 @@ mod tests {
         query_delay: Duration,
         /// Every `relay_focus` a `pane_fullscreen_context` query was given.
         seen_relay_focus: Mutex<Vec<Option<PaneRef>>>,
+        /// The attach `open_attach` hands out, once (`attach_relay` tests).
+        attach: Handoff,
+    }
+
+    /// A one-shot [`DualHandle`] slot (the handle is not `Debug`).
+    #[derive(Default)]
+    struct Handoff(Mutex<Option<DualHandle>>);
+
+    impl std::fmt::Debug for Handoff {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Handoff")
+        }
     }
 
     impl NoBackend {
@@ -2221,7 +2233,9 @@ mod tests {
             unimplemented!()
         }
         fn query_layout(&self, _: &str) -> anyhow::Result<LayoutSnapshot> {
-            unimplemented!()
+            // `attach_relay` reads the layout once to seed its view state and
+            // tolerates a failure; no test here depends on the answer.
+            Err(anyhow::anyhow!("no layout in this fake"))
         }
         fn query_session_size(&self, _: &str) -> anyhow::Result<(u16, u16)> {
             unimplemented!()
@@ -2253,7 +2267,12 @@ mod tests {
             }
         }
         fn open_attach(&self, _: &str, _: u16, _: u16, _: bool) -> anyhow::Result<DualHandle> {
-            unimplemented!()
+            self.attach
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("no attach staged"))
         }
         fn go_to_tab(&self, _: &str, _: u64) -> anyhow::Result<ActionAck> {
             unimplemented!()
@@ -3616,5 +3635,168 @@ mod tests {
             "the enter records the target's tab"
         );
         assert_torn_down(rig, "after applied toggle").await;
+    }
+
+    // ─── view_only through the real attach path ──────────────────────────────
+    //
+    // `attach_relay` itself runs: the first frame of a real `Streaming` is the
+    // `AttachReq`, and the frames after it are what the relay's inbound loop
+    // acts on. Only the backend and its sender are fakes. A read-write
+    // credential is used throughout, so the first-frame flag is the only thing
+    // that can make the relay read-only.
+
+    /// A request body that yields the given encoded frames, then stays open.
+    struct FramesBody(std::collections::VecDeque<bytes::Bytes>);
+
+    impl http_body::Body for FramesBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(data) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data)))),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    /// One length-prefixed, uncompressed gRPC message.
+    fn grpc_frame(kind: client_frame::Kind) -> bytes::Bytes {
+        use prost::Message;
+        let body = ClientFrame { kind: Some(kind) }.encode_to_vec();
+        let mut out = vec![0u8];
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        bytes::Bytes::from(out)
+    }
+
+    /// A receiver that blocks until the test drops its sending half.
+    struct ChannelRx(std::sync::mpsc::Receiver<MuxServerMsg>);
+
+    impl MuxReceiver for ChannelRx {
+        fn recv(&mut self) -> Option<MuxServerMsg> {
+            self.0.recv().ok()
+        }
+    }
+
+    /// What one view_only attach did, seen from outside the relay.
+    struct AttachOutcome {
+        /// Every byte sequence that reached the backend sender.
+        inputs: Vec<Vec<u8>>,
+        /// The attach's `ListSessionClients` row: (read_only, rows, cols).
+        listed: (bool, u16, u16),
+    }
+
+    /// Attach with `credential_read_only` and an `AttachReq` carrying
+    /// `view_only`, then send an input frame and a resize to 30x100.
+    async fn attach_then_input_and_resize(
+        credential_read_only: bool,
+        view_only: bool,
+    ) -> AttachOutcome {
+        use crate::proto::{AttachReq, Resize};
+
+        let sender = FakeSender::plain();
+        let inputs = sender.inputs.clone();
+        let (keep_open, rx) = std::sync::mpsc::channel::<MuxServerMsg>();
+        let backend = NoBackend::default();
+        *backend.attach.0.lock().unwrap() = Some(DualHandle {
+            sender: Box::new(sender),
+            receiver: Box::new(ChannelRx(rx)),
+            session_name: "dev".into(),
+            resumed_view: None,
+        });
+        let backends = crate::multiplexer::BackendSet::single(
+            crate::cli::BackendKind::Zellij,
+            Arc::new(backend),
+        );
+
+        let frames = [
+            client_frame::Kind::Attach(AttachReq {
+                session: "zellij:dev".into(),
+                rows: 24,
+                cols: 80,
+                view_only,
+                ..Default::default()
+            }),
+            client_frame::Kind::Input(b"ls\n".to_vec()),
+            client_frame::Kind::Resize(Resize {
+                rows: 30,
+                cols: 100,
+            }),
+        ]
+        .into_iter()
+        .map(grpc_frame)
+        .collect();
+        let decoder = tonic_prost::ProstDecoder::<ClientFrame>::new(Default::default());
+        let inbound =
+            Streaming::<ClientFrame>::new_request(decoder, FramesBody(frames), None, None);
+
+        let clients = crate::client_count::SessionClients::new();
+        let control: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let view_state: ViewStateRegistry = Arc::new(dashmap::DashMap::new());
+        let _stream = crate::relay::attach_relay(
+            inbound,
+            credential_read_only,
+            Some("tok".into()),
+            clients.clone(),
+            control,
+            view_state,
+            backends,
+        )
+        .await
+        .expect("attach_relay opens");
+
+        // Frames are handled in order, so once the resize is visible the input
+        // frame before it has been dealt with too.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let listed = loop {
+            let rows = clients.rows_for("zellij:dev", Some("tok"));
+            if let Some(row) = rows.first()
+                && (row.rows, row.cols) == (30, 100)
+            {
+                break (row.read_only, row.rows, row.cols);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resize frame was never applied: {rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let inputs = inputs.lock().unwrap().clone();
+        drop(keep_open);
+        AttachOutcome { inputs, listed }
+    }
+
+    /// A read-write credential whose first frame says `view_only` is read-only:
+    /// input never reaches the sender, the resize (the viewer's own viewport,
+    /// applied on the read-only tier too) is, and the attach is listed
+    /// read-only.
+    #[tokio::test]
+    async fn view_only_first_frame_makes_a_read_write_relay_drop_input() {
+        let out = attach_then_input_and_resize(false, true).await;
+        assert!(
+            out.inputs.is_empty(),
+            "input reached the sender: {:?}",
+            out.inputs
+        );
+        assert_eq!(out.listed, (true, 30, 100));
+    }
+
+    /// The same sequence without the flag: nothing changes, input is delivered.
+    #[tokio::test]
+    async fn without_view_only_a_read_write_relay_delivers_input() {
+        let out = attach_then_input_and_resize(false, false).await;
+        assert_eq!(out.inputs, vec![b"ls\n".to_vec()]);
+        assert_eq!(out.listed, (false, 30, 100));
+    }
+
+    /// A read-only credential stays read-only when the flag is absent.
+    #[tokio::test]
+    async fn a_read_only_credential_without_view_only_still_drops_input() {
+        let out = attach_then_input_and_resize(true, false).await;
+        assert!(out.inputs.is_empty());
+        assert_eq!(out.listed, (true, 30, 100));
     }
 }

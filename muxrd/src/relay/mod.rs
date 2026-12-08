@@ -532,6 +532,12 @@ pub async fn attach_relay(
 /// a violation is **dropped, never rejected** (see [`resume_target`]).
 const MAX_RESUME_SPACE_ID_LEN: usize = 128;
 
+/// The read-only value an attach is opened with: the credential's, widened to
+/// read-only by `AttachReq.view_only`, never the other way round.
+pub fn effective_read_only(credential_read_only: bool, attach: &AttachReq) -> bool {
+    credential_read_only || attach.view_only
+}
+
 /// The resume hint this attach carries — [`resume_target`] on **both** tiers.
 ///
 /// A resume hint names the space/tab/pane this one connection will render, which
@@ -549,12 +555,6 @@ const MAX_RESUME_SPACE_ID_LEN: usize = 128;
 /// A malformed hint is *dropped*, never rejected — see [`resume_target`]. An empty
 /// [`ResumeTarget`] means the backend reports no `resumed_view`, so nothing
 /// downstream (view-state seeding included) can tell it from a hint-less attach.
-/// The read-only value an attach is opened with: the credential's, widened to
-/// read-only by `AttachReq.view_only`, never the other way round.
-pub fn effective_read_only(credential_read_only: bool, attach: &AttachReq) -> bool {
-    credential_read_only || attach.view_only
-}
-
 fn resume_target_for(attach: &AttachReq, read_only: bool) -> ResumeTarget {
     let target = resume_target(attach);
     // Log only when a hint actually resolved, and never the values themselves
