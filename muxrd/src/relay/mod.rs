@@ -283,7 +283,7 @@ pub async fn attach_relay(
     // inbound task below and decrements on every stream-end path when that task
     // (and the guard with it) drops. Attach-failure paths above returned early
     // and were never counted.
-    let client_guard = clients.attach(&count_key);
+    let client_guard = clients.attach_detailed(&count_key, token.as_deref(), read_only, rows, cols);
 
     // ── 3b. Mint an unguessable, non-enumerable connection_id for this relay. ─
     // S-M4: connection_id is the sole per-connection isolation discriminator on a

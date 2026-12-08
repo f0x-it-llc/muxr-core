@@ -14,7 +14,7 @@ the rules that need more than a line and the ones several RPCs share.
 | `muxr/v1/auth.proto` | `LoginRequest`, `LoginResponse`, `TokenInfo`, `TokenList`, `CreateTokenReq`, `RevokeTokenReq` |
 | `muxr/v1/push.proto` | `RegisterPushTargetReq`, `ListPushTargetsReq`, `PushTargetInfo`, `ListPushTargetsResp`, `RemovePushTargetReq` |
 | `muxr/v1/terminal.proto` | `ClientFrame`, `ServerFrame`, `AttachReq`, `Resize`, `MouseKind`, `MouseInput`, `ControlEvent` |
-| `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq` |
+| `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq`, `SessionClientsReq`, `SessionClientList`, `SessionClient` |
 | `muxr/v1/layout.proto` | `Layout`, `TabMsg`, `PaneMsg` |
 | `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq`, `PaneTextReq`, `PaneText` |
 | `muxr/v1/tab.proto` | `NewTabReq`, `RenameTabReq` |
@@ -71,7 +71,8 @@ a client can disable the controls the server would refuse.
 A **read-only** token may:
 
 - call every read: `ListSessions`, `GetLayout`, `GetSpaces`, `ListAgents`,
-  `WatchAgents`, `GetPaneText` (see [Pane text](#pane-text)), `WatchVitals`,
+  `WatchAgents`, `GetPaneText` (see [Pane text](#pane-text)), `ListSessionClients` (see
+  [Session clients](#session-clients)), `WatchVitals`,
   `GetVitalsHistory`, `WatchProcesses` (command lines empty, see
   [Host vitals](#host-vitals));
 - navigate its own view: `GoToTab`, `FocusPane`, `ScrollPane`,
@@ -116,6 +117,7 @@ ignore values it does not know.
 | `agent-state-since` | At least one served backend reports agents: `AgentMsg.state_since_unix_s` and `AgentMark.state_since_unix_s` are filled (see [Time in state](#agent-state-since)). | Both fields are 0; show no duration. |
 | `split-direction` | Every enabled backend honours `NewPaneReq.direction`: `RIGHT` puts the new pane to the right of the pane it splits, `DOWN` below it. | The field is ignored and the backend places the pane itself. |
 | `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
+| `session-clients` | Always: `ListSessionClients` is served (see [Session clients](#session-clients)). | Do not call `ListSessionClients`. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
 
 `NewPaneReq.direction` (`SplitDirection`) picks where a new tiled pane goes
@@ -350,6 +352,33 @@ unknown session `NOT_FOUND`, and a backend failure a terse `INTERNAL`.
 | tmux | text | `capture-pane -p` on the pane, after checking that the session holds it |
 | rex | text | the terminal's `com.superlogical.terminal.format` output as `text`, read from its end, and its `com.superlogical.terminal.size`, on the connection that joins no session |
 | herdr | `unsupported:` | its API has no request that returns a pane's text |
+
+## Session clients
+
+`ListSessionClients` (`SessionClientsReq` -> `SessionClientList`) lists the
+terminal attaches muxrd holds on one session. It is advertised by the
+`session-clients` capability and is a read, permitted for read-only tokens:
+a row carries nothing secret.
+
+- `SessionClientsReq.session` is a `SessionRef`; only `session` is read. It is
+  resolved as for `GetLayout`: a missing `session` or a malformed session id
+  answers `INVALID_ARGUMENT`. A session that does not exist, or that has no
+  attach through muxrd, answers an empty list, not an error.
+- Every `AttachTerminal` stream is listed, on every backend. Native
+  multiplexer clients (a terminal attached to the session without muxrd) are
+  **not** listed, and `SessionInfo.connected_clients` keeps its meaning (the
+  same count of muxrd attaches).
+- Rows of other sessions never appear. Rows are ordered oldest attach first.
+
+Each `SessionClient` is `cols` and `rows` (the client's current terminal
+size, following its `Resize` frames; the same floored size the backend
+uses), `read_only` (the attach's credential is read-only), `is_caller` (the
+attach was made with the same session token, that is the same login, as this
+call) and `attached_unix_s` (the wall-clock second the attach registered).
+A row disappears when its stream ends, whatever the reason.
+
+Clients are anonymous apart from `is_caller`: rows carry **no token name**,
+because muxrd cannot resolve a login to its token's name.
 
 ## Closing a space
 

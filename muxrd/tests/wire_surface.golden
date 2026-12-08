@@ -250,6 +250,13 @@ field muxr.v1.ScrollReq.direction = 2 optional enum muxr.v1.ScrollDirection
 field muxr.v1.ScrollReq.target = 1 optional message muxr.v1.PaneTarget
 field muxr.v1.ServerFrame.control = 2 optional message muxr.v1.ControlEvent oneof=kind
 field muxr.v1.ServerFrame.render = 1 optional bytes oneof=kind
+field muxr.v1.SessionClient.attached_unix_s = 5 optional uint64
+field muxr.v1.SessionClient.cols = 1 optional uint32
+field muxr.v1.SessionClient.is_caller = 4 optional bool
+field muxr.v1.SessionClient.read_only = 3 optional bool
+field muxr.v1.SessionClient.rows = 2 optional uint32
+field muxr.v1.SessionClientList.clients = 1 repeated message muxr.v1.SessionClient
+field muxr.v1.SessionClientsReq.session = 1 optional message muxr.v1.SessionRef
 field muxr.v1.SessionInfo.age_secs = 2 optional uint64
 field muxr.v1.SessionInfo.agents = 12 optional message muxr.v1.AgentSummary
 field muxr.v1.SessionInfo.backend = 9 optional enum muxr.v1.Backend
@@ -363,6 +370,7 @@ rpc muxr.v1.Muxr/GoToTab (muxr.v1.TabTarget) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/KillSession (muxr.v1.SessionRef) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/ListAgents (muxr.v1.SessionRef) returns (muxr.v1.AgentList)
 rpc muxr.v1.Muxr/ListPushTargets (muxr.v1.ListPushTargetsReq) returns (muxr.v1.ListPushTargetsResp)
+rpc muxr.v1.Muxr/ListSessionClients (muxr.v1.SessionClientsReq) returns (muxr.v1.SessionClientList)
 rpc muxr.v1.Muxr/ListSessions (muxr.v1.Empty) returns (muxr.v1.SessionList)
 rpc muxr.v1.Muxr/ListTokens (muxr.v1.Empty) returns (muxr.v1.TokenList)
 rpc muxr.v1.Muxr/Login (muxr.v1.LoginRequest) returns (muxr.v1.LoginResponse)

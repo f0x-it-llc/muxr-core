@@ -1,5 +1,5 @@
 // Session listing and lifecycle (ListSessions, RenameSession,
-// CreateSession).
+// CreateSession, ListSessionClients).
 syntax = "proto3";
 
 package muxr.v1;
@@ -48,4 +48,28 @@ message CreateSessionReq {
   string layout = 2;
   // Required when more than one backend is available.
   Backend backend = 3;
+}
+
+// See proto/README.md#session-clients.
+message SessionClientsReq {
+  // Only `session` is read; `connection_id` and `space_id` are ignored.
+  SessionRef session = 1;
+}
+
+// The terminal attaches muxrd holds on one session, anonymous apart from is_caller.
+message SessionClientList {
+  repeated SessionClient clients = 1;
+}
+
+// One AttachTerminal stream through muxrd. Carries no token name.
+message SessionClient {
+  // The client's current terminal size in cells; 0 is never sent.
+  uint32 cols = 1;
+  uint32 rows = 2;
+  // The attach's credential is read-only.
+  bool read_only = 3;
+  // The attach was made with the same login as this call.
+  bool is_caller = 4;
+  // Wall-clock second the attach was registered.
+  uint64 attached_unix_s = 5;
 }

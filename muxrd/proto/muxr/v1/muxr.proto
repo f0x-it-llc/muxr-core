@@ -36,6 +36,9 @@ service Muxr {
   rpc ListSessions(Empty) returns (SessionList);
   // The session's tab and pane tree. See proto/README.md#space-scoped-layout-reads.
   rpc GetLayout(SessionRef) returns (Layout);
+  // The AttachTerminal streams muxrd holds on one session (capability session-clients).
+  // Permitted for read-only tokens. See proto/README.md#session-clients.
+  rpc ListSessionClients(SessionClientsReq) returns (SessionClientList);
 
   // Panes.
 

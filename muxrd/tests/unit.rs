@@ -828,3 +828,81 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
         .decode(b64.as_bytes())
         .ok()
 }
+
+// ─── ListSessionClients registry ──────────────────────────────────────────────
+
+mod session_client_rows {
+    use muxrd::client_count::SessionClients;
+
+    const SESSION: &str = "zellij:dev";
+
+    /// Two attaches are both listed with their own sizes, a resize changes only
+    /// its own row, and a dropped guard removes its row.
+    #[test]
+    fn rows_follow_resize_and_teardown() {
+        let clients = SessionClients::new();
+        let a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let b = clients.attach_detailed(SESSION, Some("tok-b"), true, 30, 100);
+
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(rows.len(), 2);
+        let sizes: Vec<_> = rows.iter().map(|r| (r.cols, r.rows)).collect();
+        assert!(sizes.contains(&(80, 24)) && sizes.contains(&(100, 30)));
+
+        a.set_size(50, 132);
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert!(rows.iter().any(|r| (r.cols, r.rows) == (132, 50)));
+        assert!(rows.iter().any(|r| (r.cols, r.rows) == (100, 30)));
+
+        drop(a);
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read_only);
+        drop(b);
+        assert!(clients.rows_for(SESSION, None).is_empty());
+        assert_eq!(clients.count(SESSION), 0);
+    }
+
+    /// is_caller is true exactly for rows made with the calling token, and a
+    /// read-only caller sees every row.
+    #[test]
+    fn is_caller_matches_the_calling_token_only() {
+        let clients = SessionClients::new();
+        let _a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let _b = clients.attach_detailed(SESSION, Some("tok-b"), true, 24, 80);
+
+        let as_a = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(as_a.len(), 2);
+        assert_eq!(as_a.iter().filter(|r| r.is_caller).count(), 1);
+        assert!(
+            as_a.iter()
+                .find(|r| r.is_caller)
+                .is_some_and(|r| !r.read_only)
+        );
+
+        let as_b = clients.rows_for(SESSION, Some("tok-b"));
+        assert_eq!(as_b.len(), 2);
+        assert!(
+            as_b.iter()
+                .find(|r| r.is_caller)
+                .is_some_and(|r| r.read_only)
+        );
+
+        assert!(clients.rows_for(SESSION, None).iter().all(|r| !r.is_caller));
+    }
+
+    /// Another session's rows never appear, an unknown session is empty, and a
+    /// plain `attach` (no record) is counted but not listed.
+    #[test]
+    fn rows_are_per_session() {
+        let clients = SessionClients::new();
+        let _a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let _o = clients.attach_detailed("tmux:other", Some("tok-a"), false, 40, 120);
+        let _p = clients.attach(SESSION);
+
+        assert_eq!(clients.rows_for(SESSION, None).len(), 1);
+        assert_eq!(clients.rows_for("tmux:other", None)[0].cols, 120);
+        assert!(clients.rows_for("zellij:none", None).is_empty());
+        assert_eq!(clients.count(SESSION), 2);
+    }
+}

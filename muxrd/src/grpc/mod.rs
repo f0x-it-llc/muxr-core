@@ -24,9 +24,9 @@ use crate::proto::{
     Empty, Layout, ListPushTargetsReq, ListPushTargetsResp, LoginRequest, LoginResponse,
     NewPaneReq, NewTabReq, PaneTarget, PaneText, PaneTextReq, RegisterPushTargetReq,
     RemovePushTargetReq, RenamePaneReq, RenameSessionReq, RenameSpaceReq, RenameTabReq,
-    ResizePaneReq, ScrollReq, SessionList, SessionRef, SignalProcessRequest, SpaceList,
-    SwitchSpaceReq, TabTarget, ToggleFullscreenReq, VersionInfo, VitalsHistory,
-    VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest, WriteToPaneReq,
+    ResizePaneReq, ScrollReq, SessionClientList, SessionClientsReq, SessionList, SessionRef,
+    SignalProcessRequest, SpaceList, SwitchSpaceReq, TabTarget, ToggleFullscreenReq, VersionInfo,
+    VitalsHistory, VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest, WriteToPaneReq,
 };
 
 mod agent_ops;
@@ -332,6 +332,15 @@ impl Muxr for MuxrService {
         request: Request<Empty>,
     ) -> Result<Response<SessionList>, Status> {
         self.list_sessions_impl(request).await
+    }
+
+    /// The AttachTerminal streams muxrd holds on one session. Read-only
+    /// allowed. See [`session_ops`].
+    async fn list_session_clients(
+        &self,
+        request: Request<SessionClientsReq>,
+    ) -> Result<Response<SessionClientList>, Status> {
+        self.list_session_clients_impl(request).await
     }
 
     // ── GetLayout (C1 + BE-LAYOUT) ─────────────────────────────────────────

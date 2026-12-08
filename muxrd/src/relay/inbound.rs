@@ -74,8 +74,8 @@ pub(crate) async fn inbound_loop(
     attach_grid: (u16, u16),
     token: Option<String>,
     // Decrements the session's attached-client count when this task ends
-    // (any exit path). Held only for its Drop; never read.
-    _client_guard: crate::client_count::ClientGuard,
+    // (any exit path); also told the new size on every Resize frame.
+    client_guard: crate::client_count::ClientGuard,
     // Control commands from the unary GoToTab/FocusPane RPCs, routed through
     // this rendering client (is_cli_client:false). Registry used for teardown
     // deregistration.
@@ -473,6 +473,7 @@ pub(crate) async fn inbound_loop(
                             // Track the new grid for mouse bound checks.
                             grid_rows = rows;
                             grid_cols = cols;
+                            client_guard.set_size(rows, cols);
                         }
                     }
                     Some(client_frame::Kind::Mouse(m)) => {

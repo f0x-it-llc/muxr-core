@@ -6,8 +6,8 @@ use std::sync::Arc;
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::proto::{
-    ActionAck as ProtoAck, ClientFrame, CreateSessionReq, Empty, RenameSessionReq, SessionList,
-    SessionRef,
+    ActionAck as ProtoAck, ClientFrame, CreateSessionReq, Empty, RenameSessionReq, SessionClient,
+    SessionClientList, SessionClientsReq, SessionList, SessionRef,
 };
 
 use crate::multiplexer::{AgentSummary, MuxBackend, make_id, sort_agents, validate_session};
@@ -225,6 +225,43 @@ impl MuxrService {
         Ok(Response::new(SessionList {
             sessions: proto_sessions,
         }))
+    }
+
+    // ── ListSessionClients ──────────────────────────────────────────────────
+
+    /// The `AttachTerminal` streams muxrd holds on one session. Read-only
+    /// allowed. Native multiplexer clients are not listed; rows carry no token
+    /// name. The session id is resolved as `GetLayout` resolves it; an unknown
+    /// session, or one with no muxrd attach, answers an empty list.
+    pub(super) async fn list_session_clients_impl(
+        &self,
+        request: Request<SessionClientsReq>,
+    ) -> Result<Response<SessionClientList>, Status> {
+        let caller = request
+            .extensions()
+            .get::<crate::auth::SessionToken>()
+            .map(|t| t.0.clone());
+        let req = request.into_inner();
+        let session_ref = req
+            .session
+            .ok_or_else(|| Status::invalid_argument("ListSessionClients: session is required"))?;
+        let (kind, _backend, bare) =
+            crate::multiplexer::resolve_session_kind(&self.backends, &session_ref.session)?;
+        // The same backend-qualified key the relay counts the attach under.
+        let key = make_id(kind, &bare);
+        let clients = self
+            .clients
+            .rows_for(&key, caller.as_deref())
+            .into_iter()
+            .map(|r| SessionClient {
+                cols: u32::from(r.cols),
+                rows: u32::from(r.rows),
+                read_only: r.read_only,
+                is_caller: r.is_caller,
+                attached_unix_s: r.attached_unix_s,
+            })
+            .collect();
+        Ok(Response::new(SessionClientList { clients }))
     }
 
     // ── AttachTerminal — bidi relay (B2) ────────────────────────────────────
@@ -1365,5 +1402,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only_agents.encode_to_vec(), vec![0x62, 0x00]);
+    }
+
+    // ── ListSessionClients ───────────────────────────────────────────────────
+
+    fn clients_req(session: &str, token: &str) -> Request<crate::proto::SessionClientsReq> {
+        let mut req = Request::new(crate::proto::SessionClientsReq {
+            session: Some(crate::proto::SessionRef {
+                session: session.to_owned(),
+                ..Default::default()
+            }),
+        });
+        req.extensions_mut()
+            .insert(crate::auth::SessionToken(token.to_owned()));
+        req.extensions_mut()
+            .insert(crate::auth::SessionReadOnly(true));
+        req
+    }
+
+    #[tokio::test]
+    async fn list_session_clients_lists_own_session_rows_for_a_read_only_caller() {
+        use crate::grpc::helpers::create_test_support::{RecordingCreates, service};
+        let backend = Arc::new(RecordingCreates::zellij());
+        let svc = service(BackendKind::Zellij, &backend);
+        let clients = svc.clients();
+        let g1 = clients.attach_detailed("zellij:dev", Some("tok-a"), false, 24, 80);
+        let _g2 = clients.attach_detailed("zellij:dev", Some("tok-b"), true, 40, 120);
+        let _other = clients.attach_detailed("zellij:other", Some("tok-a"), false, 10, 30);
+
+        let list = svc
+            .list_session_clients_impl(clients_req("zellij:dev", "tok-b"))
+            .await
+            .expect("a read-only caller may list")
+            .into_inner();
+        assert_eq!(list.clients.len(), 2);
+        let me: Vec<_> = list.clients.iter().filter(|c| c.is_caller).collect();
+        assert_eq!(me.len(), 1);
+        assert!(me[0].read_only);
+        assert_eq!((me[0].cols, me[0].rows), (120, 40));
+
+        drop(g1);
+        let list = svc
+            .list_session_clients_impl(clients_req("zellij:dev", "tok-b"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.clients.len(), 1);
+
+        let none = svc
+            .list_session_clients_impl(clients_req("zellij:ghost", "tok-b"))
+            .await
+            .expect("an unknown session answers an empty list")
+            .into_inner();
+        assert!(none.clients.is_empty());
     }
 }

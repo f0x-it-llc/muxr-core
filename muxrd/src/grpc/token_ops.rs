@@ -106,6 +106,8 @@ impl MuxrService {
         if self.backends.iter().any(|(_, b)| b.supports_agents()) {
             capabilities.push("agent-state-since".to_owned());
         }
+        // Additive capability flag — ListSessionClients is always served.
+        capabilities.push("session-clients".to_owned());
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -498,7 +500,12 @@ mod tests {
         let service = MuxrService::new().with_notify_relay_url(Some(RELAY.to_owned()));
         assert_eq!(
             version(&service).await.capabilities,
-            ["mouse-input", "split-direction", "pane-text"]
+            [
+                "mouse-input",
+                "split-direction",
+                "pane-text",
+                "session-clients"
+            ]
         );
     }
 
