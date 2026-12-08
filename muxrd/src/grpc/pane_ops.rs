@@ -643,6 +643,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx,
                 read_only: true,
+                view_only: false,
             },
         );
 
@@ -684,6 +685,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -737,6 +739,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -850,6 +853,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx,
                 read_only: false,
+                view_only: false,
             },
         );
         rx
@@ -890,6 +894,33 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
         })
+    }
+
+    /// A read-write caller's toggle addressed to the connection_id of its own
+    /// view-only relay is routed to that relay: view-only restricts the attach's
+    /// stream, not the credential's unary rights.
+    #[tokio::test]
+    async fn toggle_pane_fullscreen_routes_to_a_view_only_relay_of_a_read_write_caller() {
+        let service = service();
+        let (tx, rx) = mpsc::unbounded_channel::<RelayControl>();
+        service.control.insert(
+            "conn-fs".to_owned(),
+            ControlEntry {
+                session: "zellij:test".to_owned(),
+                sender: tx,
+                read_only: false,
+                view_only: true,
+            },
+        );
+        let relay = answer_toggle(rx, Some(Ok(())));
+        let ack = service
+            .toggle_pane_fullscreen_impl(routed_toggle_req(4))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ack.ok, "routed toggle must succeed: {}", ack.error);
+        assert!(ack.info.contains("routed via relay client"), "{}", ack.info);
+        assert_eq!(relay.await.unwrap(), 4);
     }
 
     /// A relay refusal (unknown pane / hidden floating pane) reaches the

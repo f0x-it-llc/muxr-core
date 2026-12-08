@@ -1433,6 +1433,7 @@ mod tests {
                 session: "herdr:herdr".to_owned(),
                 sender: tx,
                 read_only: false,
+                view_only: false,
             },
         );
         service.view_state.insert(
@@ -1489,6 +1490,7 @@ mod tests {
                 session: "herdr:herdr".to_owned(),
                 sender: tx,
                 read_only: false,
+                view_only: false,
             },
         );
         service.view_state.insert(

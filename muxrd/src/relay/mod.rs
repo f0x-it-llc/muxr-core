@@ -211,7 +211,11 @@ pub async fn attach_relay(
     // A view-only attach is opened exactly like a read-only credential's, so every
     // backend reuses its existing read-only branch. Decided before anything below
     // consumes `read_only` (resume target, backend open, client record, routing).
-    let read_only = effective_read_only(read_only, &attach);
+    // `credential_read_only` alone gates commands routed in from unary RPCs; the
+    // widened `read_only` is the stream-side flag (input, mouse, backend open).
+    let credential_read_only = read_only;
+    let view_only = attach.view_only;
+    let read_only = effective_read_only(credential_read_only, &attach);
 
     // Geometry: EVERY attach renders the grid it asked for, read-only included.
     // A viewer's rows/cols are how big its own viewport is, not what the session
@@ -465,7 +469,8 @@ pub async fn attach_relay(
             // id-vs-id); the bare `session_name` is only for backend calls / counts.
             session: id.clone(),
             sender: ctrl_tx.clone(),
-            read_only,
+            read_only: credential_read_only,
+            view_only,
         },
     );
 
@@ -508,6 +513,7 @@ pub async fn attach_relay(
         session_name,
         connection_id,
         read_only,
+        credential_read_only,
         (rows, cols),
         token,
         client_guard,

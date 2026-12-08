@@ -142,10 +142,18 @@ pub(super) fn try_route_control(
             // Read-write caller, connection_id absent/stale/mismatched —
             // session fallback. Only writable relays: a read-only relay's
             // inbound task would silently drop mutating commands (Issue B).
+            // A view-only relay of a read-write credential applies routed
+            // commands too, but only a fully writable one is preferred.
             let maybe_fallback = control
                 .iter()
-                .find(|entry| entry.session == session && !entry.read_only)
-                .map(|entry| entry.sender.clone());
+                .find(|entry| entry.session == session && !entry.read_only && !entry.view_only)
+                .map(|entry| entry.sender.clone())
+                .or_else(|| {
+                    control
+                        .iter()
+                        .find(|entry| entry.session == session && !entry.read_only)
+                        .map(|entry| entry.sender.clone())
+                });
             (
                 maybe_fallback?,
                 "routed via relay client (session fallback, writable)",
@@ -702,6 +710,7 @@ mod tests {
                 session: session.to_owned(),
                 sender: tx,
                 read_only,
+                view_only: false,
             },
         );
         (registry, rx)
@@ -839,6 +848,7 @@ mod tests {
                 session: "shared-session".to_owned(),
                 sender: tx_a,
                 read_only: false,
+                view_only: false,
             },
         );
         reg.insert(
@@ -847,6 +857,7 @@ mod tests {
                 session: "shared-session".to_owned(),
                 sender: tx_b,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -952,6 +963,7 @@ mod tests {
                 session: "herdr:herdr".to_owned(),
                 sender: tx_a,
                 read_only: false,
+                view_only: false,
             },
         );
         reg.insert(
@@ -960,6 +972,7 @@ mod tests {
                 session: "herdr:herdr".to_owned(),
                 sender: tx_b,
                 read_only: false,
+                view_only: false,
             },
         );
         let result = try_route_control(&reg, "herdr:herdr", "", false, RelayControl::SwitchTab(1));
@@ -999,6 +1012,7 @@ mod tests {
                 session: "sess".to_owned(),
                 sender: tx_ro,
                 read_only: true,
+                view_only: false,
             },
         );
         reg.insert(
@@ -1007,6 +1021,7 @@ mod tests {
                 session: "sess".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -1068,6 +1083,7 @@ mod tests {
                 session: "sess2".to_owned(),
                 sender: tx_ro,
                 read_only: true,
+                view_only: false,
             },
         );
         reg.insert(
@@ -1076,6 +1092,7 @@ mod tests {
                 session: "sess2".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -1145,6 +1162,7 @@ mod tests {
                 session: "sess-iso".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -1185,6 +1203,7 @@ mod tests {
                 session: "sess-iso2".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -1457,6 +1476,81 @@ mod tests {
         );
         assert_eq!(wire.kinds, vec!["b".to_owned(), "a".to_owned()]);
     }
+
+    // ─── view-only relays of a read-write credential ─────────────────────────
+
+    /// Register one entry with explicit credential and view-only flags.
+    fn insert_entry(
+        reg: &ControlRegistry,
+        conn: &str,
+        read_only: bool,
+        view_only: bool,
+    ) -> mpsc::UnboundedReceiver<RelayControl> {
+        let (tx, rx) = mpsc::unbounded_channel::<RelayControl>();
+        reg.insert(
+            conn.to_owned(),
+            ControlEntry {
+                session: "sess".to_owned(),
+                sender: tx,
+                read_only,
+                view_only,
+            },
+        );
+        rx
+    }
+
+    /// The session fallback prefers a fully writable relay over a view-only
+    /// one of a read-write credential.
+    #[test]
+    fn fallback_prefers_a_fully_writable_relay_over_a_view_only_one() {
+        let reg: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let mut rx_view = insert_entry(&reg, "conn-view", false, true);
+        let mut rx_full = insert_entry(&reg, "conn-full", false, false);
+
+        let result = try_route_control(&reg, "sess", "", false, RelayControl::SwitchTab(2));
+        assert!(result.is_some());
+        assert!(matches!(rx_full.try_recv(), Ok(RelayControl::SwitchTab(2))));
+        assert!(rx_view.try_recv().is_err(), "the view-only relay was used");
+    }
+
+    /// A view-only relay of a read-write credential is used when it is the only
+    /// candidate: routed commands keep the credential's rights.
+    #[test]
+    fn fallback_uses_a_view_only_read_write_relay_when_it_is_the_only_candidate() {
+        let reg: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let mut rx_view = insert_entry(&reg, "conn-view", false, true);
+        let mut rx_ro = insert_entry(&reg, "conn-ro", true, true);
+
+        let result = try_route_control(&reg, "sess", "", false, RelayControl::SwitchTab(3));
+        assert!(result.is_some());
+        assert!(matches!(rx_view.try_recv(), Ok(RelayControl::SwitchTab(3))));
+        assert!(rx_ro.try_recv().is_err());
+    }
+
+    /// A read-only credential's relay is never used for a mutating command by
+    /// the fallback, view-only or not.
+    #[test]
+    fn fallback_never_uses_a_read_only_credential_relay() {
+        for view_only in [false, true] {
+            let reg: ControlRegistry = Arc::new(dashmap::DashMap::new());
+            let mut rx = insert_entry(&reg, "conn-ro", true, view_only);
+            let result = try_route_control(&reg, "sess", "", false, RelayControl::SwitchTab(4));
+            assert!(result.is_none(), "view_only={view_only}");
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    /// An exact connection_id match routes to a view-only relay of a
+    /// read-write credential.
+    #[test]
+    fn exact_match_routes_to_a_view_only_read_write_relay() {
+        let reg: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let mut rx = insert_entry(&reg, "conn-view", false, true);
+        let result =
+            try_route_control(&reg, "sess", "conn-view", false, RelayControl::SwitchTab(6));
+        assert!(result.is_some());
+        assert!(matches!(rx.try_recv(), Ok(RelayControl::SwitchTab(6))));
+    }
 }
 
 // ─── Test support: relay-routed creates ───────────────────────────────────────
@@ -1667,6 +1761,7 @@ pub(super) mod create_test_support {
                 session: session.to_owned(),
                 sender: tx,
                 read_only,
+                view_only: false,
             },
         );
         rx

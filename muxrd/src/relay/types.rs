@@ -230,15 +230,23 @@ pub struct ControlEntry {
     pub session: String,
     /// The channel used to send [`RelayControl`] commands to the relay's inbound task.
     pub sender: mpsc::UnboundedSender<RelayControl>,
-    /// Whether the relay was opened with a read-only token.
+    /// Whether the relay's CREDENTIAL is read-only (not whether the attach is
+    /// view-only; see [`ControlEntry::view_only`]).
     ///
-    /// The inbound task drops all mutating commands (`SwitchTab`, `FocusPane`,
-    /// `ToggleFullscreen`) for read-only relays at its own guard. This flag is
+    /// The inbound task drops the mutating routed commands (`ToggleFullscreen`
+    /// and the creates) for a read-only credential at its own guard. This flag is
     /// stored here so the session-scoped fallback path in `try_route_control` can
-    /// skip read-only entries when routing a mutating command — preventing a silent
+    /// skip such entries when routing a mutating command, preventing a silent
     /// false-success where the channel send returns `ok:true` but the command is
     /// then dropped by the inbound guard (Issue B).
     pub read_only: bool,
+    /// Whether the attach was opened `view_only` on a read-write credential.
+    ///
+    /// A view-only attach restricts only its own client stream (input, non-wheel
+    /// mouse); commands routed in from unary RPCs keep the credential's rights, so
+    /// this flag never gates a routed command. It only ranks the session-scoped
+    /// fallback: a fully writable relay is preferred over a view-only one.
+    pub view_only: bool,
 }
 
 /// A registry entry pairing a relay's owning session name with its view state.
