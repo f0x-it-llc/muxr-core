@@ -41,6 +41,7 @@
 //! | method | disposition | why |
 //! |---|---|---|
 //! | `write_to_pane` | `pane.send_text` | text only: bytes that are not UTF-8 are `ok:false`; a herdr without the call answers `ok:false` unsupported; works with no attach and never moves focus |
+//! | `pane_text` | `pane.read` | the pane's `visible` text, no attach, no focus change; size is 0 (the answer has none); a herdr without the call is refused `unsupported:` |
 //! | `resize_pane` | `ok:false` | resize is wire-socket only ([`relay`]) |
 //! | `scroll_pane` | `ok:false` | scrollback is wire-socket only ([`relay`]) |
 //! | `focus_pane` | `ok:true` no-op | ephemeral path only; the relay's re-attach is the real focus |
@@ -57,8 +58,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 
 use crate::multiplexer::types::{
-    ActionAck, AgentSnapshot, LayoutSnapshot, PaneRef, ResizeDir, ResizeKind, ResumeTarget,
-    ScrollDir, SpaceSnapshot, UnknownSession,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneRef, PaneTextRead, ResizeDir, ResizeKind,
+    ResumeTarget, ScrollDir, SpaceSnapshot, UnknownSession,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
@@ -596,6 +597,28 @@ impl MuxBackend for HerdrBackend {
         self.control.send_text(pane.id, bytes)
     }
 
+    fn supports_pane_text(&self) -> bool {
+        true
+    }
+
+    fn pane_text(&self, session: &str, pane: PaneRef) -> Result<PaneTextRead> {
+        // The daemon is the one sentinel session, as for `list_agents`.
+        if session != HERDR_SESSION {
+            return Err(
+                anyhow::Error::new(UnknownSession::new(session)).context(format!(
+                    "herdr: no session '{session}' — the daemon is the single \
+                 '{HERDR_SESSION}' session"
+                )),
+            );
+        }
+        if pane.is_plugin {
+            return Ok(PaneTextRead::Refused(
+                "herdr has no text for a plugin pane".to_owned(),
+            ));
+        }
+        self.control.read_pane_text(pane.id)
+    }
+
     fn focus_pane(&self, _session: &str, _pane: PaneRef) -> Result<ActionAck> {
         // Ephemeral path only (no relay attached). herdr has no focus-by-id over
         // JSON; with a live attach the relay re-attaches the wire stream to the
@@ -1104,6 +1127,21 @@ mod tests {
     #[test]
     fn herdr_supports_agents() {
         assert!(backend().supports_agents());
+    }
+
+    #[test]
+    fn pane_text_is_supported_and_refuses_before_any_io() {
+        let b = backend();
+        assert!(b.supports_pane_text());
+        let err = b
+            .pane_text("not-herdr", PaneRef::terminal(1))
+            .expect_err("only the sentinel session has panes");
+        assert!(UnknownSession::in_chain(&err), "got: {err:#}");
+        let plugin = b.pane_text(HERDR_SESSION, PaneRef::plugin(1)).unwrap();
+        assert!(matches!(plugin, PaneTextRead::Refused(_)), "{plugin:?}");
+        // A pane the registry does not know is a refusal, not an error.
+        let unknown = b.pane_text(HERDR_SESSION, PaneRef::terminal(9)).unwrap();
+        assert!(matches!(unknown, PaneTextRead::Refused(_)), "{unknown:?}");
     }
 
     #[test]

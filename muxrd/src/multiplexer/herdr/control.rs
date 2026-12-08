@@ -64,18 +64,18 @@ use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
 use crate::multiplexer::types::{
-    ActionAck, AgentMark, AgentSnapshot, AgentStatus, LayoutSnapshot, PaneSnapshot, TabSnapshot,
-    UnknownSpace, sort_agents,
+    ActionAck, AgentMark, AgentSnapshot, AgentStatus, LayoutSnapshot, PANE_TEXT_UNSUPPORTED,
+    PaneSnapshot, PaneTextRead, PaneTextSnapshot, TabSnapshot, UnknownSpace, sort_agents,
 };
 
 use super::api::{
     AgentInfo, AgentStatus as HerdrAgentStatus, ApiErrorBody, ApiRequest, ApiResponseBody,
     ApiResult, HerdrServerInfo, LayoutDescription, PaneCloseParams, PaneDirection,
-    PaneFocusDirectionParams, PaneInfo, PaneLayoutParams, PaneLayoutSnapshot, PaneRenameParams,
-    PaneSendTextParams, PaneSplitParams, PaneZoomMode, PaneZoomParams, PingParams, SessionSnapshot,
-    SessionSnapshotParams, SplitDirection, TabCloseParams, TabCreateParams, TabFocusParams,
-    TabInfo, TabRenameParams, WorkspaceCloseParams, WorkspaceCreateParams, WorkspaceInfo,
-    WorkspaceListParams, WorkspaceRenameParams,
+    PaneFocusDirectionParams, PaneInfo, PaneLayoutParams, PaneLayoutSnapshot, PaneReadParams,
+    PaneRenameParams, PaneSendTextParams, PaneSplitParams, PaneZoomMode, PaneZoomParams,
+    PingParams, SessionSnapshot, SessionSnapshotParams, SplitDirection, TabCloseParams,
+    TabCreateParams, TabFocusParams, TabInfo, TabRenameParams, WorkspaceCloseParams,
+    WorkspaceCreateParams, WorkspaceInfo, WorkspaceListParams, WorkspaceRenameParams,
 };
 use super::registry::{HerdrPaneRegistry, HerdrTabRegistry};
 
@@ -625,6 +625,58 @@ impl HerdrControl {
                     ));
                 }
                 Ok(ack_err(format!("{}: {}", err.code, err.message)))
+            }
+        }
+    }
+
+    /// `pane.read` with source `visible` — the pane's visible text, read without
+    /// focusing or attaching. `cols`/`rows` are 0: the answer carries no size.
+    ///
+    /// herdr's own `pane_not_found`, any other API error, an unknown pane id and
+    /// a herdr that does not know the method are all refusals; the last carries
+    /// the [`PANE_TEXT_UNSUPPORTED`] prefix. Only transport failures are `Err`.
+    pub fn read_pane_text(&self, pane: u32) -> Result<PaneTextRead> {
+        let Some(pane_id) = self.panes.herdr_pane_id(pane) else {
+            return Ok(PaneTextRead::Refused(format!(
+                "pane {pane} is not a known herdr pane"
+            )));
+        };
+        let params = Self::to_params(
+            "pane.read",
+            PaneReadParams {
+                pane_id,
+                source: "visible",
+            },
+        )?;
+        match self.call_raw("pane.read", params)? {
+            ApiResponseBody::Ok { result } => {
+                match serde_json::from_value::<ApiResult>(result)
+                    .context("decode herdr pane.read result")?
+                {
+                    ApiResult::PaneRead { read } => Ok(PaneTextRead::Text(PaneTextSnapshot {
+                        text: read.text,
+                        cols: 0,
+                        rows: 0,
+                        clipped: read.truncated,
+                    })),
+                    other => Err(unexpected("pane.read", &other)),
+                }
+            }
+            ApiResponseBody::Err { error } => {
+                let err = HerdrApiError {
+                    method: "pane.read".to_string(),
+                    code: error.code,
+                    message: error.message,
+                };
+                if err.is_unknown_method() {
+                    return Ok(PaneTextRead::Refused(format!(
+                        "{PANE_TEXT_UNSUPPORTED} this herdr has no pane.read"
+                    )));
+                }
+                Ok(PaneTextRead::Refused(format!(
+                    "{}: {}",
+                    err.code, err.message
+                )))
             }
         }
     }
@@ -2556,6 +2608,87 @@ mod tests {
             .expect("a refusal is an ack, not an error");
         assert!(!ack.ok);
         assert!(ack.error.as_deref().unwrap().contains("text only"));
+    }
+
+    /// `pane.read` carries herdr's pane id and source `visible`; the answer's
+    /// text and `truncated` flag become the snapshot.
+    #[test]
+    fn read_pane_text_asks_for_the_visible_source_and_maps_the_answer() {
+        let sock = unique_socket_path("readtxt");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","result":{"type":"pane_read","read":{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","source":"visible","format":"text","text":"line\nline\n","revision":0,"truncated":true}}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p2", "term-2");
+
+        let read = control.read_pane_text(pane).expect("a read");
+        assert_eq!(
+            read,
+            PaneTextRead::Text(PaneTextSnapshot {
+                text: "line\nline\n".to_owned(),
+                cols: 0,
+                rows: 0,
+                clipped: true,
+            })
+        );
+        let sent = server.join().expect("fake server thread must not panic");
+        let req: serde_json::Value =
+            serde_json::from_str(sent.trim_end()).expect("sent line must be JSON");
+        assert_eq!(req["method"], "pane.read");
+        assert_eq!(req["params"]["pane_id"], "w1:p2");
+        assert_eq!(req["params"]["source"], "visible");
+        assert!(req["params"].get("lines").is_none());
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_pane_not_found_is_refused() {
+        let sock = unique_socket_path("readnf");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"pane_not_found","message":"pane w9:p9 not found"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w9:p9", "term-9");
+
+        match control.read_pane_text(pane).expect("not a transport error") {
+            PaneTextRead::Refused(why) => {
+                assert!(why.contains("pane_not_found"), "{why}");
+                assert!(!why.starts_with(PANE_TEXT_UNSUPPORTED), "{why}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_unknown_method_is_refused_as_unsupported() {
+        let sock = unique_socket_path("readunk");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"invalid_request","message":"invalid request: unknown variant `pane.read`"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p1", "term-1");
+
+        match control.read_pane_text(pane).expect("not a transport error") {
+            PaneTextRead::Refused(why) => {
+                assert!(why.starts_with(PANE_TEXT_UNSUPPORTED), "{why}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_of_an_unregistered_pane_is_refused() {
+        let sock = unique_socket_path("readnone");
+        let control = control_over(&sock);
+        let read = control.read_pane_text(404).expect("a refusal");
+        assert!(matches!(read, PaneTextRead::Refused(_)), "{read:?}");
     }
 
     #[test]

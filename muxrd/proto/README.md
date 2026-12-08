@@ -353,7 +353,7 @@ unknown session `NOT_FOUND`, and a backend failure a terse `INTERNAL`.
 | zellij | text | the `DumpScreen` action of that pane's viewport, without a file path, over a non-attached CLI connection; the pane's size from the session's layout |
 | tmux | text | `capture-pane -p` on the pane, after checking that the session holds it |
 | rex | text | the terminal's `com.superlogical.terminal.format` output as `text`, read from its end, and its `com.superlogical.terminal.size`, on the connection that joins no session |
-| herdr | `unsupported:` | its API has no request that returns a pane's text |
+| herdr | text | `pane.read` with source `visible` on the JSON control socket, which attaches nothing and moves no focus; `cols` and `rows` are 0 (the answer has no size). A herdr without `pane.read` answers `ok = false` with `unsupported:` |
 
 ## Writing to a pane
 
