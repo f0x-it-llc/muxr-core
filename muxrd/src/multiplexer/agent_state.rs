@@ -293,14 +293,33 @@ impl AgentSince {
             .retain(|(s, pane), seen| s != scope || present.contains(pane) || seen.at > read_token);
     }
 
-    /// Stamp the agent marks of a layout snapshot. Never forgets anything: a
-    /// layout may cover only part of the session.
+    /// Stamp the agent marks of a layout snapshot, read just now. Never
+    /// forgets anything: a layout may cover only part of the session.
     pub fn stamp_layout(&self, scope: &EventScope, layout: &mut LayoutSnapshot) {
+        let token = self.begin_read();
+        self.stamp_layout_read(scope, layout, token);
+    }
+
+    /// [`Self::stamp_layout`] for a layout read that began at `read_token`
+    /// (from [`Self::begin_read`]): a mark observed after that moment keeps
+    /// its stamp even when the read reports another status.
+    pub fn stamp_layout_read(
+        &self,
+        scope: &EventScope,
+        layout: &mut LayoutSnapshot,
+        read_token: u64,
+    ) {
         let mut table = self.lock();
         for pane in layout.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
             if let Some(mark) = pane.agent.as_mut() {
-                mark.state_since_unix_s =
-                    self.observe_in(&mut table, scope, pane.id, &mark.kind, mark.status, None);
+                mark.state_since_unix_s = self.observe_in(
+                    &mut table,
+                    scope,
+                    pane.id,
+                    &mark.kind,
+                    mark.status,
+                    Some(read_token),
+                );
             }
         }
     }
@@ -497,6 +516,42 @@ mod tests {
         since.stamp_layout(&scope(), &mut layout);
         let mark = layout.tabs[0].panes[0].agent.as_ref().unwrap();
         assert_eq!(mark.state_since_unix_s, list[0].state_since_unix_s);
+    }
+
+    #[test]
+    fn a_layout_read_that_started_before_an_observation_keeps_it() {
+        use crate::multiplexer::types::{PaneSnapshot, TabSnapshot};
+        let (now, since) = fake_clock();
+        let t0 = since.begin_read();
+        now.store(1100, Ordering::SeqCst);
+        since.observe(&scope(), 4, "claude", AgentStatus::Blocked);
+        now.store(1200, Ordering::SeqCst);
+        let pane = PaneSnapshot {
+            id: 4,
+            agent: Some(AgentMark {
+                kind: "claude".into(),
+                name: None,
+                status: AgentStatus::Working,
+                state_since_unix_s: 0,
+            }),
+            ..Default::default()
+        };
+        let mut layout = LayoutSnapshot {
+            tabs: vec![TabSnapshot {
+                panes: vec![pane],
+                ..Default::default()
+            }],
+        };
+        since.stamp_layout_read(&scope(), &mut layout, t0);
+        let mark = layout.tabs[0].panes[0].agent.as_ref().unwrap();
+        assert_eq!(mark.state_since_unix_s, 1100);
+        // The entry survived untouched: observing the event status again
+        // returns the original stamp.
+        now.store(1300, Ordering::SeqCst);
+        assert_eq!(
+            since.observe(&scope(), 4, "claude", AgentStatus::Blocked),
+            1100
+        );
     }
 
     #[test]

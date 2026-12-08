@@ -106,6 +106,9 @@ impl MuxrService {
         // single backend-owned parse — and the ephemeral branch delegates to
         // `self.backend.query_layout()`, which parses internally. The gRPC layer is
         // backend-agnostic: it never touches the zellij JSON wire format.
+        // Token before any backend read: an event stored while the query is in
+        // flight is newer than what the query reports and must keep its stamp.
+        let read_token = self.agent_since.begin_read();
         let (mut snapshot, via_relay, relay_conn_id) = {
             // Try per-connection lookup first, then session-scoped fallback.
             let relay_entry: Option<(
@@ -256,7 +259,8 @@ impl MuxrService {
         }
 
         // ── Build proto from LayoutSnapshot + B-FOCUS override ────────────────
-        self.agent_since.stamp_layout(&scope, &mut snapshot);
+        self.agent_since
+            .stamp_layout_read(&scope, &mut snapshot, read_token);
         let layout = build_layout(&snapshot, relay_vs.as_ref());
 
         // FS3: relay_conn_id is the matched relay's connection_id (same 32-char secret);
@@ -350,8 +354,10 @@ impl MuxrService {
 
         // Query first: an unknown id fails here (`not_found`) before we even ask
         // the own-space question below.
+        let read_token = self.agent_since.begin_read();
         let mut snapshot = space_query_layout(backend, bare, space_id).await?;
-        self.agent_since.stamp_layout(scope, &mut snapshot);
+        self.agent_since
+            .stamp_layout_read(scope, &mut snapshot, read_token);
 
         // ── Is the named space the caller's OWN? ─────────────────────────────
         // Same per-connection rule GetSpaces uses (`connection_space`, exact
