@@ -15,7 +15,7 @@ use crate::multiplexer::{AgentSummary, MuxBackend, make_id, sort_agents, validat
 use super::MuxrService;
 use super::helpers::{
     agent_summary_msg, kind_from_proto, proto_backend, reject_if_read_only, run_action,
-    validate_layout_name,
+    session_is_read_only, validate_layout_name,
 };
 
 /// Per-backend ceiling for the concurrent ListSessions fan-out (S-M3).
@@ -230,8 +230,11 @@ impl MuxrService {
     // ── ListSessionClients ──────────────────────────────────────────────────
 
     /// The `AttachTerminal` streams muxrd holds on one session. Read-only
-    /// allowed. Native multiplexer clients are not listed; rows carry no token
-    /// name. The session id is resolved as `GetLayout` resolves it; an unknown
+    /// allowed, but a read-only caller sees only its own rows (a visitor must
+    /// not learn whether a writer is attached, since when, or at what size); a
+    /// read-write caller sees every row. A read-only caller with no token
+    /// identity has no row of its own and gets an empty list. Native
+    /// multiplexer clients are not listed; rows carry no token name. The session id is resolved as `GetLayout` resolves it; an unknown
     /// session, or one with no muxrd attach, answers an empty list.
     pub(super) async fn list_session_clients_impl(
         &self,
@@ -241,6 +244,7 @@ impl MuxrService {
             .extensions()
             .get::<crate::auth::SessionToken>()
             .map(|t| t.0.clone());
+        let read_only = session_is_read_only(&request);
         let req = request.into_inner();
         let session_ref = req
             .session
@@ -253,6 +257,7 @@ impl MuxrService {
             .clients
             .rows_for(&key, caller.as_deref())
             .into_iter()
+            .filter(|r| !read_only || r.is_caller)
             .map(|r| SessionClient {
                 cols: u32::from(r.cols),
                 rows: u32::from(r.rows),
@@ -1407,16 +1412,26 @@ mod tests {
     // ── ListSessionClients ───────────────────────────────────────────────────
 
     fn clients_req(session: &str, token: &str) -> Request<crate::proto::SessionClientsReq> {
+        clients_req_as(session, Some(token), true)
+    }
+
+    fn clients_req_as(
+        session: &str,
+        token: Option<&str>,
+        read_only: bool,
+    ) -> Request<crate::proto::SessionClientsReq> {
         let mut req = Request::new(crate::proto::SessionClientsReq {
             session: Some(crate::proto::SessionRef {
                 session: session.to_owned(),
                 ..Default::default()
             }),
         });
+        if let Some(token) = token {
+            req.extensions_mut()
+                .insert(crate::auth::SessionToken(token.to_owned()));
+        }
         req.extensions_mut()
-            .insert(crate::auth::SessionToken(token.to_owned()));
-        req.extensions_mut()
-            .insert(crate::auth::SessionReadOnly(true));
+            .insert(crate::auth::SessionReadOnly(read_only));
         req
     }
 
@@ -1435,11 +1450,19 @@ mod tests {
             .await
             .expect("a read-only caller may list")
             .into_inner();
-        assert_eq!(list.clients.len(), 2);
-        let me: Vec<_> = list.clients.iter().filter(|c| c.is_caller).collect();
-        assert_eq!(me.len(), 1);
-        assert!(me[0].read_only);
-        assert_eq!((me[0].cols, me[0].rows), (120, 40));
+        assert_eq!(list.clients.len(), 1, "only the caller's own row");
+        assert!(list.clients[0].is_caller);
+        assert!(list.clients[0].read_only);
+        assert_eq!((list.clients[0].cols, list.clients[0].rows), (120, 40));
+
+        // A read-write caller still sees every row.
+        let all = svc
+            .list_session_clients_impl(clients_req_as("zellij:dev", Some("tok-a"), false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(all.clients.len(), 2);
+        assert_eq!(all.clients.iter().filter(|c| c.is_caller).count(), 1);
 
         drop(g1);
         let list = svc
@@ -1448,6 +1471,16 @@ mod tests {
             .unwrap()
             .into_inner();
         assert_eq!(list.clients.len(), 1);
+
+        // A read-only caller with no matching attach, or no token, sees nothing.
+        for token in [Some("tok-z"), None] {
+            let none = svc
+                .list_session_clients_impl(clients_req_as("zellij:dev", token, true))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(none.clients.is_empty(), "{token:?}");
+        }
 
         let none = svc
             .list_session_clients_impl(clients_req("zellij:ghost", "tok-b"))

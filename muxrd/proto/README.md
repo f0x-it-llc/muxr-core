@@ -250,8 +250,9 @@ for equality.
 therefore enumerate the daemon's spaces with `GetSpaces` and read the tab
 and pane **structure** of every one of them through `space_id`, not just the
 space its own connection is viewing; the `NOT_FOUND` answer also tells it
-which ids exist. Pane **content** still needs an attach, and nothing on
-this path mutates or moves focus. `GetLayout` and `GetSpaces` are one
+which ids exist. Pane **content** is available through an attach or
+through `GetPaneText`, under the rule stated in [Pane text](#pane-text),
+and nothing on this path mutates or moves focus. `GetLayout` and `GetSpaces` are one
 disclosure surface and must agree: do not add a read-only rejection to one
 without revisiting the other. `ListAgents` and `WatchAgents` belong to the
 same surface (agent kinds, names, titles and summaries are structure, not
@@ -322,8 +323,14 @@ is_focused`).
 `GetPaneText` (`PaneTextReq` → `PaneText`) reads a bounded plain-text
 snapshot of one pane without attaching to it: no client is created, and no
 focus moves and nothing is resized on any backend. It is advertised by the
-`pane-text` capability and is a read, permitted for read-only tokens: it
-discloses no more than an attach to the session already shows.
+`pane-text` capability and is a read, permitted for read-only tokens. A
+read-only token can read the visible text of every non-plugin pane of a
+session on zellij, herdr and rex, where a read-only attach can already
+navigate to every pane; on tmux a read-only token can read only the panes
+of the active window, because a read-only tmux attach cannot change windows
+(a pane in another window is answered `ok = false`). Read-write tokens can
+read any non-plugin pane. Pane text is session-wide: it is not scoped to the
+caller's herdr space.
 
 - `PaneTextReq.session` is a `SessionRef`. `session` is resolved and
   checked exactly as for `GetLayout`; `connection_id` follows the
@@ -370,8 +377,10 @@ unknown pane is `ok = false` too.
 
 `ListSessionClients` (`SessionClientsReq` -> `SessionClientList`) lists the
 terminal attaches muxrd holds on one session. It is advertised by the
-`session-clients` capability and is a read, permitted for read-only tokens:
-a row carries nothing secret.
+`session-clients` capability and is a read, permitted for read-only tokens.
+A read-only token sees only its own attaches (rows with `is_caller = true`;
+a read-only caller with no attach of its own gets an empty list); a
+read-write token sees all muxrd attaches on the session.
 
 - `SessionClientsReq.session` is a `SessionRef`; only `session` is read. It is
   resolved as for `GetLayout`: a missing `session` or a malformed session id

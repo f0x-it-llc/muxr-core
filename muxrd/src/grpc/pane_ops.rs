@@ -3,9 +3,10 @@
 
 use tonic::{Request, Response, Status};
 
+use crate::cli::BackendKind;
 use crate::multiplexer::{
-    PaneRef, PaneTextRead, ResizeDir, ResizeKind as NeutralResizeKind, ScrollDir, SplitDirection,
-    UnknownSession, bound_pane_text,
+    LayoutSnapshot, PaneRef, PaneTextRead, ResizeDir, ResizeKind as NeutralResizeKind, ScrollDir,
+    SplitDirection, UnknownSession, bound_pane_text,
 };
 use crate::proto::{
     ActionAck as ProtoAck, NewPaneReq, PaneTarget, PaneText, PaneTextReq, RenamePaneReq,
@@ -98,6 +99,20 @@ fn pane_text_status(session: &str, err: &anyhow::Error) -> Status {
     }
 }
 
+/// Whether `pane` sits in a tab other than the layout's active one. A pane the
+/// layout does not list is not "inactive": the backend's own read refuses it.
+fn pane_in_inactive_tab(layout: &LayoutSnapshot, pane: PaneRef) -> bool {
+    layout
+        .tabs
+        .iter()
+        .find(|t| {
+            t.panes
+                .iter()
+                .any(|p| p.id == pane.id && p.is_plugin == pane.is_plugin)
+        })
+        .is_some_and(|t| !t.active)
+}
+
 impl MuxrService {
     // ── Pane text (a read) ────────────────────────────────────────────────────
 
@@ -110,11 +125,13 @@ impl MuxrService {
         &self,
         request: Request<PaneTextReq>,
     ) -> Result<Response<PaneText>, Status> {
+        let read_only = session_is_read_only(&request);
         let req = request.into_inner();
         let session_ref = req
             .session
             .ok_or_else(|| Status::invalid_argument("GetPaneText: session is required"))?;
-        let (backend, session) = self.resolve_session(&session_ref.session)?;
+        let (kind, backend, session) =
+            crate::multiplexer::resolve_session_kind(&self.backends, &session_ref.session)?;
         let pane = PaneRef {
             id: req.pane_id,
             is_plugin: req.is_plugin,
@@ -134,8 +151,24 @@ impl MuxrService {
                 req.max_lines,
             )));
         }
+        // A read-only tmux attach cannot change windows (tmux focus is shared),
+        // so its viewer sees only the active window; the text read is held to
+        // the same window. The other backends let a read-only viewer navigate
+        // to every pane, so the read discloses nothing an attach does not.
+        let active_window_only = read_only && kind == BackendKind::Tmux;
         let bare = session.clone();
-        let read = tokio::task::spawn_blocking(move || backend.pane_text(&bare, pane))
+        let read = tokio::task::spawn_blocking(move || {
+            if active_window_only {
+                let layout = backend.query_layout(&bare)?;
+                if pane_in_inactive_tab(&layout, pane) {
+                    return Ok(PaneTextRead::Refused(format!(
+                        "pane {} is not in the active window; a read-only token can read only the active window",
+                        pane.id
+                    )));
+                }
+            }
+            backend.pane_text(&bare, pane)
+        })
             .await
             .map_err(|e| {
                 log::warn!("GetPaneText: read task failed: {e}");
@@ -1356,6 +1389,7 @@ mod tests {
     #[derive(Debug, Default)]
     struct TextBackend {
         text: String,
+        layout: LayoutSnapshot,
         reads: Mutex<Vec<(String, PaneRef)>>,
     }
 
@@ -1363,6 +1397,26 @@ mod tests {
         fn with_text(text: String) -> Self {
             Self {
                 text,
+                ..Self::default()
+            }
+        }
+
+        /// Two windows: pane 1 in the active one, pane 2 in the other.
+        fn with_two_windows(text: String) -> Self {
+            let tab = |tab_id: u64, active: bool, pane: u32| crate::multiplexer::TabSnapshot {
+                tab_id,
+                active,
+                panes: vec![crate::multiplexer::PaneSnapshot {
+                    id: pane,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            Self {
+                text,
+                layout: LayoutSnapshot {
+                    tabs: vec![tab(0, true, 1), tab(1, false, 2)],
+                },
                 ..Self::default()
             }
         }
@@ -1381,7 +1435,7 @@ mod tests {
             if session == "gone" {
                 return Err(anyhow::Error::new(UnknownSession::new(session)));
             }
-            Ok(if pane.id == 1 {
+            Ok(if pane.id == 1 || pane.id == 2 {
                 PaneTextRead::Text(PaneTextSnapshot {
                     text: self.text.clone(),
                     cols: 120,
@@ -1464,7 +1518,7 @@ mod tests {
             unimplemented!()
         }
         fn query_layout(&self, _: &str) -> anyhow::Result<LayoutSnapshot> {
-            unimplemented!()
+            Ok(self.layout.clone())
         }
         fn query_session_size(&self, _: &str) -> anyhow::Result<(u16, u16)> {
             unimplemented!()
@@ -1535,6 +1589,73 @@ mod tests {
         assert!(text.truncated);
         assert_eq!((text.cols, text.rows), (120, 40));
         assert_eq!(backend.reads(), [("work".to_owned(), PaneRef::terminal(1))]);
+    }
+
+    fn two_window_service(kind: BackendKind) -> (Arc<TextBackend>, MuxrService) {
+        let backend = Arc::new(TextBackend::with_two_windows(numbered(3)));
+        let service = MuxrService::with_backends(crate::multiplexer::BackendSet::single(
+            kind,
+            Arc::clone(&backend) as Arc<dyn MuxBackend>,
+        ));
+        (backend, service)
+    }
+
+    /// A read-only tmux caller is refused a pane outside the active window,
+    /// without the pane being read.
+    #[tokio::test]
+    async fn get_pane_text_refuses_a_read_only_tmux_caller_a_pane_in_another_window() {
+        let (backend, service) = two_window_service(BackendKind::Tmux);
+        let text = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 2, false, 0, true))
+            .await
+            .expect("a refusal is an answer")
+            .into_inner();
+        assert!(!text.ok);
+        assert!(text.error.contains("active window"), "{}", text.error);
+        assert!(text.lines.is_empty());
+        assert!(backend.reads().is_empty());
+    }
+
+    /// A read-only tmux caller reads a pane of the active window.
+    #[tokio::test]
+    async fn get_pane_text_answers_a_read_only_tmux_caller_for_the_active_window() {
+        let (_backend, service) = two_window_service(BackendKind::Tmux);
+        let text = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 1, false, 0, true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(text.ok, "{}", text.error);
+        assert_eq!(text.lines.len(), 3);
+    }
+
+    /// A read-write tmux caller reads a pane of any window.
+    #[tokio::test]
+    async fn get_pane_text_answers_a_read_write_tmux_caller_for_another_window() {
+        let (_backend, service) = two_window_service(BackendKind::Tmux);
+        let text = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 2, false, 0, false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(text.ok, "{}", text.error);
+    }
+
+    /// A read-only caller on another backend is unchanged: any window reads.
+    #[tokio::test]
+    async fn get_pane_text_leaves_a_read_only_non_tmux_caller_unchanged() {
+        for (kind, session) in [
+            (BackendKind::Zellij, "zellij:work"),
+            (BackendKind::Rex, "rex:work"),
+        ] {
+            let (_backend, service) = two_window_service(kind);
+            let text = service
+                .get_pane_text_impl(pane_text_req(session, 2, false, 0, true))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(text.ok, "{session}: {}", text.error);
+        }
     }
 
     /// max_lines is clamped to 200, and a short pane is not truncated.
