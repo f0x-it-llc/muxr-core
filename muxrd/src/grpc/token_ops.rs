@@ -108,6 +108,8 @@ impl MuxrService {
         }
         // Additive capability flag — ListSessionClients is always served.
         capabilities.push("session-clients".to_owned());
+        // Additive capability flag — AttachReq.view_only is honoured. Always on.
+        capabilities.push("attach-view-only".to_owned());
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -508,7 +510,8 @@ mod tests {
                 "mouse-input",
                 "split-direction",
                 "pane-text",
-                "session-clients"
+                "session-clients",
+                "attach-view-only"
             ]
         );
     }
@@ -611,6 +614,13 @@ mod tests {
         monitor.set_enabled(false);
         assert!(!has(&version(&service).await, "host-vitals"));
         assert!(!has(&version(&service).await, "signals-extended"));
+    }
+
+    /// `attach-view-only` is always advertised.
+    #[tokio::test]
+    async fn attach_view_only_capability_is_always_advertised() {
+        let service = MuxrService::new();
+        assert!(has(&version(&service).await, "attach-view-only"));
     }
 
     // ── "agents" capability ──────────────────────────────────────────────────

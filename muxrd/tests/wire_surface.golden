@@ -112,6 +112,7 @@ field muxr.v1.AttachReq.resume_space_id = 4 optional string
 field muxr.v1.AttachReq.resume_tab_id = 5 optional uint64
 field muxr.v1.AttachReq.rows = 2 optional uint32
 field muxr.v1.AttachReq.session = 1 optional string
+field muxr.v1.AttachReq.view_only = 8 optional bool
 field muxr.v1.BackendVersion.backend = 1 optional enum muxr.v1.Backend
 field muxr.v1.BackendVersion.version = 2 optional string
 field muxr.v1.ClientFrame.attach = 1 optional message muxr.v1.AttachReq oneof=kind

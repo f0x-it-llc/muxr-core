@@ -118,6 +118,7 @@ ignore values it does not know.
 | `split-direction` | Every enabled backend honours `NewPaneReq.direction`: `RIGHT` puts the new pane to the right of the pane it splits, `DOWN` below it. | The field is ignored and the backend places the pane itself. |
 | `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
 | `session-clients` | Always: `ListSessionClients` is served (see [Session clients](#session-clients)). | Do not call `ListSessionClients`. |
+| `attach-view-only` | Always: `AttachReq.view_only` is honoured (see [View-only attach](#view-only-attach)). | Do not offer view-only attach: an older daemon ignores field 8 and attaches read-write. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
 | `signals-extended` | Host monitoring is on and `SignalProcess` accepts `PROCESS_SIGNAL_STOP`, `CONT`, `QUIT`, `USR1` and `USR2` as well as `TERM`, `KILL`, `INT` and `HUP`. Always advertised together with `host-vitals`. | Send only `TERM`, `KILL`, `INT` or `HUP`. An older daemon answers the five new values with `INVALID_ARGUMENT`. |
 
@@ -380,6 +381,21 @@ A row disappears when its stream ends, whatever the reason.
 
 Clients are anonymous apart from `is_caller`: rows carry **no token name**,
 because muxrd cannot resolve a login to its token's name.
+
+## View-only attach
+
+`AttachReq.view_only` (field 8, `bool`) asks for a watch-only attach with a
+read-write credential. The attach is opened exactly as a read-only
+credential's attach is on every backend (tmux `-r`; rex without block
+ownership or terminal resize; zellij and herdr render-only: input and
+non-wheel mouse frames dropped), and `ListSessionClients` lists it with
+`read_only = true`. Unary RPCs made with the same credential keep their
+normal rights.
+
+The flag never widens anything: a read-only credential's attach is view-only
+whatever the flag says. A daemon without the `attach-view-only` capability
+ignores field 8 and attaches **read-write**, so a client must offer
+view-only attach only when the capability is present.
 
 ## Closing a space
 

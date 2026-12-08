@@ -906,3 +906,39 @@ mod session_client_rows {
         assert_eq!(clients.count(SESSION), 2);
     }
 }
+
+// ─── View-only attach ─────────────────────────────────────────────────────────
+
+mod view_only_attach {
+    use muxrd::client_count::SessionClients;
+    use muxrd::proto::AttachReq;
+    use muxrd::relay::effective_read_only;
+
+    fn req(view_only: bool) -> AttachReq {
+        AttachReq {
+            session: "zellij:dev".into(),
+            view_only,
+            ..Default::default()
+        }
+    }
+
+    /// The flag only narrows: a read-only credential stays read-only without it.
+    #[test]
+    fn read_only_token_stays_read_only_without_the_flag() {
+        assert!(effective_read_only(true, &req(false)));
+        assert!(effective_read_only(true, &req(true)));
+        assert!(!effective_read_only(false, &req(false)));
+        assert!(effective_read_only(false, &req(true)));
+    }
+
+    /// A view-only attach by a read-write credential is listed read-only.
+    #[test]
+    fn view_only_attach_is_listed_read_only() {
+        let clients = SessionClients::new();
+        let ro = effective_read_only(false, &req(true));
+        let _g = clients.attach_detailed("zellij:dev", Some("tok"), ro, 24, 80);
+        let rows = clients.rows_for("zellij:dev", Some("tok"));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read_only);
+    }
+}

@@ -208,6 +208,11 @@ pub async fn attach_relay(
         None => return Err(Status::invalid_argument("first ClientFrame had no kind")),
     };
 
+    // A view-only attach is opened exactly like a read-only credential's, so every
+    // backend reuses its existing read-only branch. Decided before anything below
+    // consumes `read_only` (resume target, backend open, client record, routing).
+    let read_only = effective_read_only(read_only, &attach);
+
     // Geometry: EVERY attach renders the grid it asked for, read-only included.
     // A viewer's rows/cols are how big its own viewport is, not what the session
     // contains, so they sit inside the read-only boundary.
@@ -544,6 +549,12 @@ const MAX_RESUME_SPACE_ID_LEN: usize = 128;
 /// A malformed hint is *dropped*, never rejected — see [`resume_target`]. An empty
 /// [`ResumeTarget`] means the backend reports no `resumed_view`, so nothing
 /// downstream (view-state seeding included) can tell it from a hint-less attach.
+/// The read-only value an attach is opened with: the credential's, widened to
+/// read-only by `AttachReq.view_only`, never the other way round.
+pub fn effective_read_only(credential_read_only: bool, attach: &AttachReq) -> bool {
+    credential_read_only || attach.view_only
+}
+
 fn resume_target_for(attach: &AttachReq, read_only: bool) -> ResumeTarget {
     let target = resume_target(attach);
     // Log only when a hint actually resolved, and never the values themselves
