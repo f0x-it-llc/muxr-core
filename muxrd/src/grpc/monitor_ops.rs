@@ -386,6 +386,11 @@ fn process_signal(raw: i32) -> Result<monitor::ProcessSignal, Status> {
         Ok(Wire::Kill) => Ok(monitor::ProcessSignal::Kill),
         Ok(Wire::Int) => Ok(monitor::ProcessSignal::Int),
         Ok(Wire::Hup) => Ok(monitor::ProcessSignal::Hup),
+        Ok(Wire::Stop) => Ok(monitor::ProcessSignal::Stop),
+        Ok(Wire::Cont) => Ok(monitor::ProcessSignal::Cont),
+        Ok(Wire::Quit) => Ok(monitor::ProcessSignal::Quit),
+        Ok(Wire::Usr1) => Ok(monitor::ProcessSignal::Usr1),
+        Ok(Wire::Usr2) => Ok(monitor::ProcessSignal::Usr2),
         Ok(Wire::Unspecified) | Err(_) => {
             log::info!("SignalProcess: signal {raw} → invalid_argument");
             Err(Status::invalid_argument("signal: unspecified or unknown"))
@@ -2061,6 +2066,41 @@ mod tests {
         .expect("an ack");
         assert!(!ack.ok);
         assert_eq!(ack.error, "process not found");
+    }
+
+    /// Every wire value maps to its monitor variant; the unknown value (a newer client's
+    /// enum value this daemon does not know) is `invalid_argument`.
+    #[test]
+    fn process_signal_maps_all_nine_wire_values_and_rejects_unknown() {
+        use monitor::ProcessSignal as Model;
+        let mapped = [
+            (WireSignal::Term, Model::Term),
+            (WireSignal::Kill, Model::Kill),
+            (WireSignal::Int, Model::Int),
+            (WireSignal::Hup, Model::Hup),
+            (WireSignal::Stop, Model::Stop),
+            (WireSignal::Cont, Model::Cont),
+            (WireSignal::Quit, Model::Quit),
+            (WireSignal::Usr1, Model::Usr1),
+            (WireSignal::Usr2, Model::Usr2),
+        ];
+        for (wire, model) in mapped {
+            assert_eq!(
+                process_signal(wire as i32).expect("mapped"),
+                model,
+                "{wire:?}"
+            );
+        }
+        assert_eq!(
+            process_signal(WireSignal::Unspecified as i32)
+                .expect_err("rejected")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            process_signal(99).expect_err("rejected").code(),
+            tonic::Code::InvalidArgument
+        );
     }
 
     #[tokio::test]

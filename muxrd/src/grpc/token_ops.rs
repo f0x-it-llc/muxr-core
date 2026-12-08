@@ -112,6 +112,10 @@ impl MuxrService {
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
             capabilities.push("host-vitals".to_owned());
+            // Rides on host-vitals: the STOP..USR2 signal values are served by the
+            // same SignalProcess RPC, so an older daemon's INVALID_ARGUMENT for them
+            // is the reason a client gates on this flag.
+            capabilities.push("signals-extended".to_owned());
         }
 
         let info = VersionInfo {
@@ -589,6 +593,24 @@ mod tests {
 
         monitor.set_enabled(false);
         assert!(!has(&version(&service).await, "host-vitals"));
+    }
+
+    /// `signals-extended` is advertised exactly when `host-vitals` is, and never alone.
+    #[tokio::test]
+    async fn signals_extended_capability_follows_host_vitals() {
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let monitor = crate::monitor::MonitorHandle::new(stop_rx);
+        let service = MuxrService::new().with_monitor(monitor.clone());
+
+        assert!(!has(&version(&service).await, "signals-extended"));
+
+        monitor.set_enabled(true);
+        assert!(has(&version(&service).await, "host-vitals"));
+        assert!(has(&version(&service).await, "signals-extended"));
+
+        monitor.set_enabled(false);
+        assert!(!has(&version(&service).await, "host-vitals"));
+        assert!(!has(&version(&service).await, "signals-extended"));
     }
 
     // ── "agents" capability ──────────────────────────────────────────────────

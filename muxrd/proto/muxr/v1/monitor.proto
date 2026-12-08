@@ -382,6 +382,16 @@ enum ProcessSignal {
   PROCESS_SIGNAL_INT = 3;
   // SIGHUP.
   PROCESS_SIGNAL_HUP = 4;
+  // SIGSTOP. Needs the signals-extended capability.
+  PROCESS_SIGNAL_STOP = 5;
+  // SIGCONT. Needs the signals-extended capability.
+  PROCESS_SIGNAL_CONT = 6;
+  // SIGQUIT. Needs the signals-extended capability.
+  PROCESS_SIGNAL_QUIT = 7;
+  // SIGUSR1. Needs the signals-extended capability.
+  PROCESS_SIGNAL_USR1 = 8;
+  // SIGUSR2. Needs the signals-extended capability.
+  PROCESS_SIGNAL_USR2 = 9;
 }
 
 // The SignalProcess request. The reply is an ActionAck.

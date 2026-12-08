@@ -24,6 +24,16 @@ pub enum ProcessSignal {
     Int,
     /// SIGHUP: hang up (many daemons reload).
     Hup,
+    /// SIGSTOP: stop the process; it cannot catch or ignore this.
+    Stop,
+    /// SIGCONT: resume a stopped process.
+    Cont,
+    /// SIGQUIT: quit, with a core dump where the system allows one.
+    Quit,
+    /// SIGUSR1: a user-defined signal the process may act on.
+    Usr1,
+    /// SIGUSR2: a user-defined signal the process may act on.
+    Usr2,
 }
 
 impl ProcessSignal {
@@ -33,6 +43,11 @@ impl ProcessSignal {
             Self::Kill => libc::SIGKILL,
             Self::Int => libc::SIGINT,
             Self::Hup => libc::SIGHUP,
+            Self::Stop => libc::SIGSTOP,
+            Self::Cont => libc::SIGCONT,
+            Self::Quit => libc::SIGQUIT,
+            Self::Usr1 => libc::SIGUSR1,
+            Self::Usr2 => libc::SIGUSR2,
         }
     }
 }
@@ -186,6 +201,33 @@ mod tests {
         assert!(!status.success());
         use std::os::unix::process::ExitStatusExt;
         assert_eq!(status.signal(), Some(libc::SIGTERM));
+    }
+
+    #[test]
+    fn each_new_variant_maps_to_its_libc_number() {
+        assert_eq!(ProcessSignal::Stop.number(), libc::SIGSTOP);
+        assert_eq!(ProcessSignal::Cont.number(), libc::SIGCONT);
+        assert_eq!(ProcessSignal::Quit.number(), libc::SIGQUIT);
+        assert_eq!(ProcessSignal::Usr1.number(), libc::SIGUSR1);
+        assert_eq!(ProcessSignal::Usr2.number(), libc::SIGUSR2);
+    }
+
+    #[test]
+    fn stop_then_cont_pauses_and_resumes_the_child() {
+        let mut child = sleeper();
+        let pid = child.0.id();
+        let start = start_time_of(pid).expect("the child is visible");
+        assert_eq!(send_signal(pid, start, ProcessSignal::Stop), Ok(()));
+        // A stopped child reports itself through wait(WUNTRACED) without exiting.
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WUNTRACED) };
+        assert_eq!(waited, pid as libc::pid_t);
+        assert!(libc::WIFSTOPPED(status), "the child is stopped");
+        assert_eq!(send_signal(pid, start, ProcessSignal::Cont), Ok(()));
+        let resumed = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WCONTINUED) };
+        assert_eq!(resumed, pid as libc::pid_t);
+        assert!(libc::WIFCONTINUED(status), "the child is continued");
+        assert!(child.0.try_wait().unwrap().is_none(), "still alive");
     }
 
     #[test]

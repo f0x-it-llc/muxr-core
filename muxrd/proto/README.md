@@ -119,6 +119,7 @@ ignore values it does not know.
 | `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
 | `session-clients` | Always: `ListSessionClients` is served (see [Session clients](#session-clients)). | Do not call `ListSessionClients`. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
+| `signals-extended` | Host monitoring is on and `SignalProcess` accepts `PROCESS_SIGNAL_STOP`, `CONT`, `QUIT`, `USR1` and `USR2` as well as `TERM`, `KILL`, `INT` and `HUP`. Always advertised together with `host-vitals`. | Send only `TERM`, `KILL`, `INT` or `HUP`. An older daemon answers the five new values with `INVALID_ARGUMENT`. |
 
 `NewPaneReq.direction` (`SplitDirection`) picks where a new tiled pane goes
 relative to the pane it splits. `UNSPECIFIED` (the default) keeps the
@@ -513,8 +514,13 @@ mostly NaN until the rings fill.
 
 `SignalProcess` answers `PERMISSION_DENIED` for a read-only token,
 `FAILED_PRECONDITION` when monitoring is off, and `INVALID_ARGUMENT` for pid 0
-or an unspecified or unknown signal. A target that is not found, has changed since it was
-listed (start time), is not allowed (pid 1, muxrd itself, a thread id) or
+or an unspecified or unknown signal. The signals are `TERM`, `KILL`, `INT`
+and `HUP`, plus `STOP`, `CONT`, `QUIT`, `USR1` and `USR2` (capability
+`signals-extended`, advertised whenever `host-vitals` is). A client gates the
+five new values on that capability, because an older daemon answers them with
+`INVALID_ARGUMENT`; it must not send one to probe support. A target that is not
+found, has changed since it was listed (start time), is not allowed (pid 1,
+muxrd itself, a thread id) or
 is refused by the operating system comes back as `ActionAck{ok: false}` with
 display-only error text: a client treats any `ok: false` as "not signalled"
 and must not parse the text. `ok: true` means the signal was sent, not that
