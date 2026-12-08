@@ -147,6 +147,20 @@ struct Seen {
     kind: String,
     status: AgentStatus,
     since: u64,
+    /// Write sequence at which this entry was last stored; see [`Table::seq`].
+    at: u64,
+}
+
+#[derive(Debug, Default)]
+struct Table {
+    map: HashMap<(EventScope, u32), Seen>,
+    /// Write counter, bumped under the lock on every stored entry. It orders
+    /// observations against reads without comparing clocks, so two instants
+    /// that collide (macOS `SystemTime` nanoseconds can) never confuse it.
+    /// A read's token is the counter when it started; an entry with
+    /// `at > token` was stored after the read began, `at <= token` before it
+    /// (equal means the write happened first, so the read supersedes it).
+    seq: u64,
 }
 
 /// Wall-clock stamps of when each agent entered its current status.
@@ -157,9 +171,14 @@ struct Seen {
 /// poll is stamped at that observation. The stamp moves only when the status
 /// (or the agent's kind) changes, and an agent that left the inventory and
 /// came back is stamped afresh.
+///
+/// A read that was already in flight when a newer observation was stored may
+/// carry a status older than that observation; it never replaces the entry
+/// (see [`AgentSince::begin_read`]), so the stamp changes only when the status
+/// is seen to change in time order.
 pub struct AgentSince {
     clock: WallClock,
-    seen: Mutex<HashMap<(EventScope, u32), Seen>>,
+    seen: Mutex<Table>,
 }
 
 impl std::fmt::Debug for AgentSince {
@@ -183,35 +202,49 @@ impl AgentSince {
     pub fn with_clock(clock: WallClock) -> Self {
         Self {
             clock,
-            seen: Mutex::new(HashMap::new()),
+            seen: Mutex::new(Table::default()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(EventScope, u32), Seen>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Mark the start of a backend read. Call it BEFORE reading and pass the
+    /// token to [`Self::stamp_agents_read`] with the result: observations stored
+    /// after this call are newer than what the read reports and are kept.
+    pub fn begin_read(&self) -> u64 {
+        self.lock().seq
+    }
+
+    /// `read_token` is `Some` for a backend read that started at that token:
+    /// an entry stored after it wins over the read's possibly older status.
     fn observe_in(
         &self,
-        map: &mut HashMap<(EventScope, u32), Seen>,
+        table: &mut Table,
         scope: &EventScope,
         pane: u32,
         kind: &str,
         status: AgentStatus,
+        read_token: Option<u64>,
     ) -> u64 {
         let key = (scope.clone(), pane);
-        match map.get(&key) {
+        match table.map.get(&key) {
             Some(seen) if seen.status == status && seen.kind == kind => seen.since,
+            Some(seen) if read_token.is_some_and(|token| seen.at > token) => seen.since,
             _ => {
                 let since = (self.clock)();
-                map.insert(
+                table.seq += 1;
+                let at = table.seq;
+                table.map.insert(
                     key,
                     Seen {
                         kind: kind.to_owned(),
                         status,
                         since,
+                        at,
                     },
                 );
                 since
@@ -222,36 +255,59 @@ impl AgentSince {
     /// Record that `pane` in `scope` is an agent of `kind` in `status` and
     /// return its stamp.
     pub fn observe(&self, scope: &EventScope, pane: u32, kind: &str, status: AgentStatus) -> u64 {
-        self.observe_in(&mut self.lock(), scope, pane, kind, status)
+        self.observe_in(&mut self.lock(), scope, pane, kind, status, None)
     }
 
-    /// Stamp a session's whole inventory. Agents of `scope` missing from
-    /// `agents` are forgotten, so one that returns is stamped afresh.
+    /// Stamp a session's whole inventory, read just now. Agents of `scope`
+    /// missing from `agents` are forgotten, so one that returns is stamped
+    /// afresh.
     pub fn stamp_agents(&self, scope: &EventScope, agents: &mut [AgentSnapshot]) {
-        let mut map = self.lock();
+        let token = self.begin_read();
+        self.stamp_agents_read(scope, agents, token);
+    }
+
+    /// [`Self::stamp_agents`] for a read that began at `read_token` (from
+    /// [`Self::begin_read`]). An agent observed after that moment keeps its
+    /// stamp even when the read reports another status, and is not forgotten
+    /// for being absent from a read that may predate it.
+    pub fn stamp_agents_read(
+        &self,
+        scope: &EventScope,
+        agents: &mut [AgentSnapshot],
+        read_token: u64,
+    ) {
+        let mut table = self.lock();
         for agent in agents.iter_mut() {
-            agent.state_since_unix_s =
-                self.observe_in(&mut map, scope, agent.pane, &agent.kind, agent.status);
+            agent.state_since_unix_s = self.observe_in(
+                &mut table,
+                scope,
+                agent.pane,
+                &agent.kind,
+                agent.status,
+                Some(read_token),
+            );
         }
         let present: std::collections::HashSet<u32> = agents.iter().map(|a| a.pane).collect();
-        map.retain(|(s, pane), _| s != scope || present.contains(pane));
+        table
+            .map
+            .retain(|(s, pane), seen| s != scope || present.contains(pane) || seen.at > read_token);
     }
 
     /// Stamp the agent marks of a layout snapshot. Never forgets anything: a
     /// layout may cover only part of the session.
     pub fn stamp_layout(&self, scope: &EventScope, layout: &mut LayoutSnapshot) {
-        let mut map = self.lock();
+        let mut table = self.lock();
         for pane in layout.tabs.iter_mut().flat_map(|t| t.panes.iter_mut()) {
             if let Some(mark) = pane.agent.as_mut() {
                 mark.state_since_unix_s =
-                    self.observe_in(&mut map, scope, pane.id, &mark.kind, mark.status);
+                    self.observe_in(&mut table, scope, pane.id, &mark.kind, mark.status, None);
             }
         }
     }
 
     /// Forget one pane's agent (it closed).
     pub fn forget(&self, scope: &EventScope, pane: u32) {
-        self.lock().remove(&(scope.clone(), pane));
+        self.lock().map.remove(&(scope.clone(), pane));
     }
 }
 
@@ -325,6 +381,53 @@ mod tests {
         let mut changed = vec![snap(1, AgentStatus::Blocked)];
         since.stamp_agents(&scope(), &mut changed);
         assert_eq!(changed[0].state_since_unix_s, 1050);
+    }
+
+    #[test]
+    fn a_read_that_started_before_an_observation_never_replaces_it() {
+        let (now, since) = fake_clock();
+        let mut first = vec![snap(1, AgentStatus::Working)];
+        since.stamp_agents(&scope(), &mut first);
+        // t0: a read starts and will report Working.
+        let t0 = since.begin_read();
+        // t1: the event lands.
+        now.store(1100, Ordering::SeqCst);
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Blocked),
+            1100
+        );
+        // t2: the stale read returns; the entry is untouched.
+        now.store(1200, Ordering::SeqCst);
+        let mut stale = vec![snap(1, AgentStatus::Working)];
+        since.stamp_agents_read(&scope(), &mut stale, t0);
+        assert_eq!(stale[0].state_since_unix_s, 1100);
+        // t3: a read started after the observation still sees Blocked.
+        now.store(1300, Ordering::SeqCst);
+        let t3 = since.begin_read();
+        let mut owed = vec![snap(1, AgentStatus::Blocked)];
+        since.stamp_agents_read(&scope(), &mut owed, t3);
+        assert_eq!(owed[0].state_since_unix_s, 1100);
+        // A read started after the observation restamps a genuinely new status.
+        now.store(1400, Ordering::SeqCst);
+        let t4 = since.begin_read();
+        let mut idle = vec![snap(1, AgentStatus::Idle)];
+        since.stamp_agents_read(&scope(), &mut idle, t4);
+        assert_eq!(idle[0].state_since_unix_s, 1400);
+    }
+
+    #[test]
+    fn a_stale_read_neither_forgets_nor_overwrites_a_newer_agent() {
+        let (now, since) = fake_clock();
+        let t0 = since.begin_read();
+        now.store(1100, Ordering::SeqCst);
+        since.observe(&scope(), 7, "claude", AgentStatus::Blocked);
+        // The read predates pane 7 entirely: it must not forget it.
+        since.stamp_agents_read(&scope(), &mut [], t0);
+        now.store(1200, Ordering::SeqCst);
+        assert_eq!(
+            since.observe(&scope(), 7, "claude", AgentStatus::Blocked),
+            1100
+        );
     }
 
     #[test]

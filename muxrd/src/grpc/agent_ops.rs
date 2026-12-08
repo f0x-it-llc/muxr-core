@@ -192,11 +192,7 @@ impl MuxrService {
         bare: String,
     ) -> AgentLister {
         let since = Arc::clone(&self.agent_since);
-        Arc::new(move || {
-            let mut agents = backend.list_agents(&bare)?;
-            since.stamp_agents(&scope, &mut agents);
-            Ok(agents)
-        })
+        Arc::new(move || stamped_read(&since, &scope, || backend.list_agents(&bare)))
     }
 
     // ── ListAgents ────────────────────────────────────────────────────────────
@@ -270,6 +266,21 @@ impl MuxrService {
 }
 
 // ─── Backend reads ────────────────────────────────────────────────────────────
+
+/// Run one inventory `read` and stamp its result. The read's start is marked
+/// BEFORE it runs, so an observation (a bus event) stored while it is in
+/// flight keeps its stamp instead of being overwritten by the read's possibly
+/// older status.
+fn stamped_read(
+    since: &AgentSince,
+    scope: &EventScope,
+    read: impl FnOnce() -> anyhow::Result<Vec<AgentSnapshot>>,
+) -> anyhow::Result<Vec<AgentSnapshot>> {
+    let token = since.begin_read();
+    let mut agents = read()?;
+    since.stamp_agents_read(scope, &mut agents, token);
+    Ok(agents)
+}
 
 /// Why one `list_agents` round trip produced no inventory. Kept apart from a
 /// client status so each caller decides how loudly to log it: `ListAgents` and
@@ -2302,6 +2313,115 @@ pub(super) mod tests {
             "deferred panes wait for their own read: {out:?}"
         );
         assert_eq!(held, before, "their held rows stand; nothing new is held");
+    }
+
+    /// A read in flight while an event lands must not overwrite the event's
+    /// stamp: the client gets the event's `since`, the owed re-read keeps it,
+    /// and a `ListAgents` in between answers it too.
+    #[tokio::test]
+    async fn a_read_in_flight_while_an_event_lands_keeps_the_events_stamp() {
+        use std::sync::atomic::AtomicU64;
+
+        let inv = Inventory::with(two_agents());
+        let now = Arc::new(AtomicU64::new(1000));
+        let clock = Arc::clone(&now);
+        let since = Arc::new(super::AgentSince::with_clock(Arc::new(move || {
+            clock.load(Ordering::SeqCst)
+        })));
+
+        // The second lister call (the first re-read) stops after reading the
+        // backend and waits to be released; every call reports when it has
+        // stamped.
+        type Gate = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+        let gate: Arc<Mutex<Option<Gate>>> = Arc::new(Mutex::new(None));
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let lister: AgentLister = {
+            let (inv, since, gate) = (Arc::clone(&inv), Arc::clone(&since), Arc::clone(&gate));
+            Arc::new(move || {
+                let out = super::stamped_read(&since, &herdr_scope(), || {
+                    let agents = inv.agents.lock().unwrap().clone();
+                    if let Some((started, release)) = gate.lock().unwrap().take() {
+                        let _ = started.send(());
+                        let _ = release.recv();
+                    }
+                    Ok(agents)
+                });
+                let _ = done_tx.send(());
+                out
+            })
+        };
+        let mut w = watch(&inv, Some("tok"), true, QUIET);
+        w.since = Arc::clone(&since);
+        w.lister = lister;
+        let bus = bus();
+        let mut rx = start_watch(w, Some(bus.subscribe()))
+            .await
+            .expect("the watch starts");
+        let _ = panes_of(&kind(recv(&mut rx).await));
+        done_rx.recv().await.expect("the snapshot read stamped");
+
+        // t0: a re-read starts (a field-less event for pane 7 owes one) and
+        // reads pane 9 as Working.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *gate.lock().unwrap() = Some((started_tx, release_rx));
+        bus.send(status_event(7, AgentStatus::Blocked, None, None))
+            .expect("subscribed");
+        tokio::time::timeout(WAIT, started_rx)
+            .await
+            .expect("the re-read starts")
+            .expect("the gate is held");
+
+        // t1: pane 9 turns Blocked; the client is sent the event's stamp.
+        now.store(1100, Ordering::SeqCst);
+        bus.send(status_event(
+            9,
+            AgentStatus::Blocked,
+            Some("cli-b"),
+            Some(900),
+        ))
+        .expect("subscribed");
+        let fast = changed(recv(&mut rx).await);
+        assert_eq!((fast.pane_id, fast.state_since_unix_s), (9, 1100));
+
+        // t2: the stale read returns. The backend now says Blocked.
+        now.store(1200, Ordering::SeqCst);
+        let mut blocked = two_agents();
+        blocked[1].status = AgentStatus::Blocked;
+        inv.set(blocked);
+        release_tx.send(()).expect("the read is waiting");
+        done_rx.recv().await.expect("the stale read stamped");
+        assert_eq!(
+            since.observe(&herdr_scope(), 9, "cli-b", AgentStatus::Blocked),
+            1100,
+            "the stale read left the event's stamp"
+        );
+        // A ListAgents between the stale read and the owed re-read.
+        let listed = super::stamped_read(&since, &herdr_scope(), || {
+            Ok(inv.agents.lock().unwrap().clone())
+        })
+        .expect("the read succeeds");
+        let listed = listed.iter().find(|a| a.pane == 9).expect("pane 9 listed");
+        assert_eq!(listed.state_since_unix_s, 1100);
+
+        // t3: the owed re-read sees Blocked and keeps the event's stamp, so
+        // the client is not sent a restamped row.
+        now.store(1300, Ordering::SeqCst);
+        done_rx.recv().await.expect("the owed re-read stamped");
+        assert_eq!(
+            since.observe(&herdr_scope(), 9, "cli-b", AgentStatus::Blocked),
+            1100
+        );
+        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(300), rx.next()).await {
+            if let Kind::Changed(msg) = kind(Some(ev))
+                && msg.pane_id == 9
+            {
+                assert_eq!(msg.state_since_unix_s, 1100, "{msg:?}");
+            }
+        }
     }
 
     #[test]
