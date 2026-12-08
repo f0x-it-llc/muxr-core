@@ -242,10 +242,13 @@ pub struct ControlEntry {
     pub read_only: bool,
     /// Whether the attach was opened `view_only` on a read-write credential.
     ///
-    /// A view-only attach restricts only its own client stream (input, non-wheel
-    /// mouse); commands routed in from unary RPCs keep the credential's rights, so
-    /// this flag never gates a routed command. It only ranks the session-scoped
-    /// fallback: a fully writable relay is preferred over a view-only one.
+    /// The routed-command gate uses the credential ([`ControlEntry::read_only`]),
+    /// so a view-only attach of a read-write credential still receives routed
+    /// commands addressed to its exact `connection_id`. Those are carried out by
+    /// the attach's own backend client, which is opened read-only: tmux and rex
+    /// refuse fullscreen (the caller sees a failure), tmux refuses tab and pane
+    /// moves, and rex moves only that relay's own view. The session-scoped
+    /// fallback in `try_route_control` therefore never picks a view-only relay.
     pub view_only: bool,
 }
 

@@ -99,18 +99,30 @@ fn pane_text_status(session: &str, err: &anyhow::Error) -> Status {
     }
 }
 
-/// Whether `pane` sits in a tab other than the layout's active one. A pane the
-/// layout does not list is not "inactive": the backend's own read refuses it.
-fn pane_in_inactive_tab(layout: &LayoutSnapshot, pane: PaneRef) -> bool {
-    layout
-        .tabs
-        .iter()
-        .find(|t| {
-            t.panes
-                .iter()
-                .any(|p| p.id == pane.id && p.is_plugin == pane.is_plugin)
-        })
-        .is_some_and(|t| !t.active)
+/// Why a read-only tmux caller may not read `pane`, or `None` when the attach
+/// shows it. Fails closed: the pane must be listed in a tab with `active ==
+/// true` (the backend re-lists panes afresh, so an unlisted pane may have moved
+/// to a background window since this layout), and when that tab is zoomed only
+/// the zoomed pane is shown, so its siblings are refused too.
+fn read_only_tmux_refusal(layout: &LayoutSnapshot, pane: PaneRef) -> Option<String> {
+    let found = layout.tabs.iter().find_map(|t| {
+        t.panes
+            .iter()
+            .find(|p| p.id == pane.id && p.is_plugin == pane.is_plugin)
+            .map(|p| (t, p))
+    });
+    match found {
+        Some((tab, p)) if tab.active => (tab.fullscreen_active && !p.is_fullscreen).then(|| {
+            format!(
+                "pane {} is hidden by the zoomed pane; a read-only token can read only what the attach shows",
+                pane.id
+            )
+        }),
+        _ => Some(format!(
+            "pane {} is not in the active window; a read-only token can read only the active window",
+            pane.id
+        )),
+    }
 }
 
 impl MuxrService {
@@ -152,29 +164,26 @@ impl MuxrService {
             )));
         }
         // A read-only tmux attach cannot change windows (tmux focus is shared),
-        // so its viewer sees only the active window; the text read is held to
-        // the same window. The other backends let a read-only viewer navigate
+        // so its viewer sees only the active window (or only its zoomed pane);
+        // the text read is held to the same panes. The other backends let a read-only viewer navigate
         // to every pane, so the read discloses nothing an attach does not.
         let active_window_only = read_only && kind == BackendKind::Tmux;
         let bare = session.clone();
         let read = tokio::task::spawn_blocking(move || {
             if active_window_only {
                 let layout = backend.query_layout(&bare)?;
-                if pane_in_inactive_tab(&layout, pane) {
-                    return Ok(PaneTextRead::Refused(format!(
-                        "pane {} is not in the active window; a read-only token can read only the active window",
-                        pane.id
-                    )));
+                if let Some(refusal) = read_only_tmux_refusal(&layout, pane) {
+                    return Ok(PaneTextRead::Refused(refusal));
                 }
             }
             backend.pane_text(&bare, pane)
         })
-            .await
-            .map_err(|e| {
-                log::warn!("GetPaneText: read task failed: {e}");
-                Status::internal("GetPaneText: read task failed")
-            })?
-            .map_err(|e| pane_text_status(&session, &e))?;
+        .await
+        .map_err(|e| {
+            log::warn!("GetPaneText: read task failed: {e}");
+            Status::internal("GetPaneText: read task failed")
+        })?
+        .map_err(|e| pane_text_status(&session, &e))?;
         let msg = pane_text_msg(read, req.max_lines);
         log::info!(
             "GetPaneText: session='{session}' pane={pane:?} ok={} lines={} truncated={} {}",
@@ -956,6 +965,35 @@ mod tests {
         assert_eq!(relay.await.unwrap(), 4);
     }
 
+    /// A toggle addressed to a view-only relay whose backend sender refuses it
+    /// (tmux, rex) answers ok:false with the relay's message, never ok:true.
+    #[tokio::test]
+    async fn toggle_pane_fullscreen_on_a_view_only_relay_whose_sender_refuses_answers_ok_false() {
+        let service = service();
+        let (tx, rx) = mpsc::unbounded_channel::<RelayControl>();
+        service.control.insert(
+            "conn-fs".to_owned(),
+            ControlEntry {
+                session: "zellij:test".to_owned(),
+                sender: tx,
+                read_only: false,
+                view_only: true,
+            },
+        );
+        let relay = answer_toggle(
+            rx,
+            Some(Err("read-only attach: fullscreen refused".to_owned())),
+        );
+        let ack = service
+            .toggle_pane_fullscreen_impl(routed_toggle_req(4))
+            .await
+            .expect("a refusal is an ack, not a Status")
+            .into_inner();
+        assert!(!ack.ok);
+        assert_eq!(ack.error, "read-only attach: fullscreen refused");
+        assert_eq!(relay.await.unwrap(), 4);
+    }
+
     /// A relay refusal (unknown pane / hidden floating pane) reaches the
     /// caller as `ok:false` with the relay's message — not a routed `ok:true`.
     #[tokio::test]
@@ -1575,7 +1613,7 @@ mod tests {
     /// session and the pane.
     #[tokio::test]
     async fn get_pane_text_answers_a_read_only_caller_with_the_last_40_lines() {
-        let backend = Arc::new(TextBackend::with_text(numbered(100)));
+        let backend = Arc::new(TextBackend::with_two_windows(numbered(100)));
         let service = text_service(&backend);
         let text = service
             .get_pane_text_impl(pane_text_req("tmux:work", 1, false, 0, true))
@@ -1627,6 +1665,90 @@ mod tests {
             .into_inner();
         assert!(text.ok, "{}", text.error);
         assert_eq!(text.lines.len(), 3);
+    }
+
+    /// A tmux service whose layout is one active window, `zoomed` or not, with
+    /// pane 1 (the zoomed one when set) and pane 2 beside it.
+    fn zoom_service(zoomed: bool) -> (Arc<TextBackend>, MuxrService) {
+        let pane = |id: u32, is_fullscreen: bool| crate::multiplexer::PaneSnapshot {
+            id,
+            is_fullscreen,
+            ..Default::default()
+        };
+        let backend = Arc::new(TextBackend {
+            text: numbered(3),
+            layout: LayoutSnapshot {
+                tabs: vec![crate::multiplexer::TabSnapshot {
+                    tab_id: 0,
+                    active: true,
+                    fullscreen_active: zoomed,
+                    panes: vec![pane(1, zoomed), pane(2, false)],
+                    ..Default::default()
+                }],
+            },
+            ..TextBackend::default()
+        });
+        let service = MuxrService::with_backends(crate::multiplexer::BackendSet::single(
+            BackendKind::Tmux,
+            Arc::clone(&backend) as Arc<dyn MuxBackend>,
+        ));
+        (backend, service)
+    }
+
+    /// A read-only tmux caller is refused a pane the layout does not list: the
+    /// backend re-lists panes, so it may sit in a background window by now.
+    #[tokio::test]
+    async fn get_pane_text_refuses_a_read_only_tmux_caller_an_unlisted_pane() {
+        let (backend, service) = two_window_service(BackendKind::Tmux);
+        let text = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 9, false, 0, true))
+            .await
+            .expect("a refusal is an answer")
+            .into_inner();
+        assert!(!text.ok);
+        assert!(text.error.contains("active window"), "{}", text.error);
+        assert!(backend.reads().is_empty());
+    }
+
+    /// With the active window zoomed a read-only tmux caller reads only the
+    /// zoomed pane; its sibling is refused unread.
+    #[tokio::test]
+    async fn get_pane_text_limits_a_read_only_tmux_caller_to_the_zoomed_pane() {
+        let (backend, service) = zoom_service(true);
+        let zoomed = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 1, false, 0, true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(zoomed.ok, "{}", zoomed.error);
+        let sibling = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 2, false, 0, true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!sibling.ok);
+        assert!(sibling.error.contains("zoomed"), "{}", sibling.error);
+        assert_eq!(backend.reads().len(), 1, "the sibling was read");
+    }
+
+    /// A read-write caller reads the sibling of a zoomed pane; an unzoomed
+    /// window shows a read-only caller every pane.
+    #[tokio::test]
+    async fn get_pane_text_zoom_does_not_affect_other_callers() {
+        let (_backend, service) = zoom_service(true);
+        let rw = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 2, false, 0, false))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(rw.ok, "{}", rw.error);
+        let (_backend, service) = zoom_service(false);
+        let ro = service
+            .get_pane_text_impl(pane_text_req("tmux:work", 2, false, 0, true))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(ro.ok, "{}", ro.error);
     }
 
     /// A read-write tmux caller reads a pane of any window.

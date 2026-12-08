@@ -140,20 +140,16 @@ pub(super) fn try_route_control(
         }
         None => {
             // Read-write caller, connection_id absent/stale/mismatched —
-            // session fallback. Only writable relays: a read-only relay's
-            // inbound task would silently drop mutating commands (Issue B).
-            // A view-only relay of a read-write credential applies routed
-            // commands too, but only a fully writable one is preferred.
+            // session fallback. Only fully writable relays: a read-only
+            // credential's inbound task drops mutating commands (Issue B), and
+            // a view-only attach's backend client is read-only (tmux and rex
+            // refuse or localise routed controls), so picking one would
+            // answer ok:true for a command that changes nothing. With no
+            // candidate this returns None and the direct backend path runs.
             let maybe_fallback = control
                 .iter()
                 .find(|entry| entry.session == session && !entry.read_only && !entry.view_only)
-                .map(|entry| entry.sender.clone())
-                .or_else(|| {
-                    control
-                        .iter()
-                        .find(|entry| entry.session == session && !entry.read_only)
-                        .map(|entry| entry.sender.clone())
-                });
+                .map(|entry| entry.sender.clone());
             (
                 maybe_fallback?,
                 "routed via relay client (session fallback, writable)",
@@ -1513,17 +1509,17 @@ mod tests {
         assert!(rx_view.try_recv().is_err(), "the view-only relay was used");
     }
 
-    /// A view-only relay of a read-write credential is used when it is the only
-    /// candidate: routed commands keep the credential's rights.
+    /// A view-only relay of a read-write credential is never a fallback
+    /// candidate, even when it is the only one: its backend client is read-only.
     #[test]
-    fn fallback_uses_a_view_only_read_write_relay_when_it_is_the_only_candidate() {
+    fn fallback_never_uses_a_view_only_relay_even_as_the_only_candidate() {
         let reg: ControlRegistry = Arc::new(dashmap::DashMap::new());
         let mut rx_view = insert_entry(&reg, "conn-view", false, true);
         let mut rx_ro = insert_entry(&reg, "conn-ro", true, true);
 
         let result = try_route_control(&reg, "sess", "", false, RelayControl::SwitchTab(3));
-        assert!(result.is_some());
-        assert!(matches!(rx_view.try_recv(), Ok(RelayControl::SwitchTab(3))));
+        assert!(result.is_none());
+        assert!(rx_view.try_recv().is_err());
         assert!(rx_ro.try_recv().is_err());
     }
 

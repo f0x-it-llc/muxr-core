@@ -327,8 +327,9 @@ focus moves and nothing is resized on any backend. It is advertised by the
 read-only token can read the visible text of every non-plugin pane of a
 session on zellij, herdr and rex, where a read-only attach can already
 navigate to every pane; on tmux a read-only token can read only the panes
-of the active window, because a read-only tmux attach cannot change windows
-(a pane in another window is answered `ok = false`). Read-write tokens can
+the read-only attach shows: the active window, or only its zoomed pane,
+because a read-only tmux attach cannot change windows or unzoom (any other
+pane, or one the layout does not list, is answered `ok = false`). Read-write tokens can
 read any non-plugin pane. Pane text is session-wide: it is not scoped to the
 caller's herdr space.
 
@@ -379,8 +380,11 @@ unknown pane is `ok = false` too.
 terminal attaches muxrd holds on one session. It is advertised by the
 `session-clients` capability and is a read, permitted for read-only tokens.
 A read-only token sees only its own attaches (rows with `is_caller = true`;
-a read-only caller with no attach of its own gets an empty list); a
-read-write token sees all muxrd attaches on the session.
+a read-only caller with no attach of its own gets an empty list). "Own"
+means attaches made with the same token, so holders of one shared read-only
+token see each other's attaches, and `is_caller` does not mean "this
+connection". A read-write token sees all muxrd attaches on the
+session.
 
 - `SessionClientsReq.session` is a `SessionRef`; only `session` is read. It is
   resolved as for `GetLayout`: a missing `session` or a malformed session id
@@ -409,8 +413,15 @@ read-write credential. The attach is opened exactly as a read-only
 credential's attach is on every backend (tmux `-r`; rex without block
 ownership or terminal resize; zellij and herdr render-only: input and
 non-wheel mouse frames dropped), and `ListSessionClients` lists it with
-`read_only = true`. Unary RPCs made with the same credential keep their
-normal rights.
+`read_only = true`.
+
+Unary RPCs made with the same credential keep the credential's rights. A
+unary RPC that names the view-only attach's own `connection_id` is carried
+out by that attach's read-only backend client: creates apply, and so does
+the fullscreen toggle on zellij and herdr; tmux and rex refuse the
+fullscreen toggle with `ok:false`; tab and pane moves behave as on a
+read-only attach (tmux refuses them, rex moves only that view). A request
+without a matching `connection_id` is never routed to a view-only attach.
 
 The flag never widens anything: a read-only credential's attach is view-only
 whatever the flag says. A daemon without the `attach-view-only` capability

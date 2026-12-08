@@ -38,9 +38,13 @@ const READER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(2
 ///   Two flags, two meanings. `read_only` (the credential's, widened by a
 ///   view-only attach) gates this attach's own client stream: `Input` and
 ///   non-wheel `Mouse` frames. `credential_read_only` alone gates the routed
-///   controls: a view-only attach on a read-write credential still applies
-///   routed ToggleFullscreen and creates, as the unary RPCs' rights come from the
-///   credential.
+///   controls: the gate uses the credential, so a view-only attach on a
+///   read-write credential still carries out a routed ToggleFullscreen or
+///   create. It does so with its OWN backend client, which is opened read-only:
+///   creates apply where the backend supports them, fullscreen applies on
+///   zellij and herdr, and tmux and rex refuse it (the caller gets that failure,
+///   never a success). The session-scoped fallback in `try_route_control`
+///   skips view-only relays, so only an exact `connection_id` reaches one.
 ///
 ///   *Applied for read-only:* the focus, tab-switch and space-switch controls
 ///   routed in from the unary RPCs ([`read_only_denies`] is the whole list, in one
@@ -1494,6 +1498,9 @@ mod tests {
         /// What `relay_teardown_flag` hands the inbound loop (`None`: the trait
         /// default).
         teardown: Option<Arc<AtomicBool>>,
+        /// When set, `toggle_fullscreen` and `go_to_tab` fail the way the real
+        /// read-only tmux and rex senders do (nothing recorded as applied).
+        refuse_controls: bool,
     }
 
     impl FakeSender {
@@ -1513,6 +1520,7 @@ mod tests {
                 created: None,
                 creates: Arc::new(Mutex::new(Vec::new())),
                 teardown: None,
+                refuse_controls: false,
             }
         }
 
@@ -1541,6 +1549,9 @@ mod tests {
             if self.panic_on_tab {
                 panic!("test: go_to_tab panicked");
             }
+            if self.refuse_controls {
+                anyhow::bail!("read-only attach: tab switch refused");
+            }
             self.tab_switches.lock().unwrap().push(tab_id);
             Ok(())
         }
@@ -1548,6 +1559,9 @@ mod tests {
             Ok(())
         }
         fn toggle_fullscreen(&mut self, p: PaneRef, h: FullscreenHint) -> anyhow::Result<()> {
+            if self.refuse_controls {
+                anyhow::bail!("read-only attach: fullscreen refused");
+            }
             self.toggles.lock().unwrap().push((p, h));
             Ok(())
         }
@@ -1605,6 +1619,7 @@ mod tests {
                 created: self.created.clone(),
                 creates: self.creates.clone(),
                 teardown: self.teardown.clone(),
+                refuse_controls: self.refuse_controls,
             })
         }
         fn relay_teardown_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -3827,6 +3842,9 @@ mod tests {
     struct RoutedOutcome {
         /// `Ok(())` when the toggle was applied; `Err` when the relay dropped it.
         toggle_applied: bool,
+        /// The failure the caller saw for the toggle (`Some` only when the
+        /// relay answered `Err`).
+        toggle_refusal: Option<String>,
         /// Whether a routed `NewPane` / `NewTab` got an answer (not dropped).
         new_pane_applied: bool,
         new_tab_applied: bool,
@@ -3843,9 +3861,20 @@ mod tests {
     /// control sender the relay registered for its connection (what the unary
     /// RPCs do).
     async fn attach_then_route(credential_read_only: bool, view_only: bool) -> RoutedOutcome {
+        attach_then_route_with(credential_read_only, view_only, false).await
+    }
+
+    /// [`attach_then_route`] with a sender that refuses fullscreen and tab
+    /// switches (`refuse_controls`) the way the real read-only senders do.
+    async fn attach_then_route_with(
+        credential_read_only: bool,
+        view_only: bool,
+        refuse_controls: bool,
+    ) -> RoutedOutcome {
         use crate::proto::AttachReq;
 
         let sender = FakeSender {
+            refuse_controls,
             created: Some(CreatedView {
                 space_id: "ws".into(),
                 tab_id: 1,
@@ -3931,13 +3960,19 @@ mod tests {
             .unwrap();
 
         let wait = Duration::from_secs(5);
-        let toggle_applied = matches!(tokio::time::timeout(wait, toggle_rx).await, Ok(Ok(Ok(()))));
+        let toggle_reply = tokio::time::timeout(wait, toggle_rx).await;
+        let toggle_applied = matches!(toggle_reply, Ok(Ok(Ok(()))));
+        let toggle_refusal = match toggle_reply {
+            Ok(Ok(Err(e))) => Some(e),
+            _ => None,
+        };
         let new_pane_applied = matches!(tokio::time::timeout(wait, pane_rx).await, Ok(Ok(Ok(_))));
         let new_tab_applied = matches!(tokio::time::timeout(wait, tab_rx).await, Ok(Ok(Ok(_))));
         // The stream's input frame is handled by the same loop; give it time.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let outcome = RoutedOutcome {
             toggle_applied,
+            toggle_refusal,
             new_pane_applied,
             new_tab_applied,
             toggles: toggles.lock().unwrap().len(),
@@ -3959,6 +3994,18 @@ mod tests {
         assert_eq!(out.toggles, 1);
         assert_eq!(out.creates, 2);
         assert!(out.inputs.is_empty(), "input reached the sender");
+    }
+
+    /// A view-only attach whose backend sender refuses fullscreen (tmux, rex)
+    /// answers the routed toggle with a failure, never a success, and nothing
+    /// is recorded as applied.
+    #[tokio::test]
+    async fn view_only_attach_with_a_refusing_sender_fails_the_routed_toggle() {
+        let out = attach_then_route_with(false, true, true).await;
+        assert!(!out.toggle_applied, "a refused toggle was reported applied");
+        let refusal = out.toggle_refusal.expect("the caller must see a failure");
+        assert!(refusal.contains("could not be sent"), "{refusal}");
+        assert_eq!(out.toggles, 0, "a refused toggle was recorded as applied");
     }
 
     /// Without the flag a read-write attach applies routed controls and input.
