@@ -26,6 +26,7 @@
 //! | `smoke_observer_repoints_across_tabs_and_panes` | `go_to_tab` / `focus_pane` on a read-only attach — the re-point works in observe mode |
 //! | `smoke_observer_resize_never_resizes_the_pane` | an observer's `Resize` is accepted and leaves the pane at the owner's size |
 //! | `smoke_observer_wheel_scroll_does_not_reach_the_pane` | herdr drops an observer's wheel — read-only scroll is a no-op on this backend |
+//! | `smoke_write_to_pane_reaches_a_non_focused_pane` | `write_to_pane` (`pane.send_text`) lands raw text in a NON-focused pane and leaves the focused pane unchanged (text only: non-UTF-8 is refused) |
 //! | `smoke_list_agents_reports_a_reported_agent_pane` | `list_agents` + the `AgentMark` on `query_layout_for_space` agree on a pane herdr was told hosts an agent (herdr 0.9.0 and 0.9.5) |
 //! | `smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus` | `MuxSender::new_pane` on a relay attached in a NON-focused space: the pane lands there, the stream follows, the daemon's focus stays |
 //! | `smoke_relay_new_tab_lands_in_the_relays_space_and_keeps_daemon_focus` | `MuxSender::new_tab`, same shape |
@@ -1245,6 +1246,82 @@ fn find_pane_id(v: &serde_json::Value) -> Option<String> {
         serde_json::Value::Array(a) => a.iter().find_map(find_pane_id),
         _ => None,
     }
+}
+
+/// `write_to_pane` reaches a pane that is NOT focused, through herdr's JSON
+/// `pane.send_text`: no attach, and the focused pane is the same one afterwards.
+/// A pane is split off the focused one for the target and closed again (also on
+/// panic). Bytes that are not UTF-8 are refused without being sent.
+#[test]
+#[ignore = "requires a live herdr 0.9.5 with at least one pane (set HERDR_SOCKET_PATH, HERDR_BIN); creates + closes a pane"]
+fn smoke_write_to_pane_reaches_a_non_focused_pane() {
+    use muxrd::multiplexer::PaneRef;
+
+    let b = backend();
+    let layout_panes = |b: &HerdrBackend| {
+        b.query_layout_for_space(HERDR_SESSION, None)
+            .expect("query_layout_for_space() failed")
+            .tabs
+            .into_iter()
+            .flat_map(|t| t.panes)
+            .collect::<Vec<_>>()
+    };
+    let before = layout_panes(&b);
+
+    let (focused_before, _) = focused_pane();
+    let raw = herdr_cli(&["pane", "split", &focused_before, "--direction", "down"]);
+    let parsed: serde_json::Value = serde_json::from_str(&raw)
+        .unwrap_or_else(|e| panic!("herdr pane split is not JSON: {e}\n{raw}"));
+    let target = find_pane_id(&parsed)
+        .unwrap_or_else(|| panic!("no pane_id in the pane split reply:\n{raw}"));
+    let _cleanup = AgentPaneGuard(target.clone());
+    let (focused_now, _) = focused_pane();
+    assert_ne!(
+        focused_now, target,
+        "the split must leave the new pane unfocused for this test to mean anything"
+    );
+
+    let created = layout_panes(&b)
+        .into_iter()
+        .find(|p| !p.is_plugin && !before.iter().any(|old| old.id == p.id))
+        .expect("the split must add a pane");
+
+    let word = marker("send");
+    let ack = b
+        .write_to_pane(
+            HERDR_SESSION,
+            PaneRef::terminal(created.id),
+            format!("echo {word}\r").into_bytes(),
+        )
+        .expect("write_to_pane() failed");
+    assert!(ack.ok, "write_to_pane refused: {ack:?}");
+
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if pane_text(&target).contains(&word) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{word} never appeared in pane {target}:\n{}",
+            pane_text(&target)
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        focused_pane().0,
+        focused_now,
+        "writing to a pane must not move herdr's focus"
+    );
+
+    let bad = b
+        .write_to_pane(
+            HERDR_SESSION,
+            PaneRef::terminal(created.id),
+            vec![0x66, 0xff],
+        )
+        .expect("write_to_pane() failed on invalid UTF-8");
+    assert!(!bad.ok, "non-UTF-8 bytes must be refused: {bad:?}");
 }
 
 /// Closes the pane the agent test created even when an assertion panics, so a

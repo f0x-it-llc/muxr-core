@@ -355,6 +355,17 @@ unknown session `NOT_FOUND`, and a backend failure a terse `INTERNAL`.
 | rex | text | the terminal's `com.superlogical.terminal.format` output as `text`, read from its end, and its `com.superlogical.terminal.size`, on the connection that joins no session |
 | herdr | `unsupported:` | its API has no request that returns a pane's text |
 
+## Writing to a pane
+
+`WriteToPane` (`WriteToPaneReq` -> `ActionAck`) sends bytes to a pane's
+terminal. It needs no attach on zellij, tmux, rex or herdr. On herdr it is
+herdr's `pane.send_text`: the bytes reach the pane raw (ESC, CR and Ctrl-C
+included) and herdr's focus does not move. herdr takes **text only**: bytes
+that are not valid UTF-8 answer `ok = false` (`error` says herdr accepts text
+only) and nothing is sent. A herdr without `pane.send_text` answers
+`ok = false` with an `unsupported` error, as does a plugin pane ref; an
+unknown pane is `ok = false` too.
+
 ## Session clients
 
 `ListSessionClients` (`SessionClientsReq` -> `SessionClientList`) lists the

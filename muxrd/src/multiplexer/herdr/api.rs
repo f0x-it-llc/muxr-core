@@ -364,6 +364,14 @@ pub struct PaneCloseParams {
     pub pane_id: String,
 }
 
+/// `pane.send_text` — `text` reaches the pane's terminal raw (ESC, CR and
+/// Ctrl-C included), without focusing the pane.
+#[derive(Debug, Serialize)]
+pub struct PaneSendTextParams {
+    pub pane_id: String,
+    pub text: String,
+}
+
 /// `pane.rename`
 #[derive(Debug, Serialize)]
 pub struct PaneRenameParams {

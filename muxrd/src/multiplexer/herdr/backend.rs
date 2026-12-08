@@ -40,7 +40,7 @@
 //!
 //! | method | disposition | why |
 //! |---|---|---|
-//! | `write_to_pane` | `ok:false` | input is wire-socket only ([`relay`]), no JSON equivalent |
+//! | `write_to_pane` | `pane.send_text` | text only: bytes that are not UTF-8 are `ok:false`; a herdr without the call answers `ok:false` unsupported; works with no attach and never moves focus |
 //! | `resize_pane` | `ok:false` | resize is wire-socket only ([`relay`]) |
 //! | `scroll_pane` | `ok:false` | scrollback is wire-socket only ([`relay`]) |
 //! | `focus_pane` | `ok:true` no-op | ephemeral path only; the relay's re-attach is the real focus |
@@ -586,10 +586,14 @@ impl MuxBackend for HerdrBackend {
 
     // ── Ephemeral control actions ───────────────────────────────────────────
 
-    fn write_to_pane(&self, _session: &str, _pane: PaneRef, _bytes: Vec<u8>) -> Result<ActionAck> {
-        // Input is wire-socket only on herdr (the relay's persistent connection);
-        // there is no JSON-API equivalent. Honest failure so the client surfaces it.
-        Ok(unsupported_ack("write_to_pane"))
+    fn write_to_pane(&self, _session: &str, pane: PaneRef, bytes: Vec<u8>) -> Result<ActionAck> {
+        // herdr's `pane.send_text` delivers raw text to a pane without an attach
+        // and without moving focus. It takes a JSON string, so non-UTF-8 bytes are
+        // refused by the control client. herdr has no pane for a plugin ref.
+        if pane.is_plugin {
+            return Ok(unsupported_ack("write_to_pane"));
+        }
+        self.control.send_text(pane.id, bytes)
     }
 
     fn focus_pane(&self, _session: &str, _pane: PaneRef) -> Result<ActionAck> {
@@ -854,12 +858,18 @@ mod tests {
     // ── capability-gap dispositions (no live herdr required) ──────────────────
 
     #[test]
-    fn write_resize_scroll_are_honest_failures() {
+    fn resize_scroll_are_honest_failures_and_write_refuses_what_herdr_has_no_pane_for() {
         let b = backend();
         let p = PaneRef::terminal(1);
-        let w = b.write_to_pane("s", p, b"x".to_vec()).unwrap();
+        // A plugin ref is refused outright; an unregistered terminal pane is a
+        // failed ack (the live path is covered by the control-client tests).
+        let w = b
+            .write_to_pane("s", PaneRef::plugin(1), b"x".to_vec())
+            .unwrap();
         assert!(!w.ok);
         assert!(w.error.as_deref().unwrap().contains("write_to_pane"));
+        let w = b.write_to_pane("s", p, b"x".to_vec()).unwrap();
+        assert!(!w.ok);
 
         let r = b
             .resize_pane("s", p, ResizeKind::Increase, Some(ResizeDir::Left))
