@@ -2424,6 +2424,43 @@ pub(super) mod tests {
         }
     }
 
+    /// A `ListAgents` read in flight while an event lands answers the status
+    /// it read. That row must not carry the event's newer stamp: it gets the
+    /// unknown stamp, and the stored entry keeps the event's stamp for the next
+    /// read.
+    #[test]
+    fn a_list_in_flight_that_reads_the_old_status_gets_no_event_stamp() {
+        use std::sync::atomic::AtomicU64;
+
+        let now = Arc::new(AtomicU64::new(900));
+        let clock = Arc::clone(&now);
+        let since = super::AgentSince::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        // Pane 9 is Working, stamped 900.
+        let mut seeded = two_agents();
+        since.stamp_agents(&herdr_scope(), &mut seeded);
+        assert_eq!(seeded[1].state_since_unix_s, 900);
+
+        let listed = super::stamped_read(&since, &herdr_scope(), || {
+            // While the read is in flight pane 9 turns Blocked at 1100, but
+            // the read itself still reports Working.
+            now.store(1100, Ordering::SeqCst);
+            since.observe(&herdr_scope(), 9, "cli-b", AgentStatus::Blocked);
+            Ok(two_agents())
+        })
+        .expect("the read succeeds");
+        let row = listed.iter().find(|a| a.pane == 9).expect("pane 9 listed");
+        assert_eq!(row.status, AgentStatus::Working);
+        assert_eq!(
+            row.state_since_unix_s, 0,
+            "Working must not be paired with Blocked's stamp: {row:?}"
+        );
+        assert_eq!(
+            since.observe(&herdr_scope(), 9, "cli-b", AgentStatus::Blocked),
+            1100,
+            "the stored entry is untouched"
+        );
+    }
+
     #[test]
     fn reconcile_reports_new_and_differing_rows_then_departures() {
         let mut held = held_two();

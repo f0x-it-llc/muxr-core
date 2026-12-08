@@ -141,6 +141,10 @@ pub fn unix_now_s() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// The wire's "unknown" time-in-state value (`state_since_unix_s` is 0 when
+/// unknown; see `muxrd/proto/README.md`, Time in state).
+const UNKNOWN_SINCE: u64 = 0;
+
 /// What was last observed for one agent.
 #[derive(Debug, Clone)]
 struct Seen {
@@ -219,8 +223,12 @@ impl AgentSince {
         self.lock().seq
     }
 
-    /// `read_token` is `Some` for a backend read that started at that token:
-    /// an entry stored after it wins over the read's possibly older status.
+    /// `read_token` is `Some` for a backend read that started at that token.
+    /// An entry stored after that token is newer than the read: when the read
+    /// reports the same status and kind the entry's stamp stands; when it
+    /// reports another one the read is superseded, so the row gets the unknown
+    /// stamp (0) instead of pairing its old status with the newer stamp. The
+    /// stored entry is left as it is.
     fn observe_in(
         &self,
         table: &mut Table,
@@ -233,7 +241,7 @@ impl AgentSince {
         let key = (scope.clone(), pane);
         match table.map.get(&key) {
             Some(seen) if seen.status == status && seen.kind == kind => seen.since,
-            Some(seen) if read_token.is_some_and(|token| seen.at > token) => seen.since,
+            Some(seen) if read_token.is_some_and(|token| seen.at > token) => UNKNOWN_SINCE,
             _ => {
                 let since = (self.clock)();
                 table.seq += 1;
@@ -267,9 +275,11 @@ impl AgentSince {
     }
 
     /// [`Self::stamp_agents`] for a read that began at `read_token` (from
-    /// [`Self::begin_read`]). An agent observed after that moment keeps its
-    /// stamp even when the read reports another status, and is not forgotten
-    /// for being absent from a read that may predate it.
+    /// [`Self::begin_read`]). An agent observed after that moment with the
+    /// status the read reports keeps its stamp; one observed with another
+    /// status gets the unknown stamp (0) for this read, and the stored entry
+    /// stands. An agent is not forgotten for being absent from a read that may
+    /// predate it.
     pub fn stamp_agents_read(
         &self,
         scope: &EventScope,
@@ -302,7 +312,8 @@ impl AgentSince {
 
     /// [`Self::stamp_layout`] for a layout read that began at `read_token`
     /// (from [`Self::begin_read`]): a mark observed after that moment keeps
-    /// its stamp even when the read reports another status.
+    /// its stamp when the read reports the same status, and gets the unknown
+    /// stamp (0) when the read reports another one.
     pub fn stamp_layout_read(
         &self,
         scope: &EventScope,
@@ -419,7 +430,10 @@ mod tests {
         now.store(1200, Ordering::SeqCst);
         let mut stale = vec![snap(1, AgentStatus::Working)];
         since.stamp_agents_read(&scope(), &mut stale, t0);
-        assert_eq!(stale[0].state_since_unix_s, 1100);
+        assert_eq!(
+            stale[0].state_since_unix_s, 0,
+            "a superseded Working row must not carry Blocked's stamp"
+        );
         // t3: a read started after the observation still sees Blocked.
         now.store(1300, Ordering::SeqCst);
         let t3 = since.begin_read();
@@ -544,7 +558,10 @@ mod tests {
         };
         since.stamp_layout_read(&scope(), &mut layout, t0);
         let mark = layout.tabs[0].panes[0].agent.as_ref().unwrap();
-        assert_eq!(mark.state_since_unix_s, 1100);
+        assert_eq!(
+            mark.state_since_unix_s, 0,
+            "a superseded Working mark must not carry Blocked's stamp"
+        );
         // The entry survived untouched: observing the event status again
         // returns the original stamp.
         now.store(1300, Ordering::SeqCst);
@@ -552,6 +569,72 @@ mod tests {
             since.observe(&scope(), 4, "claude", AgentStatus::Blocked),
             1100
         );
+    }
+
+    #[test]
+    fn a_superseded_read_gets_unknown_and_the_map_keeps_the_newer_status() {
+        let (now, since) = fake_clock();
+        let mut first = vec![snap(1, AgentStatus::Working)];
+        since.stamp_agents(&scope(), &mut first);
+        assert_eq!(first[0].state_since_unix_s, 1000);
+        // t0: a read starts; it will report Working.
+        let t0 = since.begin_read();
+        // t1: the bus event lands: Blocked since 1100.
+        now.store(1100, Ordering::SeqCst);
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Blocked),
+            1100
+        );
+        // t2: the stale read reporting Working is answered with the unknown
+        // stamp, not Blocked's.
+        now.store(1200, Ordering::SeqCst);
+        let mut stale = vec![snap(1, AgentStatus::Working)];
+        since.stamp_agents_read(&scope(), &mut stale, t0);
+        assert_eq!(stale[0].status, AgentStatus::Working);
+        assert_eq!(stale[0].state_since_unix_s, 0);
+        // The map still holds Blocked since 1100.
+        assert_eq!(
+            since.observe(&scope(), 1, "claude", AgentStatus::Blocked),
+            1100
+        );
+        // A stale read that reports the stored status keeps the stored stamp.
+        let mut matching = vec![snap(1, AgentStatus::Blocked)];
+        since.stamp_agents_read(&scope(), &mut matching, t0);
+        assert_eq!(matching[0].state_since_unix_s, 1100);
+    }
+
+    #[test]
+    fn a_superseded_layout_read_gets_unknown_and_a_matching_one_keeps_the_stamp() {
+        use crate::multiplexer::types::{PaneSnapshot, TabSnapshot};
+        let (now, since) = fake_clock();
+        let mut first = vec![snap(4, AgentStatus::Working)];
+        since.stamp_agents(&scope(), &mut first);
+        let t0 = since.begin_read();
+        now.store(1100, Ordering::SeqCst);
+        since.observe(&scope(), 4, "claude", AgentStatus::Blocked);
+        let layout_reporting = |status: AgentStatus| LayoutSnapshot {
+            tabs: vec![TabSnapshot {
+                panes: vec![PaneSnapshot {
+                    id: 4,
+                    agent: Some(AgentMark {
+                        kind: "claude".into(),
+                        name: None,
+                        status,
+                        state_since_unix_s: 0,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut working = layout_reporting(AgentStatus::Working);
+        since.stamp_layout_read(&scope(), &mut working, t0);
+        let mark = working.tabs[0].panes[0].agent.as_ref().unwrap();
+        assert_eq!(mark.state_since_unix_s, 0);
+        let mut blocked = layout_reporting(AgentStatus::Blocked);
+        since.stamp_layout_read(&scope(), &mut blocked, t0);
+        let mark = blocked.tabs[0].panes[0].agent.as_ref().unwrap();
+        assert_eq!(mark.state_since_unix_s, 1100);
     }
 
     #[test]
