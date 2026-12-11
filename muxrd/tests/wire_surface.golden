@@ -16,11 +16,16 @@ enum muxr.v1.HistoryRange.HISTORY_RANGE_5M = 2
 enum muxr.v1.HistoryRange.HISTORY_RANGE_UNSPECIFIED = 0
 enum muxr.v1.MouseKind.MOUSE_KIND_WHEEL_DOWN = 1
 enum muxr.v1.MouseKind.MOUSE_KIND_WHEEL_UP = 0
+enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_CONT = 6
 enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_HUP = 4
 enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_INT = 3
 enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_KILL = 2
+enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_QUIT = 7
+enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_STOP = 5
 enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_TERM = 1
 enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_UNSPECIFIED = 0
+enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_USR1 = 8
+enum muxr.v1.ProcessSignal.PROCESS_SIGNAL_USR2 = 9
 enum muxr.v1.ProcessSort.PROCESS_SORT_CPU = 1
 enum muxr.v1.ProcessSort.PROCESS_SORT_MEMORY = 2
 enum muxr.v1.ProcessSort.PROCESS_SORT_NAME = 4
@@ -74,6 +79,7 @@ field muxr.v1.AgentList.agents = 1 repeated message muxr.v1.AgentMsg
 field muxr.v1.AgentList.summary = 2 optional message muxr.v1.AgentSummary
 field muxr.v1.AgentMark.kind = 1 optional string
 field muxr.v1.AgentMark.name = 2 optional string
+field muxr.v1.AgentMark.state_since_unix_s = 4 optional uint64
 field muxr.v1.AgentMark.status = 3 optional enum muxr.v1.AgentStatus
 field muxr.v1.AgentMsg.change_seq = 14 optional uint64
 field muxr.v1.AgentMsg.completion_seq = 15 optional uint64
@@ -86,6 +92,7 @@ field muxr.v1.AgentMsg.name = 7 optional string
 field muxr.v1.AgentMsg.pane_id = 1 optional uint32
 field muxr.v1.AgentMsg.space_id = 3 optional string
 field muxr.v1.AgentMsg.space_name = 4 optional string
+field muxr.v1.AgentMsg.state_since_unix_s = 17 optional uint64
 field muxr.v1.AgentMsg.status = 9 optional enum muxr.v1.AgentStatus
 field muxr.v1.AgentMsg.summary = 11 optional string
 field muxr.v1.AgentMsg.tab_id = 2 optional uint64
@@ -105,6 +112,7 @@ field muxr.v1.AttachReq.resume_space_id = 4 optional string
 field muxr.v1.AttachReq.resume_tab_id = 5 optional uint64
 field muxr.v1.AttachReq.rows = 2 optional uint32
 field muxr.v1.AttachReq.session = 1 optional string
+field muxr.v1.AttachReq.view_only = 8 optional bool
 field muxr.v1.BackendVersion.backend = 1 optional enum muxr.v1.Backend
 field muxr.v1.BackendVersion.version = 2 optional string
 field muxr.v1.ClientFrame.attach = 1 optional message muxr.v1.AttachReq oneof=kind
@@ -192,6 +200,16 @@ field muxr.v1.PaneTarget.connection_id = 4 optional string
 field muxr.v1.PaneTarget.is_plugin = 3 optional bool
 field muxr.v1.PaneTarget.pane_id = 2 optional uint32
 field muxr.v1.PaneTarget.session = 1 optional string
+field muxr.v1.PaneText.cols = 4 optional uint32
+field muxr.v1.PaneText.error = 2 optional string
+field muxr.v1.PaneText.lines = 3 repeated string
+field muxr.v1.PaneText.ok = 1 optional bool
+field muxr.v1.PaneText.rows = 5 optional uint32
+field muxr.v1.PaneText.truncated = 6 optional bool
+field muxr.v1.PaneTextReq.is_plugin = 3 optional bool
+field muxr.v1.PaneTextReq.max_lines = 4 optional uint32
+field muxr.v1.PaneTextReq.pane_id = 2 optional uint32
+field muxr.v1.PaneTextReq.session = 1 optional message muxr.v1.SessionRef
 field muxr.v1.ProcessRow.command = 4 optional string
 field muxr.v1.ProcessRow.cpu_percent = 6 optional float
 field muxr.v1.ProcessRow.cpu_time_ms = 10 optional uint64
@@ -238,6 +256,13 @@ field muxr.v1.ScrollReq.direction = 2 optional enum muxr.v1.ScrollDirection
 field muxr.v1.ScrollReq.target = 1 optional message muxr.v1.PaneTarget
 field muxr.v1.ServerFrame.control = 2 optional message muxr.v1.ControlEvent oneof=kind
 field muxr.v1.ServerFrame.render = 1 optional bytes oneof=kind
+field muxr.v1.SessionClient.attached_unix_s = 5 optional uint64
+field muxr.v1.SessionClient.cols = 1 optional uint32
+field muxr.v1.SessionClient.is_caller = 4 optional bool
+field muxr.v1.SessionClient.read_only = 3 optional bool
+field muxr.v1.SessionClient.rows = 2 optional uint32
+field muxr.v1.SessionClientList.clients = 1 repeated message muxr.v1.SessionClient
+field muxr.v1.SessionClientsReq.session = 1 optional message muxr.v1.SessionRef
 field muxr.v1.SessionInfo.age_secs = 2 optional uint64
 field muxr.v1.SessionInfo.agents = 12 optional message muxr.v1.AgentSummary
 field muxr.v1.SessionInfo.backend = 9 optional enum muxr.v1.Backend
@@ -343,6 +368,7 @@ rpc muxr.v1.Muxr/CreateSpace (muxr.v1.CreateSpaceReq) returns (muxr.v1.ActionAck
 rpc muxr.v1.Muxr/CreateToken (muxr.v1.CreateTokenReq) returns (muxr.v1.TokenInfo)
 rpc muxr.v1.Muxr/FocusPane (muxr.v1.PaneTarget) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/GetLayout (muxr.v1.SessionRef) returns (muxr.v1.Layout)
+rpc muxr.v1.Muxr/GetPaneText (muxr.v1.PaneTextReq) returns (muxr.v1.PaneText)
 rpc muxr.v1.Muxr/GetSpaces (muxr.v1.SessionRef) returns (muxr.v1.SpaceList)
 rpc muxr.v1.Muxr/GetVersion (muxr.v1.Empty) returns (muxr.v1.VersionInfo)
 rpc muxr.v1.Muxr/GetVitalsHistory (muxr.v1.VitalsHistoryRequest) returns (muxr.v1.VitalsHistory)
@@ -350,6 +376,7 @@ rpc muxr.v1.Muxr/GoToTab (muxr.v1.TabTarget) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/KillSession (muxr.v1.SessionRef) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/ListAgents (muxr.v1.SessionRef) returns (muxr.v1.AgentList)
 rpc muxr.v1.Muxr/ListPushTargets (muxr.v1.ListPushTargetsReq) returns (muxr.v1.ListPushTargetsResp)
+rpc muxr.v1.Muxr/ListSessionClients (muxr.v1.SessionClientsReq) returns (muxr.v1.SessionClientList)
 rpc muxr.v1.Muxr/ListSessions (muxr.v1.Empty) returns (muxr.v1.SessionList)
 rpc muxr.v1.Muxr/ListTokens (muxr.v1.Empty) returns (muxr.v1.TokenList)
 rpc muxr.v1.Muxr/Login (muxr.v1.LoginRequest) returns (muxr.v1.LoginResponse)

@@ -27,6 +27,10 @@ message AgentMark {
   // User-facing agent name; empty when the backend has none.
   string name = 2;
   AgentStatus status = 3;
+  // Unix second at which muxrd first saw the agent in this status; 0 = unknown.
+  // Equals AgentMsg.state_since_unix_s for the same agent.
+  // See proto/README.md#agent-state-since.
+  uint64 state_since_unix_s = 4;
 }
 
 message AgentMsg {
@@ -60,6 +64,9 @@ message AgentMsg {
   uint64 completion_seq = 15;
   // Presence flag for completion_seq. See proto/README.md#completion-counter.
   bool has_completion_seq = 16;
+  // Unix second at which muxrd first saw the agent in its current status; 0 =
+  // unknown. See proto/README.md#agent-state-since.
+  uint64 state_since_unix_s = 17;
 }
 
 // Agent counts over a set of agents.

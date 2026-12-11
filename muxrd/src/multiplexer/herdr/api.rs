@@ -227,8 +227,23 @@ pub enum ApiResult {
     LayoutExport {
         layout: Box<LayoutDescription>,
     },
+    /// `pane.read` — a pane's text.
+    PaneRead {
+        read: PaneRead,
+    },
     /// Generic success with no payload.
     Ok {},
+}
+
+/// The `read` of a `pane.read` answer. herdr also names the workspace, tab,
+/// source, format and a revision; only the text and the clip flag are used.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaneRead {
+    #[serde(default)]
+    pub text: String,
+    /// herdr kept only part of the pane's text.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// Deserialize an explicit JSON `null` the same as an absent field. `#[serde(default)]`
@@ -362,6 +377,23 @@ pub struct PaneSplitParams {
 #[derive(Debug, Serialize)]
 pub struct PaneCloseParams {
     pub pane_id: String,
+}
+
+/// `pane.send_text` — `text` reaches the pane's terminal raw (ESC, CR and
+/// Ctrl-C included), without focusing the pane.
+#[derive(Debug, Serialize)]
+pub struct PaneSendTextParams {
+    pub pane_id: String,
+    pub text: String,
+}
+
+/// `pane.read` — `source` is one of herdr's `visible`, `recent`,
+/// `recent-unwrapped` and `detection`; muxrd reads `visible`. `lines` is left
+/// out so herdr answers with the whole source and the gRPC layer bounds it.
+#[derive(Debug, Serialize)]
+pub struct PaneReadParams {
+    pub pane_id: String,
+    pub source: &'static str,
 }
 
 /// `pane.rename`

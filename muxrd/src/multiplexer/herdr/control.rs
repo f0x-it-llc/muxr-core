@@ -64,18 +64,18 @@ use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 
 use crate::multiplexer::types::{
-    ActionAck, AgentMark, AgentSnapshot, AgentStatus, LayoutSnapshot, PaneSnapshot, TabSnapshot,
-    UnknownSpace, sort_agents,
+    ActionAck, AgentMark, AgentSnapshot, AgentStatus, LayoutSnapshot, PANE_TEXT_UNSUPPORTED,
+    PaneSnapshot, PaneTextRead, PaneTextSnapshot, TabSnapshot, UnknownSpace, sort_agents,
 };
 
 use super::api::{
     AgentInfo, AgentStatus as HerdrAgentStatus, ApiErrorBody, ApiRequest, ApiResponseBody,
     ApiResult, HerdrServerInfo, LayoutDescription, PaneCloseParams, PaneDirection,
-    PaneFocusDirectionParams, PaneInfo, PaneLayoutParams, PaneLayoutSnapshot, PaneRenameParams,
-    PaneSplitParams, PaneZoomMode, PaneZoomParams, PingParams, SessionSnapshot,
-    SessionSnapshotParams, SplitDirection, TabCloseParams, TabCreateParams, TabFocusParams,
-    TabInfo, TabRenameParams, WorkspaceCloseParams, WorkspaceCreateParams, WorkspaceInfo,
-    WorkspaceListParams, WorkspaceRenameParams,
+    PaneFocusDirectionParams, PaneInfo, PaneLayoutParams, PaneLayoutSnapshot, PaneReadParams,
+    PaneRenameParams, PaneSendTextParams, PaneSplitParams, PaneZoomMode, PaneZoomParams,
+    PingParams, SessionSnapshot, SessionSnapshotParams, SplitDirection, TabCloseParams,
+    TabCreateParams, TabFocusParams, TabInfo, TabRenameParams, WorkspaceCloseParams,
+    WorkspaceCreateParams, WorkspaceInfo, WorkspaceListParams, WorkspaceRenameParams,
 };
 use super::registry::{HerdrPaneRegistry, HerdrTabRegistry};
 
@@ -585,6 +585,102 @@ impl HerdrControl {
         self.call_action("pane.close", params)
     }
 
+    /// `pane.send_text` — write `bytes` to the pane's terminal without focusing it.
+    ///
+    /// herdr takes the payload as a JSON string, so only valid UTF-8 can be
+    /// carried: anything else is a failed ack and nothing is sent (never a lossy
+    /// conversion). A herdr that does not know the method (older than the call)
+    /// answers the same `unsupported` failed ack the backend gave before this
+    /// call existed. An unknown pane, or herdr's own `pane_not_found`, is a failed
+    /// ack too; only transport failures are `Err`.
+    pub fn send_text(&self, pane: u32, bytes: Vec<u8>) -> Result<ActionAck> {
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                return Ok(ack_err(
+                    "write_to_pane: herdr accepts text only; the bytes are not valid UTF-8"
+                        .to_string(),
+                ));
+            }
+        };
+        let Some(pane_id) = self.panes.herdr_pane_id(pane) else {
+            return Ok(unknown_pane(pane));
+        };
+        let params = Self::to_params("pane.send_text", PaneSendTextParams { pane_id, text })?;
+        match self.call_raw("pane.send_text", params)? {
+            ApiResponseBody::Ok { .. } => Ok(ack_ok()),
+            ApiResponseBody::Err { error } => {
+                let err = HerdrApiError {
+                    method: "pane.send_text".to_string(),
+                    code: error.code,
+                    message: error.message,
+                };
+                // The params are well-formed, so `invalid_request` here means herdr
+                // has no such method (0.9.0 may not).
+                if err.is_unknown_method() {
+                    return Ok(ack_err(
+                        "write_to_pane is unsupported on the herdr backend \
+                         (this herdr has no pane.send_text)"
+                            .to_string(),
+                    ));
+                }
+                Ok(ack_err(format!("{}: {}", err.code, err.message)))
+            }
+        }
+    }
+
+    /// `pane.read` with source `visible` — the pane's visible text, read without
+    /// focusing or attaching. `cols`/`rows` are 0: the answer carries no size.
+    ///
+    /// herdr's own `pane_not_found`, any other API error, an unknown pane id and
+    /// a herdr that does not know the method are all refusals; the last carries
+    /// the [`PANE_TEXT_UNSUPPORTED`] prefix. Only transport failures are `Err`.
+    pub fn read_pane_text(&self, pane: u32) -> Result<PaneTextRead> {
+        let Some(pane_id) = self.panes.herdr_pane_id(pane) else {
+            return Ok(PaneTextRead::Refused(format!(
+                "pane {pane} is not a known herdr pane"
+            )));
+        };
+        let params = Self::to_params(
+            "pane.read",
+            PaneReadParams {
+                pane_id,
+                source: "visible",
+            },
+        )?;
+        match self.call_raw("pane.read", params)? {
+            ApiResponseBody::Ok { result } => {
+                match serde_json::from_value::<ApiResult>(result)
+                    .context("decode herdr pane.read result")?
+                {
+                    ApiResult::PaneRead { read } => Ok(PaneTextRead::Text(PaneTextSnapshot {
+                        text: read.text,
+                        cols: 0,
+                        rows: 0,
+                        clipped: read.truncated,
+                    })),
+                    other => Err(unexpected("pane.read", &other)),
+                }
+            }
+            ApiResponseBody::Err { error } => {
+                let err = HerdrApiError {
+                    method: "pane.read".to_string(),
+                    code: error.code,
+                    message: error.message,
+                };
+                if err.is_unknown_method() {
+                    return Ok(PaneTextRead::Refused(format!(
+                        "{PANE_TEXT_UNSUPPORTED} this herdr has no pane.read"
+                    )));
+                }
+                Ok(PaneTextRead::Refused(format!(
+                    "{}: {}",
+                    err.code, err.message
+                )))
+            }
+        }
+    }
+
     /// `pane.rename`.
     pub fn rename_pane(&self, pane: u32, label: Option<String>) -> Result<ActionAck> {
         let Some(pane_id) = self.panes.herdr_pane_id(pane) else {
@@ -1042,6 +1138,7 @@ fn pane_agent_mark(info: &PaneInfo, marks: AgentMarks<'_>) -> Option<AgentMark> 
         kind: agent_kind(Some(agent), info.display_agent.as_deref()),
         name: names.get(info.pane_id.as_str()).map(|n| n.to_string()),
         status: neutral_status(info.agent_status),
+        state_since_unix_s: 0,
     })
 }
 
@@ -1166,6 +1263,7 @@ fn agent_snapshot(
         focused: a.focused,
         change_seq: a.state_change_seq,
         completion_seq: a.completion_seq,
+        state_since_unix_s: 0,
     }
 }
 
@@ -2192,11 +2290,13 @@ mod tests {
                     kind: "claude".into(),
                     name: Some("planner".into()),
                     status: AgentStatus::Working,
+                    state_since_unix_s: 0,
                 }),
                 Some(AgentMark {
                     kind: "codex".into(),
                     name: None,
                     status: AgentStatus::Idle,
+                    state_since_unix_s: 0,
                 }),
                 None,
             ]
@@ -2429,6 +2529,174 @@ mod tests {
             Arc::new(HerdrPaneRegistry::new()),
             Arc::new(HerdrTabRegistry::new()),
         )
+    }
+
+    /// `pane.send_text` carries herdr's pane id and the exact text, control
+    /// characters included, and an ok answer is an ok ack.
+    #[test]
+    fn send_text_sends_the_exact_text_to_herdrs_pane_id() {
+        let sock = unique_socket_path("sendtxt");
+        let server = fake_herdr_once(&sock, r#"{"id":"muxrd-1","result":{"type":"ok"}}"#);
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p2", "term-2");
+
+        let ack = control
+            .send_text(pane, b"1\x1b[A\r\x03".to_vec())
+            .expect("send_text must round-trip over the fake socket");
+        assert!(ack.ok, "{ack:?}");
+
+        let sent = server.join().expect("fake server thread must not panic");
+        let req: serde_json::Value =
+            serde_json::from_str(sent.trim_end()).expect("sent line must be JSON");
+        assert_eq!(req["method"], "pane.send_text");
+        assert_eq!(req["params"]["pane_id"], "w1:p2");
+        assert_eq!(req["params"]["text"], "1\u{1b}[A\r\u{3}");
+
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn send_text_pane_not_found_is_a_failed_ack() {
+        let sock = unique_socket_path("sendnf");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"pane_not_found","message":"pane w9:p9 not found"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w9:p9", "term-9");
+
+        let ack = control
+            .send_text(pane, b"x".to_vec())
+            .expect("not a transport error");
+        assert!(!ack.ok);
+        assert!(ack.error.as_deref().unwrap().contains("pane_not_found"));
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn send_text_unknown_method_is_the_unsupported_ack() {
+        let sock = unique_socket_path("sendunk");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"invalid_request","message":"invalid request: unknown variant `pane.send_text`"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p1", "term-1");
+
+        let ack = control
+            .send_text(pane, b"x".to_vec())
+            .expect("not a transport error");
+        assert!(!ack.ok);
+        let error = ack.error.as_deref().unwrap();
+        assert!(error.contains("write_to_pane"), "{error}");
+        assert!(error.contains("unsupported"), "{error}");
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// Bytes that are not UTF-8 cannot ride a JSON string: failed ack, and the
+    /// socket is never contacted (no listener is even bound here).
+    #[test]
+    fn send_text_refuses_invalid_utf8_and_sends_nothing() {
+        let sock = unique_socket_path("sendbad");
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p1", "term-1");
+
+        let ack = control
+            .send_text(pane, vec![0x66, 0xff, 0xfe])
+            .expect("a refusal is an ack, not an error");
+        assert!(!ack.ok);
+        assert!(ack.error.as_deref().unwrap().contains("text only"));
+    }
+
+    /// `pane.read` carries herdr's pane id and source `visible`; the answer's
+    /// text and `truncated` flag become the snapshot.
+    #[test]
+    fn read_pane_text_asks_for_the_visible_source_and_maps_the_answer() {
+        let sock = unique_socket_path("readtxt");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","result":{"type":"pane_read","read":{"pane_id":"w1:p2","workspace_id":"w1","tab_id":"w1:t1","source":"visible","format":"text","text":"line\nline\n","revision":0,"truncated":true}}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p2", "term-2");
+
+        let read = control.read_pane_text(pane).expect("a read");
+        assert_eq!(
+            read,
+            PaneTextRead::Text(PaneTextSnapshot {
+                text: "line\nline\n".to_owned(),
+                cols: 0,
+                rows: 0,
+                clipped: true,
+            })
+        );
+        let sent = server.join().expect("fake server thread must not panic");
+        let req: serde_json::Value =
+            serde_json::from_str(sent.trim_end()).expect("sent line must be JSON");
+        assert_eq!(req["method"], "pane.read");
+        assert_eq!(req["params"]["pane_id"], "w1:p2");
+        assert_eq!(req["params"]["source"], "visible");
+        assert!(req["params"].get("lines").is_none());
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_pane_not_found_is_refused() {
+        let sock = unique_socket_path("readnf");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"pane_not_found","message":"pane w9:p9 not found"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w9:p9", "term-9");
+
+        match control.read_pane_text(pane).expect("not a transport error") {
+            PaneTextRead::Refused(why) => {
+                assert!(why.contains("pane_not_found"), "{why}");
+                assert!(!why.starts_with(PANE_TEXT_UNSUPPORTED), "{why}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_unknown_method_is_refused_as_unsupported() {
+        let sock = unique_socket_path("readunk");
+        let server = fake_herdr_once(
+            &sock,
+            r#"{"id":"muxrd-1","error":{"code":"invalid_request","message":"invalid request: unknown variant `pane.read`"}}"#,
+        );
+        let control = control_over(&sock);
+        let pane = control.pane_registry().assign_or_get("w1:p1", "term-1");
+
+        match control.read_pane_text(pane).expect("not a transport error") {
+            PaneTextRead::Refused(why) => {
+                assert!(why.starts_with(PANE_TEXT_UNSUPPORTED), "{why}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        server.join().expect("fake server thread must not panic");
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn read_pane_text_of_an_unregistered_pane_is_refused() {
+        let sock = unique_socket_path("readnone");
+        let control = control_over(&sock);
+        let read = control.read_pane_text(404).expect("a refusal");
+        assert!(matches!(read, PaneTextRead::Refused(_)), "{read:?}");
+    }
+
+    #[test]
+    fn send_text_to_an_unregistered_pane_is_a_failed_ack() {
+        let sock = unique_socket_path("sendnone");
+        let control = control_over(&sock);
+        let ack = control.send_text(404, b"x".to_vec()).expect("an ack");
+        assert!(!ack.ok);
     }
 
     /// The DEFAULT close must put `close_group: false` on the wire — group intent

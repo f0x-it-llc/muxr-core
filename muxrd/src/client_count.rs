@@ -14,9 +14,33 @@
 //! `Ordering::Relaxed` is sufficient.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::DashMap;
+
+use crate::auth::TokenIdentity;
+
+/// What muxrd knows about one live attach, for `ListSessionClients`.
+#[derive(Clone, Debug)]
+struct ClientDetail {
+    session: String,
+    token: Option<TokenIdentity>,
+    read_only: bool,
+    rows: u16,
+    cols: u16,
+    attached_unix_s: u64,
+}
+
+/// One attach as `ListSessionClients` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientRow {
+    pub cols: u16,
+    pub rows: u16,
+    pub read_only: bool,
+    /// The attach was made with the caller's own session token.
+    pub is_caller: bool,
+    pub attached_unix_s: u64,
+}
 
 /// Cloneable handle to the per-session attached-client registry.
 ///
@@ -25,6 +49,10 @@ use dashmap::DashMap;
 #[derive(Clone, Default, Debug)]
 pub struct SessionClients {
     inner: Arc<DashMap<String, Arc<AtomicUsize>>>,
+    /// Per-attach records, keyed by a process-unique slot id. Only attaches made
+    /// through [`SessionClients::attach_detailed`] appear here.
+    details: Arc<DashMap<u64, ClientDetail>>,
+    next_slot: Arc<AtomicU64>,
 }
 
 impl SessionClients {
@@ -41,7 +69,72 @@ impl SessionClients {
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
             .clone();
         counter.fetch_add(1, Ordering::Relaxed);
-        ClientGuard { counter }
+        ClientGuard {
+            counter,
+            detail: None,
+        }
+    }
+
+    /// [`attach`](Self::attach) that also records the attach's size, credential
+    /// tier and wall-clock time, so `ListSessionClients` can list it. The record
+    /// is removed when the returned guard drops, on every stream-end path.
+    ///
+    /// Only the [`TokenIdentity`] digest of `token` is kept, never the token.
+    pub fn attach_detailed(
+        &self,
+        session: &str,
+        token: Option<&str>,
+        read_only: bool,
+        rows: u16,
+        cols: u16,
+    ) -> ClientGuard {
+        let mut guard = self.attach(session);
+        let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        let attached_unix_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.details.insert(
+            slot,
+            ClientDetail {
+                session: session.to_owned(),
+                token: token.map(TokenIdentity::of),
+                read_only,
+                rows,
+                cols,
+                attached_unix_s,
+            },
+        );
+        guard.detail = Some((self.details.clone(), slot));
+        guard
+    }
+
+    /// The detailed attaches on `session`, oldest first. `caller` is the
+    /// calling login's session token; rows made with the same token are
+    /// `is_caller`.
+    pub fn rows_for(&self, session: &str, caller: Option<&str>) -> Vec<ClientRow> {
+        let caller = caller.map(TokenIdentity::of);
+        let mut rows: Vec<(u64, u64, ClientRow)> = self
+            .details
+            .iter()
+            .filter(|e| e.value().session == session)
+            .map(|e| {
+                let d = e.value();
+                (
+                    d.attached_unix_s,
+                    *e.key(),
+                    ClientRow {
+                        cols: d.cols,
+                        rows: d.rows,
+                        read_only: d.read_only,
+                        is_caller: caller.is_some() && d.token == caller,
+                        attached_unix_s: d.attached_unix_s,
+                    },
+                )
+            })
+            .collect();
+        rows.sort_by_key(|(t, slot, _)| (*t, *slot));
+        rows.into_iter().map(|(_, _, r)| r).collect()
     }
 
     /// Current number of clients attached to `session` (0 if none).
@@ -70,11 +163,28 @@ impl SessionClients {
 /// single atomic op with no map lookup and is robust regardless of map churn.
 pub struct ClientGuard {
     counter: Arc<AtomicUsize>,
+    detail: Option<(Arc<DashMap<u64, ClientDetail>>, u64)>,
+}
+
+impl ClientGuard {
+    /// Record the attach's new terminal size (a no-op for a guard from the
+    /// plain [`SessionClients::attach`]).
+    pub fn set_size(&self, rows: u16, cols: u16) {
+        if let Some((details, slot)) = &self.detail
+            && let Some(mut d) = details.get_mut(slot)
+        {
+            d.rows = rows;
+            d.cols = cols;
+        }
+    }
 }
 
 impl Drop for ClientGuard {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::Relaxed);
+        if let Some((details, slot)) = &self.detail {
+            details.remove(slot);
+        }
     }
 }
 

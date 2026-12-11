@@ -42,8 +42,8 @@ use super::layout::{self, PaneIn, WindowIn};
 use super::paths::{TmuxSocket, TmuxVersion, tmux_bin, tmux_version};
 use crate::multiplexer::agent_state::AgentState;
 use crate::multiplexer::types::{
-    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, ResizeDir,
-    ResizeKind, ScrollDir, UnknownSession, sort_agents,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, PaneTextRead,
+    PaneTextSnapshot, ResizeDir, ResizeKind, ScrollDir, UnknownSession, sort_agents,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
@@ -182,6 +182,12 @@ fn refused(error: String) -> ActionAck {
         error: Some(error),
         info: None,
     }
+}
+
+/// The message of a failed ack.
+fn refusal_text(ack: ActionAck) -> String {
+    ack.error
+        .unwrap_or_else(|| "tmux command failed".to_owned())
 }
 
 /// Run a session-scoped read; when it fails and the session does not exist,
@@ -426,6 +432,30 @@ impl MuxBackend for TmuxBackend {
         self.tmux.send_keys_hex(row.id, &bytes)
     }
 
+    fn supports_pane_text(&self) -> bool {
+        true
+    }
+
+    fn pane_text(&self, session: &str, pane: PaneRef) -> Result<PaneTextRead> {
+        // The session's pane list refuses an id of another session (ids are
+        // server-wide) and gives the size; `capture-pane` then reads the text
+        // without a client, a focus change or a resize.
+        let row = match self.pane_row(session, pane)? {
+            Ok((row, _)) => row,
+            Err(refusal) => return Ok(PaneTextRead::Refused(refusal_text(refusal))),
+        };
+        let ack = self.tmux.capture_pane(row.id)?;
+        if !ack.ok {
+            return Ok(PaneTextRead::Refused(refusal_text(ack)));
+        }
+        Ok(PaneTextRead::Text(PaneTextSnapshot {
+            text: ack.info.unwrap_or_default(),
+            cols: row.width,
+            rows: row.height,
+            clipped: false,
+        }))
+    }
+
     fn focus_pane(&self, session: &str, pane: PaneRef) -> Result<ActionAck> {
         let (row, _) = found!(self.pane_row(session, pane));
         let ack = self.tmux.select_window(row.window_id)?;
@@ -604,6 +634,7 @@ impl MuxBackend for TmuxBackend {
                 focused: pane.active && window.is_some_and(|w| w.active),
                 change_seq: row.change_seq,
                 completion_seq: row.completion_seq,
+                state_since_unix_s: 0,
             });
         }
         sort_agents(&mut agents);
@@ -1073,6 +1104,52 @@ mod tests {
     // ── Panes and tabs ──────────────────────────────────────────────────────
 
     #[test]
+    fn pane_text_captures_a_pane_of_the_session_only() {
+        let f = Fake::new("3.5a");
+        f.out("list-panes", &pane_rec(4, 1, 0, true, false));
+        f.out("capture-pane", "$ printf MARK\nMARK\n\n");
+        assert!(f.backend.supports_pane_text());
+
+        let read = f.backend.pane_text("s", PaneRef::terminal(4)).unwrap();
+        assert_eq!(
+            read,
+            PaneTextRead::Text(PaneTextSnapshot {
+                text: "$ printf MARK\nMARK\n\n".to_owned(),
+                cols: 80,
+                rows: 24,
+                clipped: false,
+            })
+        );
+        // A pane of another session (ids are server-wide) and a plugin pane
+        // are refused before anything is captured.
+        let other = f.backend.pane_text("s", PaneRef::terminal(9)).unwrap();
+        assert_eq!(
+            other,
+            PaneTextRead::Refused("pane 9 is not in session 's'".to_owned())
+        );
+        let plugin = f.backend.pane_text("s", PaneRef::plugin(4)).unwrap();
+        assert!(matches!(plugin, PaneTextRead::Refused(_)), "{plugin:?}");
+        assert_eq!(
+            f.calls_of("capture-pane"),
+            [v(&["capture-pane", "-p", "-t", "%4"])]
+        );
+        // Nothing but reads: no focus, resize, zoom or client.
+        assert_eq!(f.commands(), ["list-panes", "capture-pane", "list-panes"]);
+    }
+
+    #[test]
+    fn pane_text_surfaces_a_failed_capture_as_a_refusal() {
+        let f = Fake::new("3.5a");
+        f.out("list-panes", &pane_rec(4, 1, 0, true, false));
+        f.fail("capture-pane", "can't find pane: %4\n");
+        let read = f.backend.pane_text("s", PaneRef::terminal(4)).unwrap();
+        assert_eq!(
+            read,
+            PaneTextRead::Refused("can't find pane: %4".to_owned())
+        );
+    }
+
+    #[test]
     fn new_pane_reports_the_id_and_names_it() {
         let f = Fake::new("3.7c");
         f.out("split-window", "%7\n");
@@ -1287,6 +1364,7 @@ mod tests {
                 kind: "claude".into(),
                 name: Some("Claude".into()),
                 status: AgentStatus::Working,
+                state_since_unix_s: 0,
             })
         );
         assert_eq!(layout.tabs[0].name, "main");

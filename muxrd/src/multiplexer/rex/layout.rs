@@ -867,6 +867,7 @@ mod tests {
                 kind: "claude".into(),
                 name: None,
                 status: crate::multiplexer::types::AgentStatus::Working,
+                state_since_unix_s: 0,
             })
         });
         let panes: Vec<_> = snap.tabs.iter().flat_map(|t| &t.panes).collect();

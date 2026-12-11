@@ -37,6 +37,9 @@ message AttachReq {
   uint32 resume_pane_id = 6;
   // Client-chosen per-view id; empty = no eviction. See proto/README.md#client-instance-id.
   string client_instance_id = 7;
+  // true = attach as a watch-only view even with a read-write credential. Never widens a
+  // read-only credential. See proto/README.md#view-only-attach; gate on `attach-view-only`.
+  bool view_only = 8;
 }
 
 message Resize {

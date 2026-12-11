@@ -96,10 +96,28 @@ impl MuxrService {
         if self.event_bus.is_some() {
             capabilities.push("agents-stream".to_owned());
         }
+        // Additive capability flag — GetPaneText reads text on at least one
+        // served backend; on the others it answers ok:false `unsupported:`.
+        if self.backends.iter().any(|(_, b)| b.supports_pane_text()) {
+            capabilities.push("pane-text".to_owned());
+        }
+        // Additive capability flag — agents carry `state_since_unix_s`; the
+        // same condition as "agents".
+        if self.backends.iter().any(|(_, b)| b.supports_agents()) {
+            capabilities.push("agent-state-since".to_owned());
+        }
+        // Additive capability flag — ListSessionClients is always served.
+        capabilities.push("session-clients".to_owned());
+        // Additive capability flag — AttachReq.view_only is honoured. Always on.
+        capabilities.push("attach-view-only".to_owned());
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
             capabilities.push("host-vitals".to_owned());
+            // Rides on host-vitals: the STOP..USR2 signal values are served by the
+            // same SignalProcess RPC, so an older daemon's INVALID_ARGUMENT for them
+            // is the reason a client gates on this flag.
+            capabilities.push("signals-extended".to_owned());
         }
 
         let info = VersionInfo {
@@ -481,14 +499,46 @@ mod tests {
         );
     }
 
-    /// A zellij-only server advertises `mouse-input` and `split-direction`.
+    /// A zellij-only server advertises `mouse-input`, `split-direction` and
+    /// `pane-text`.
     #[tokio::test]
-    async fn zellij_only_server_advertises_mouse_input_and_split_direction() {
+    async fn zellij_only_server_advertises_mouse_input_split_direction_and_pane_text() {
         let service = MuxrService::new().with_notify_relay_url(Some(RELAY.to_owned()));
         assert_eq!(
             version(&service).await.capabilities,
-            ["mouse-input", "split-direction"]
+            [
+                "mouse-input",
+                "split-direction",
+                "pane-text",
+                "session-clients",
+                "attach-view-only"
+            ]
         );
+    }
+
+    // ── "pane-text" capability ───────────────────────────────────────────────
+
+    /// Advertised iff at least one served backend reads pane text: a set whose
+    /// backends all keep the unsupported default hides it, and one reading
+    /// backend beside them shows it.
+    #[tokio::test]
+    async fn pane_text_is_advertised_iff_a_served_backend_reads_it() {
+        use crate::grpc::helpers::create_test_support::RecordingCreates;
+
+        let without = || Arc::new(RecordingCreates::default()) as _;
+        let none = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Herdr, without()),
+            (BackendKind::Tmux, without()),
+        ]));
+        let info = version(&none).await;
+        assert!(!has(&info, "pane-text"), "{:?}", info.capabilities);
+
+        let one = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Herdr, without()),
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+        ]));
+        let info = version(&one).await;
+        assert!(has(&info, "pane-text"), "{:?}", info.capabilities);
     }
 
     // ── latest_version ───────────────────────────────────────────────────────
@@ -548,6 +598,31 @@ mod tests {
         assert!(!has(&version(&service).await, "host-vitals"));
     }
 
+    /// `signals-extended` is advertised exactly when `host-vitals` is, and never alone.
+    #[tokio::test]
+    async fn signals_extended_capability_follows_host_vitals() {
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let monitor = crate::monitor::MonitorHandle::new(stop_rx);
+        let service = MuxrService::new().with_monitor(monitor.clone());
+
+        assert!(!has(&version(&service).await, "signals-extended"));
+
+        monitor.set_enabled(true);
+        assert!(has(&version(&service).await, "host-vitals"));
+        assert!(has(&version(&service).await, "signals-extended"));
+
+        monitor.set_enabled(false);
+        assert!(!has(&version(&service).await, "host-vitals"));
+        assert!(!has(&version(&service).await, "signals-extended"));
+    }
+
+    /// `attach-view-only` is always advertised.
+    #[tokio::test]
+    async fn attach_view_only_capability_is_always_advertised() {
+        let service = MuxrService::new();
+        assert!(has(&version(&service).await, "attach-view-only"));
+    }
+
     // ── "agents" capability ──────────────────────────────────────────────────
 
     async fn capabilities(service: &MuxrService) -> Vec<String> {
@@ -589,6 +664,16 @@ mod tests {
             caps.iter().any(|c| c == "mouse-input"),
             "existing flags kept"
         );
+        assert!(
+            caps.iter().any(|c| c == "agent-state-since"),
+            "an agents backend must advertise agent-state-since: {caps:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zellij_only_server_does_not_advertise_agent_state_since() {
+        let caps = capabilities(&MuxrService::new()).await;
+        assert!(!caps.iter().any(|c| c == "agent-state-since"), "{caps:?}");
     }
 
     // ── "agents-stream" capability ───────────────────────────────────────────

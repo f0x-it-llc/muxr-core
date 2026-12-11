@@ -230,15 +230,26 @@ pub struct ControlEntry {
     pub session: String,
     /// The channel used to send [`RelayControl`] commands to the relay's inbound task.
     pub sender: mpsc::UnboundedSender<RelayControl>,
-    /// Whether the relay was opened with a read-only token.
+    /// Whether the relay's CREDENTIAL is read-only (not whether the attach is
+    /// view-only; see [`ControlEntry::view_only`]).
     ///
-    /// The inbound task drops all mutating commands (`SwitchTab`, `FocusPane`,
-    /// `ToggleFullscreen`) for read-only relays at its own guard. This flag is
+    /// The inbound task drops the mutating routed commands (`ToggleFullscreen`
+    /// and the creates) for a read-only credential at its own guard. This flag is
     /// stored here so the session-scoped fallback path in `try_route_control` can
-    /// skip read-only entries when routing a mutating command — preventing a silent
+    /// skip such entries when routing a mutating command, preventing a silent
     /// false-success where the channel send returns `ok:true` but the command is
     /// then dropped by the inbound guard (Issue B).
     pub read_only: bool,
+    /// Whether the attach was opened `view_only` on a read-write credential.
+    ///
+    /// The routed-command gate uses the credential ([`ControlEntry::read_only`]),
+    /// so a view-only attach of a read-write credential still receives routed
+    /// commands addressed to its exact `connection_id`. Those are carried out by
+    /// the attach's own backend client, which is opened read-only: tmux and rex
+    /// refuse fullscreen (the caller sees a failure), tmux refuses tab and pane
+    /// moves, and rex moves only that relay's own view. The session-scoped
+    /// fallback in `try_route_control` therefore never picks a view-only relay.
+    pub view_only: bool,
 }
 
 /// A registry entry pairing a relay's owning session name with its view state.

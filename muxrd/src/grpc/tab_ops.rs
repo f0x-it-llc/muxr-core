@@ -355,6 +355,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx,
                 read_only: true,
+                view_only: false,
             },
         );
 
@@ -395,6 +396,7 @@ mod tests {
                 session: "zellij:test".to_owned(),
                 sender: tx_rw,
                 read_only: false,
+                view_only: false,
             },
         );
 

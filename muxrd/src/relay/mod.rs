@@ -208,6 +208,15 @@ pub async fn attach_relay(
         None => return Err(Status::invalid_argument("first ClientFrame had no kind")),
     };
 
+    // A view-only attach is opened exactly like a read-only credential's, so every
+    // backend reuses its existing read-only branch. Decided before anything below
+    // consumes `read_only` (resume target, backend open, client record, routing).
+    // `credential_read_only` alone gates commands routed in from unary RPCs; the
+    // widened `read_only` is the stream-side flag (input, mouse, backend open).
+    let credential_read_only = read_only;
+    let view_only = attach.view_only;
+    let read_only = effective_read_only(credential_read_only, &attach);
+
     // Geometry: EVERY attach renders the grid it asked for, read-only included.
     // A viewer's rows/cols are how big its own viewport is, not what the session
     // contains, so they sit inside the read-only boundary.
@@ -283,7 +292,7 @@ pub async fn attach_relay(
     // inbound task below and decrements on every stream-end path when that task
     // (and the guard with it) drops. Attach-failure paths above returned early
     // and were never counted.
-    let client_guard = clients.attach(&count_key);
+    let client_guard = clients.attach_detailed(&count_key, token.as_deref(), read_only, rows, cols);
 
     // ── 3b. Mint an unguessable, non-enumerable connection_id for this relay. ─
     // S-M4: connection_id is the sole per-connection isolation discriminator on a
@@ -460,7 +469,8 @@ pub async fn attach_relay(
             // id-vs-id); the bare `session_name` is only for backend calls / counts.
             session: id.clone(),
             sender: ctrl_tx.clone(),
-            read_only,
+            read_only: credential_read_only,
+            view_only,
         },
     );
 
@@ -503,6 +513,7 @@ pub async fn attach_relay(
         session_name,
         connection_id,
         read_only,
+        credential_read_only,
         (rows, cols),
         token,
         client_guard,
@@ -526,6 +537,12 @@ pub async fn attach_relay(
 /// same opaque backend space id, so it gets the same hygiene. Unlike SwitchSpace,
 /// a violation is **dropped, never rejected** (see [`resume_target`]).
 const MAX_RESUME_SPACE_ID_LEN: usize = 128;
+
+/// The read-only value an attach is opened with: the credential's, widened to
+/// read-only by `AttachReq.view_only`, never the other way round.
+pub fn effective_read_only(credential_read_only: bool, attach: &AttachReq) -> bool {
+    credential_read_only || attach.view_only
+}
 
 /// The resume hint this attach carries — [`resume_target`] on **both** tiers.
 ///

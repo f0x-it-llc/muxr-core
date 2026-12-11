@@ -36,6 +36,9 @@ service Muxr {
   rpc ListSessions(Empty) returns (SessionList);
   // The session's tab and pane tree. See proto/README.md#space-scoped-layout-reads.
   rpc GetLayout(SessionRef) returns (Layout);
+  // The AttachTerminal streams muxrd holds on one session (capability session-clients).
+  // Permitted for read-only tokens. See proto/README.md#session-clients.
+  rpc ListSessionClients(SessionClientsReq) returns (SessionClientList);
 
   // Panes.
 
@@ -55,6 +58,9 @@ service Muxr {
   rpc TogglePaneFloating(PaneTarget) returns (ActionAck);
   // Refused for read-only tokens.
   rpc TogglePaneFullscreen(ToggleFullscreenReq) returns (ActionAck);
+  // A bounded plain-text snapshot of one pane, read without attaching
+  // (capability pane-text). Permitted for read-only tokens. See proto/README.md#pane-text.
+  rpc GetPaneText(PaneTextReq) returns (PaneText);
 
   // Tabs.
 

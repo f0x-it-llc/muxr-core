@@ -35,6 +35,17 @@ const READER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(2
 ///   looks at, and how big its own viewport is — never session content, and never
 ///   the layout structure every client on the tab shares.
 ///
+///   Two flags, two meanings. `read_only` (the credential's, widened by a
+///   view-only attach) gates this attach's own client stream: `Input` and
+///   non-wheel `Mouse` frames. `credential_read_only` alone gates the routed
+///   controls: the gate uses the credential, so a view-only attach on a
+///   read-write credential still carries out a routed ToggleFullscreen or
+///   create. It does so with its OWN backend client, which is opened read-only:
+///   creates apply where the backend supports them, fullscreen applies on
+///   zellij and herdr, and tmux and rex refuse it (the caller gets that failure,
+///   never a success). The session-scoped fallback in `try_route_control`
+///   skips view-only relays, so only an exact `connection_id` reaches one.
+///
 ///   *Applied for read-only:* the focus, tab-switch and space-switch controls
 ///   routed in from the unary RPCs ([`read_only_denies`] is the whole list, in one
 ///   exhaustive match), `Resize` frames, and wheel-class `Mouse` frames. Attach
@@ -68,14 +79,20 @@ pub(crate) async fn inbound_loop(
     // both `control` and `view_state` so concurrent relays on the same session
     // each own a distinct slot (fixes the multi-client misroute bug).
     connection_id: String,
+    // Stream-side flag: the credential's read-only status widened by a view-only
+    // attach. Gates `Input` and non-wheel `Mouse` frames only.
     read_only: bool,
+    // The credential's own read-only status. Gates the routed controls
+    // ([`gate_control`]); a view-only attach on a read-write credential does not
+    // set it, so routed unary operations keep the credential's rights.
+    credential_read_only: bool,
     // The grid this relay attached with (rows, cols) — updated by Resize
     // frames; bounds inbound mouse coordinates to this client's own viewport.
     attach_grid: (u16, u16),
     token: Option<String>,
     // Decrements the session's attached-client count when this task ends
-    // (any exit path). Held only for its Drop; never read.
-    _client_guard: crate::client_count::ClientGuard,
+    // (any exit path); also told the new size on every Resize frame.
+    client_guard: crate::client_count::ClientGuard,
     // Control commands from the unary GoToTab/FocusPane RPCs, routed through
     // this rendering client (is_cli_client:false). Registry used for teardown
     // deregistration.
@@ -173,7 +190,7 @@ pub(crate) async fn inbound_loop(
             // The control half of the read-only boundary is applied ONCE, in
             // `gate_control`, before the match — so every arm below runs
             // identically on both tiers and none of them re-checks `read_only`.
-            cmd = control_rx.recv() => { match gate_control(cmd, read_only, &session) {
+            cmd = control_rx.recv() => { match gate_control(cmd, credential_read_only, &session) {
                 Some(RelayControl::SwitchTab(tab_id)) => {
                     log::trace!("relay inbound [{session}]: SwitchTab({tab_id})");
                     // Blocking control op (herdr: JSON-API resolution + a full
@@ -473,6 +490,7 @@ pub(crate) async fn inbound_loop(
                             // Track the new grid for mouse bound checks.
                             grid_rows = rows;
                             grid_cols = cols;
+                            client_guard.set_size(rows, cols);
                         }
                     }
                     Some(client_frame::Kind::Mouse(m)) => {
@@ -685,9 +703,17 @@ fn record_created_view(state: &mut RelayViewState, view: &CreatedView) {
 ///
 /// This is the ONLY read-only check on the control path; the `select!` arms below
 /// it are tier-blind.
-fn gate_control(cmd: Option<RelayControl>, read_only: bool, session: &str) -> Option<RelayControl> {
+///
+/// `credential_read_only` is the CREDENTIAL's status, never the view-only widening:
+/// a view-only attach restricts its own client stream only, and a routed command
+/// carries the rights of the credential that issued the unary RPC.
+fn gate_control(
+    cmd: Option<RelayControl>,
+    credential_read_only: bool,
+    session: &str,
+) -> Option<RelayControl> {
     let cmd = cmd?;
-    if read_only && let Some(denied) = read_only_denies(&cmd) {
+    if credential_read_only && let Some(denied) = read_only_denies(&cmd) {
         log::trace!("relay inbound [{session}]: dropping {denied} (read-only token)");
         return None;
     }
@@ -1472,6 +1498,9 @@ mod tests {
         /// What `relay_teardown_flag` hands the inbound loop (`None`: the trait
         /// default).
         teardown: Option<Arc<AtomicBool>>,
+        /// When set, `toggle_fullscreen` and `go_to_tab` fail the way the real
+        /// read-only tmux and rex senders do (nothing recorded as applied).
+        refuse_controls: bool,
     }
 
     impl FakeSender {
@@ -1491,6 +1520,7 @@ mod tests {
                 created: None,
                 creates: Arc::new(Mutex::new(Vec::new())),
                 teardown: None,
+                refuse_controls: false,
             }
         }
 
@@ -1519,6 +1549,9 @@ mod tests {
             if self.panic_on_tab {
                 panic!("test: go_to_tab panicked");
             }
+            if self.refuse_controls {
+                anyhow::bail!("read-only attach: tab switch refused");
+            }
             self.tab_switches.lock().unwrap().push(tab_id);
             Ok(())
         }
@@ -1526,6 +1559,9 @@ mod tests {
             Ok(())
         }
         fn toggle_fullscreen(&mut self, p: PaneRef, h: FullscreenHint) -> anyhow::Result<()> {
+            if self.refuse_controls {
+                anyhow::bail!("read-only attach: fullscreen refused");
+            }
             self.toggles.lock().unwrap().push((p, h));
             Ok(())
         }
@@ -1583,6 +1619,7 @@ mod tests {
                 created: self.created.clone(),
                 creates: self.creates.clone(),
                 teardown: self.teardown.clone(),
+                refuse_controls: self.refuse_controls,
             })
         }
         fn relay_teardown_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -2134,6 +2171,18 @@ mod tests {
         query_delay: Duration,
         /// Every `relay_focus` a `pane_fullscreen_context` query was given.
         seen_relay_focus: Mutex<Vec<Option<PaneRef>>>,
+        /// The attach `open_attach` hands out, once (`attach_relay` tests).
+        attach: Handoff,
+    }
+
+    /// A one-shot [`DualHandle`] slot (the handle is not `Debug`).
+    #[derive(Default)]
+    struct Handoff(Mutex<Option<DualHandle>>);
+
+    impl std::fmt::Debug for Handoff {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Handoff")
+        }
     }
 
     impl NoBackend {
@@ -2220,7 +2269,9 @@ mod tests {
             unimplemented!()
         }
         fn query_layout(&self, _: &str) -> anyhow::Result<LayoutSnapshot> {
-            unimplemented!()
+            // `attach_relay` reads the layout once to seed its view state and
+            // tolerates a failure; no test here depends on the answer.
+            Err(anyhow::anyhow!("no layout in this fake"))
         }
         fn query_session_size(&self, _: &str) -> anyhow::Result<(u16, u16)> {
             unimplemented!()
@@ -2252,7 +2303,12 @@ mod tests {
             }
         }
         fn open_attach(&self, _: &str, _: u16, _: u16, _: bool) -> anyhow::Result<DualHandle> {
-            unimplemented!()
+            self.attach
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("no attach staged"))
         }
         fn go_to_tab(&self, _: &str, _: u64) -> anyhow::Result<ActionAck> {
             unimplemented!()
@@ -2320,6 +2376,7 @@ mod tests {
                 session: "s".into(),
                 sender: ctrl_tx.clone(),
                 read_only: false,
+                view_only: false,
             },
         );
 
@@ -2360,6 +2417,7 @@ mod tests {
             guard,
             "s".into(),
             "conn-1".into(),
+            false,
             false,
             (24, 80),
             // No token: the periodic re-validation is not what this exercises.
@@ -3615,5 +3673,370 @@ mod tests {
             "the enter records the target's tab"
         );
         assert_torn_down(rig, "after applied toggle").await;
+    }
+
+    // ─── view_only through the real attach path ──────────────────────────────
+    //
+    // `attach_relay` itself runs: the first frame of a real `Streaming` is the
+    // `AttachReq`, and the frames after it are what the relay's inbound loop
+    // acts on. Only the backend and its sender are fakes. A read-write
+    // credential is used throughout, so the first-frame flag is the only thing
+    // that can make the relay read-only.
+
+    /// A request body that yields the given encoded frames, then stays open.
+    struct FramesBody(std::collections::VecDeque<bytes::Bytes>);
+
+    impl http_body::Body for FramesBody {
+        type Data = bytes::Bytes;
+        type Error = tonic::Status;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            match self.0.pop_front() {
+                Some(data) => std::task::Poll::Ready(Some(Ok(http_body::Frame::data(data)))),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    /// One length-prefixed, uncompressed gRPC message.
+    fn grpc_frame(kind: client_frame::Kind) -> bytes::Bytes {
+        use prost::Message;
+        let body = ClientFrame { kind: Some(kind) }.encode_to_vec();
+        let mut out = vec![0u8];
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        bytes::Bytes::from(out)
+    }
+
+    /// A receiver that blocks until the test drops its sending half.
+    struct ChannelRx(std::sync::mpsc::Receiver<MuxServerMsg>);
+
+    impl MuxReceiver for ChannelRx {
+        fn recv(&mut self) -> Option<MuxServerMsg> {
+            self.0.recv().ok()
+        }
+    }
+
+    /// What one view_only attach did, seen from outside the relay.
+    struct AttachOutcome {
+        /// Every byte sequence that reached the backend sender.
+        inputs: Vec<Vec<u8>>,
+        /// The attach's `ListSessionClients` row: (read_only, rows, cols).
+        listed: (bool, u16, u16),
+    }
+
+    /// Attach with `credential_read_only` and an `AttachReq` carrying
+    /// `view_only`, then send an input frame and a resize to 30x100.
+    async fn attach_then_input_and_resize(
+        credential_read_only: bool,
+        view_only: bool,
+    ) -> AttachOutcome {
+        use crate::proto::{AttachReq, Resize};
+
+        let sender = FakeSender::plain();
+        let inputs = sender.inputs.clone();
+        let (keep_open, rx) = std::sync::mpsc::channel::<MuxServerMsg>();
+        let backend = NoBackend::default();
+        *backend.attach.0.lock().unwrap() = Some(DualHandle {
+            sender: Box::new(sender),
+            receiver: Box::new(ChannelRx(rx)),
+            session_name: "dev".into(),
+            resumed_view: None,
+        });
+        let backends = crate::multiplexer::BackendSet::single(
+            crate::cli::BackendKind::Zellij,
+            Arc::new(backend),
+        );
+
+        let frames = [
+            client_frame::Kind::Attach(AttachReq {
+                session: "zellij:dev".into(),
+                rows: 24,
+                cols: 80,
+                view_only,
+                ..Default::default()
+            }),
+            client_frame::Kind::Input(b"ls\n".to_vec()),
+            client_frame::Kind::Resize(Resize {
+                rows: 30,
+                cols: 100,
+            }),
+        ]
+        .into_iter()
+        .map(grpc_frame)
+        .collect();
+        let decoder = tonic_prost::ProstDecoder::<ClientFrame>::new(Default::default());
+        let inbound =
+            Streaming::<ClientFrame>::new_request(decoder, FramesBody(frames), None, None);
+
+        let clients = crate::client_count::SessionClients::new();
+        let control: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let view_state: ViewStateRegistry = Arc::new(dashmap::DashMap::new());
+        let _stream = crate::relay::attach_relay(
+            inbound,
+            credential_read_only,
+            Some("tok".into()),
+            clients.clone(),
+            control,
+            view_state,
+            backends,
+        )
+        .await
+        .expect("attach_relay opens");
+
+        // Frames are handled in order, so once the resize is visible the input
+        // frame before it has been dealt with too.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let listed = loop {
+            let rows = clients.rows_for("zellij:dev", Some("tok"));
+            if let Some(row) = rows.first()
+                && (row.rows, row.cols) == (30, 100)
+            {
+                break (row.read_only, row.rows, row.cols);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the resize frame was never applied: {rows:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let inputs = inputs.lock().unwrap().clone();
+        drop(keep_open);
+        AttachOutcome { inputs, listed }
+    }
+
+    /// A read-write credential whose first frame says `view_only` is read-only:
+    /// input never reaches the sender, the resize (the viewer's own viewport,
+    /// applied on the read-only tier too) is, and the attach is listed
+    /// read-only.
+    #[tokio::test]
+    async fn view_only_first_frame_makes_a_read_write_relay_drop_input() {
+        let out = attach_then_input_and_resize(false, true).await;
+        assert!(
+            out.inputs.is_empty(),
+            "input reached the sender: {:?}",
+            out.inputs
+        );
+        assert_eq!(out.listed, (true, 30, 100));
+    }
+
+    /// The same sequence without the flag: nothing changes, input is delivered.
+    #[tokio::test]
+    async fn without_view_only_a_read_write_relay_delivers_input() {
+        let out = attach_then_input_and_resize(false, false).await;
+        assert_eq!(out.inputs, vec![b"ls\n".to_vec()]);
+        assert_eq!(out.listed, (false, 30, 100));
+    }
+
+    /// A read-only credential stays read-only when the flag is absent.
+    #[tokio::test]
+    async fn a_read_only_credential_without_view_only_still_drops_input() {
+        let out = attach_then_input_and_resize(true, false).await;
+        assert!(out.inputs.is_empty());
+        assert_eq!(out.listed, (true, 30, 100));
+    }
+
+    /// What the routed commands sent to one attach's control sender did.
+    struct RoutedOutcome {
+        /// `Ok(())` when the toggle was applied; `Err` when the relay dropped it.
+        toggle_applied: bool,
+        /// The failure the caller saw for the toggle (`Some` only when the
+        /// relay answered `Err`).
+        toggle_refusal: Option<String>,
+        /// Whether a routed `NewPane` / `NewTab` got an answer (not dropped).
+        new_pane_applied: bool,
+        new_tab_applied: bool,
+        /// Toggles and creates that reached the backend sender.
+        toggles: usize,
+        creates: usize,
+        /// Input bytes that reached the backend sender from the stream.
+        inputs: Vec<Vec<u8>>,
+    }
+
+    /// Attach through the real `attach_relay` with `credential_read_only` and an
+    /// `AttachReq` carrying `view_only`, send an `Input` frame on the stream, then
+    /// route a `ToggleFullscreen`, a `NewPane` and a `NewTab` in through the
+    /// control sender the relay registered for its connection (what the unary
+    /// RPCs do).
+    async fn attach_then_route(credential_read_only: bool, view_only: bool) -> RoutedOutcome {
+        attach_then_route_with(credential_read_only, view_only, false).await
+    }
+
+    /// [`attach_then_route`] with a sender that refuses fullscreen and tab
+    /// switches (`refuse_controls`) the way the real read-only senders do.
+    async fn attach_then_route_with(
+        credential_read_only: bool,
+        view_only: bool,
+        refuse_controls: bool,
+    ) -> RoutedOutcome {
+        use crate::proto::AttachReq;
+
+        let sender = FakeSender {
+            refuse_controls,
+            created: Some(CreatedView {
+                space_id: "ws".into(),
+                tab_id: 1,
+                pane: PaneRef::terminal(5),
+            }),
+            ..FakeSender::plain()
+        };
+        let inputs = sender.inputs.clone();
+        let toggles = sender.toggles.clone();
+        let creates = sender.creates.clone();
+        let (keep_open, rx) = std::sync::mpsc::channel::<MuxServerMsg>();
+        let backend = NoBackend::default();
+        *backend.attach.0.lock().unwrap() = Some(DualHandle {
+            sender: Box::new(sender),
+            receiver: Box::new(ChannelRx(rx)),
+            session_name: "dev".into(),
+            resumed_view: None,
+        });
+        let backends = crate::multiplexer::BackendSet::single(
+            crate::cli::BackendKind::Zellij,
+            Arc::new(backend),
+        );
+        let frames = [
+            client_frame::Kind::Attach(AttachReq {
+                session: "zellij:dev".into(),
+                rows: 24,
+                cols: 80,
+                view_only,
+                ..Default::default()
+            }),
+            client_frame::Kind::Input(b"ls\n".to_vec()),
+        ]
+        .into_iter()
+        .map(grpc_frame)
+        .collect();
+        let decoder = tonic_prost::ProstDecoder::<ClientFrame>::new(Default::default());
+        let inbound =
+            Streaming::<ClientFrame>::new_request(decoder, FramesBody(frames), None, None);
+
+        let control: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let view_state: ViewStateRegistry = Arc::new(dashmap::DashMap::new());
+        let _stream = crate::relay::attach_relay(
+            inbound,
+            credential_read_only,
+            Some("tok".into()),
+            crate::client_count::SessionClients::new(),
+            control.clone(),
+            view_state,
+            backends,
+        )
+        .await
+        .expect("attach_relay opens");
+
+        let ctrl = control
+            .iter()
+            .next()
+            .expect("the relay registered its control sender")
+            .sender
+            .clone();
+
+        let tiled = FloatingHint {
+            target_is_floating: false,
+            floating_visible: false,
+            target_is_focused_floating: false,
+        };
+        let (reply, toggle_rx) = tokio::sync::oneshot::channel();
+        ctrl.send(RelayControl::ToggleFullscreen {
+            pane: PaneRef::terminal(4),
+            hint: Some(tiled),
+            reply: Some(reply),
+        })
+        .unwrap();
+        let (reply, pane_rx) = tokio::sync::oneshot::channel();
+        ctrl.send(RelayControl::NewPane {
+            floating: false,
+            name: None,
+            direction: None,
+            reply,
+        })
+        .unwrap();
+        let (reply, tab_rx) = tokio::sync::oneshot::channel();
+        ctrl.send(RelayControl::NewTab { name: None, reply })
+            .unwrap();
+
+        let wait = Duration::from_secs(5);
+        let toggle_reply = tokio::time::timeout(wait, toggle_rx).await;
+        let toggle_applied = matches!(toggle_reply, Ok(Ok(Ok(()))));
+        let toggle_refusal = match toggle_reply {
+            Ok(Ok(Err(e))) => Some(e),
+            _ => None,
+        };
+        let new_pane_applied = matches!(tokio::time::timeout(wait, pane_rx).await, Ok(Ok(Ok(_))));
+        let new_tab_applied = matches!(tokio::time::timeout(wait, tab_rx).await, Ok(Ok(Ok(_))));
+        // The stream's input frame is handled by the same loop; give it time.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let outcome = RoutedOutcome {
+            toggle_applied,
+            toggle_refusal,
+            new_pane_applied,
+            new_tab_applied,
+            toggles: toggles.lock().unwrap().len(),
+            creates: creates.lock().unwrap().len(),
+            inputs: inputs.lock().unwrap().clone(),
+        };
+        drop(keep_open);
+        outcome
+    }
+
+    /// A read-write credential's view-only attach restricts only its own stream:
+    /// routed toggle and creates are applied, the stream's input is dropped.
+    #[tokio::test]
+    async fn view_only_attach_of_a_read_write_credential_applies_routed_controls() {
+        let out = attach_then_route(false, true).await;
+        assert!(out.toggle_applied, "routed ToggleFullscreen was dropped");
+        assert!(out.new_pane_applied, "routed NewPane was dropped");
+        assert!(out.new_tab_applied, "routed NewTab was dropped");
+        assert_eq!(out.toggles, 1);
+        assert_eq!(out.creates, 2);
+        assert!(out.inputs.is_empty(), "input reached the sender");
+    }
+
+    /// A view-only attach whose backend sender refuses fullscreen (tmux, rex)
+    /// answers the routed toggle with a failure, never a success, and nothing
+    /// is recorded as applied.
+    #[tokio::test]
+    async fn view_only_attach_with_a_refusing_sender_fails_the_routed_toggle() {
+        let out = attach_then_route_with(false, true, true).await;
+        assert!(!out.toggle_applied, "a refused toggle was reported applied");
+        let refusal = out.toggle_refusal.expect("the caller must see a failure");
+        assert!(refusal.contains("could not be sent"), "{refusal}");
+        assert_eq!(out.toggles, 0, "a refused toggle was recorded as applied");
+    }
+
+    /// Without the flag a read-write attach applies routed controls and input.
+    #[tokio::test]
+    async fn plain_read_write_attach_applies_routed_controls_and_input() {
+        let out = attach_then_route(false, false).await;
+        assert!(out.toggle_applied && out.new_pane_applied && out.new_tab_applied);
+        assert_eq!((out.toggles, out.creates), (1, 2));
+        assert_eq!(out.inputs, vec![b"ls\n".to_vec()]);
+    }
+
+    /// A read-only credential keeps dropping routed toggle and creates, with and
+    /// without `view_only`.
+    #[tokio::test]
+    async fn read_only_credential_drops_routed_controls_with_and_without_view_only() {
+        for view_only in [false, true] {
+            let out = attach_then_route(true, view_only).await;
+            assert!(
+                !out.toggle_applied,
+                "toggle applied (view_only={view_only})"
+            );
+            assert!(
+                !out.new_pane_applied,
+                "NewPane applied (view_only={view_only})"
+            );
+            assert!(
+                !out.new_tab_applied,
+                "NewTab applied (view_only={view_only})"
+            );
+            assert_eq!((out.toggles, out.creates), (0, 0));
+            assert!(out.inputs.is_empty());
+        }
     }
 }

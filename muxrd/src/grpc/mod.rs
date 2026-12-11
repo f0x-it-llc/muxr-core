@@ -2,7 +2,8 @@
 //!
 //! Surface: `GetVersion`, `Login` (public, no bearer), `AttachTerminal` (bidi
 //! relay), `ListSessions`/`GetLayout`/`GetSpaces`/`ListAgents` (typed reads),
-//! `WatchAgents` (server-streaming read over the internal event bus), the
+//! `WatchAgents` (server-streaming read over the internal event bus), `GetPaneText`
+//! (a bounded pane text read), the
 //! host-vitals RPCs `WatchVitals`/`GetVitalsHistory`/`WatchProcesses`/`SignalProcess`
 //! (over the monitor handle; `SignalProcess` is the mutating one, refused for read-only
 //! tokens), and the pane/tab/session/space mutating ops.
@@ -21,11 +22,11 @@ use crate::proto::muxr_server::Muxr;
 use crate::proto::{
     ActionAck as ProtoAck, AgentList, ClientFrame, CloseSpaceReq, CreateSessionReq, CreateSpaceReq,
     Empty, Layout, ListPushTargetsReq, ListPushTargetsResp, LoginRequest, LoginResponse,
-    NewPaneReq, NewTabReq, PaneTarget, RegisterPushTargetReq, RemovePushTargetReq, RenamePaneReq,
-    RenameSessionReq, RenameSpaceReq, RenameTabReq, ResizePaneReq, ScrollReq, SessionList,
-    SessionRef, SignalProcessRequest, SpaceList, SwitchSpaceReq, TabTarget, ToggleFullscreenReq,
-    VersionInfo, VitalsHistory, VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest,
-    WriteToPaneReq,
+    NewPaneReq, NewTabReq, PaneTarget, PaneText, PaneTextReq, RegisterPushTargetReq,
+    RemovePushTargetReq, RenamePaneReq, RenameSessionReq, RenameSpaceReq, RenameTabReq,
+    ResizePaneReq, ScrollReq, SessionClientList, SessionClientsReq, SessionList, SessionRef,
+    SignalProcessRequest, SpaceList, SwitchSpaceReq, TabTarget, ToggleFullscreenReq, VersionInfo,
+    VitalsHistory, VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest, WriteToPaneReq,
 };
 
 mod agent_ops;
@@ -115,6 +116,9 @@ pub struct MuxrService {
     monitor: Option<crate::monitor::MonitorHandle>,
     /// The server-wide caps on concurrent `WatchVitals` and `WatchProcesses` streams.
     watch_slots: monitor_ops::WatchSlots,
+    /// When each agent entered its current status, the one source of
+    /// `state_since_unix_s` on `ListAgents`, `WatchAgents` and `GetLayout`.
+    agent_since: std::sync::Arc<crate::multiplexer::AgentSince>,
 }
 
 impl Default for MuxrService {
@@ -147,6 +151,7 @@ impl MuxrService {
             update: crate::update::UpdateState::default(),
             monitor: None,
             watch_slots: monitor_ops::WatchSlots::default(),
+            agent_since: std::sync::Arc::default(),
         }
     }
 
@@ -178,6 +183,7 @@ impl MuxrService {
             update: crate::update::UpdateState::default(),
             monitor: None,
             watch_slots: monitor_ops::WatchSlots::default(),
+            agent_since: std::sync::Arc::default(),
         }
     }
 
@@ -328,6 +334,15 @@ impl Muxr for MuxrService {
         self.list_sessions_impl(request).await
     }
 
+    /// The AttachTerminal streams muxrd holds on one session. Read-only
+    /// allowed. See [`session_ops`].
+    async fn list_session_clients(
+        &self,
+        request: Request<SessionClientsReq>,
+    ) -> Result<Response<SessionClientList>, Status> {
+        self.list_session_clients_impl(request).await
+    }
+
     // ── GetLayout (C1 + BE-LAYOUT) ─────────────────────────────────────────
 
     /// Return the typed tab/pane layout for a specific session.
@@ -410,6 +425,15 @@ impl Muxr for MuxrService {
         request: Request<ToggleFullscreenReq>,
     ) -> Result<Response<ProtoAck>, Status> {
         self.toggle_pane_fullscreen_impl(request).await
+    }
+
+    /// A bounded plain-text snapshot of one pane, read without attaching.
+    /// Read-only allowed. See [`pane_ops`].
+    async fn get_pane_text(
+        &self,
+        request: Request<PaneTextReq>,
+    ) -> Result<Response<PaneText>, Status> {
+        self.get_pane_text_impl(request).await
     }
 
     // ── Tab ops (D2) ──────────────────────────────────────────────────────────

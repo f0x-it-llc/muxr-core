@@ -361,6 +361,9 @@ pub struct AgentMark {
     pub name: Option<String>,
     /// Current activity status.
     pub status: AgentStatus,
+    /// Unix second at which muxrd first observed `status`; 0 = not stamped.
+    /// Filled by [`crate::multiplexer::AgentSince`], never by a backend.
+    pub state_since_unix_s: u64,
 }
 
 /// A session-wide, source-neutral snapshot of one agent.
@@ -396,6 +399,9 @@ pub struct AgentSnapshot {
     pub change_seq: u64,
     /// Monotonic counter of the agent's last completion, when it has one.
     pub completion_seq: Option<u64>,
+    /// Unix second at which muxrd first observed `status`; 0 = not stamped.
+    /// Filled by [`crate::multiplexer::AgentSince`], never by a backend.
+    pub state_since_unix_s: u64,
 }
 
 impl AgentSnapshot {
@@ -692,6 +698,148 @@ pub enum MuxEvent {
     SwitchSession { name: String },
 }
 
+// ─── Pane text ──────────────────────────────────────────────────────────────────
+
+/// The prefix of a pane-text refusal from a backend that cannot read pane text
+/// (the [`MuxBackend::pane_text`](super::MuxBackend::pane_text) default).
+pub const PANE_TEXT_UNSUPPORTED: &str = "unsupported:";
+/// Lines a pane-text read returns when the request asks for 0.
+pub const PANE_TEXT_DEFAULT_LINES: u32 = 40;
+/// The most lines a pane-text read returns.
+pub const PANE_TEXT_MAX_LINES: u32 = 200;
+/// The most bytes of one returned line; a longer line is cut on a char boundary.
+pub const PANE_TEXT_MAX_LINE_BYTES: usize = 512;
+
+/// One pane's text as a backend read it, before [`bound_pane_text`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneTextSnapshot {
+    /// The pane's text, top to bottom, lines separated by `\n` (a `\r` before
+    /// it is dropped). Plain text is expected; escape sequences are removed
+    /// anyway.
+    pub text: String,
+    /// The pane's width in cells; 0 when unknown.
+    pub cols: u32,
+    /// The pane's height in cells; 0 when unknown.
+    pub rows: u32,
+    /// The backend kept only the end of a longer text: lines before `text`
+    /// exist that the read left out.
+    pub clipped: bool,
+}
+
+/// What a backend answered a pane-text read with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneTextRead {
+    /// The pane's text.
+    Text(PaneTextSnapshot),
+    /// The backend declined, without a transport failure: an unknown pane, a
+    /// pane of another session, or (prefix [`PANE_TEXT_UNSUPPORTED`]) a backend
+    /// that cannot read pane text at all.
+    Refused(String),
+}
+
+/// A pane's text after [`bound_pane_text`]: what goes on the wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoundedPaneText {
+    /// At most the requested number of lines, each at most
+    /// [`PANE_TEXT_MAX_LINE_BYTES`] bytes.
+    pub lines: Vec<String>,
+    /// Lines were dropped by the line limit, or a line was cut.
+    pub truncated: bool,
+}
+
+/// The number of lines a request for `max_lines` gets: 0 means
+/// [`PANE_TEXT_DEFAULT_LINES`], anything else is clamped to
+/// `1..=`[`PANE_TEXT_MAX_LINES`].
+pub fn pane_text_line_limit(max_lines: u32) -> usize {
+    let lines = if max_lines == 0 {
+        PANE_TEXT_DEFAULT_LINES
+    } else {
+        max_lines.min(PANE_TEXT_MAX_LINES)
+    };
+    lines as usize
+}
+
+/// `line` without escape sequences, control characters and trailing
+/// whitespace. A tab is kept.
+fn plain_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                // CSI: parameters and intermediates up to a final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, DCS, APC, PM, SOS: a string up to BEL or ST.
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' {
+                            break;
+                        }
+                        if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // A two-character escape: drop the ESC and its final.
+                _ => {}
+            },
+            '\t' => out.push('\t'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
+}
+
+/// `line` cut to at most `max` bytes on a char boundary; `true` when cut.
+fn cut_line(line: &mut String, max: usize) -> bool {
+    if line.len() <= max {
+        return false;
+    }
+    let mut end = max;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line.truncate(end);
+    true
+}
+
+/// Bound a backend's pane text for the wire: plain lines (no escape
+/// sequences or control characters, trailing whitespace dropped), trailing
+/// blank lines trimmed, then the last [`pane_text_line_limit`]`(max_lines)`
+/// lines, each cut to [`PANE_TEXT_MAX_LINE_BYTES`] bytes on a char boundary.
+///
+/// `truncated` is set when the line limit dropped lines, when a line was cut,
+/// and when the backend clipped its read (`snapshot.clipped`) and the answer
+/// still has room for more lines than it holds.
+pub fn bound_pane_text(snapshot: &PaneTextSnapshot, max_lines: u32) -> BoundedPaneText {
+    let limit = pane_text_line_limit(max_lines);
+    let mut lines: Vec<&str> = snapshot.text.split('\n').collect();
+    while lines.last().is_some_and(|l| plain_line(l).is_empty()) {
+        lines.pop();
+    }
+    let dropped = lines.len() > limit;
+    let kept = &lines[lines.len().saturating_sub(limit)..];
+    let mut truncated = dropped || (snapshot.clipped && kept.len() < limit);
+    let lines = kept
+        .iter()
+        .map(|l| {
+            let mut line = plain_line(l);
+            truncated |= cut_line(&mut line, PANE_TEXT_MAX_LINE_BYTES);
+            line
+        })
+        .collect();
+    BoundedPaneText { lines, truncated }
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -786,6 +934,7 @@ mod tests {
             focused: false,
             change_seq,
             completion_seq: None,
+            state_since_unix_s: 0,
         }
     }
 
@@ -841,5 +990,75 @@ mod tests {
     #[test]
     fn pane_snapshot_agent_defaults_none() {
         assert!(PaneSnapshot::default().agent.is_none());
+    }
+
+    fn text(text: &str) -> PaneTextSnapshot {
+        PaneTextSnapshot {
+            text: text.to_owned(),
+            ..PaneTextSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn pane_text_line_limit_defaults_and_clamps() {
+        assert_eq!(pane_text_line_limit(0), 40);
+        assert_eq!(pane_text_line_limit(1), 1);
+        assert_eq!(pane_text_line_limit(200), 200);
+        assert_eq!(pane_text_line_limit(201), 200);
+        assert_eq!(pane_text_line_limit(u32::MAX), 200);
+    }
+
+    #[test]
+    fn pane_text_keeps_the_last_lines_and_trims_trailing_blanks() {
+        let numbered: String = (1..=50).map(|i| format!("line {i}\n")).collect();
+        let bounded = bound_pane_text(&text(&format!("{numbered}\n   \n\n")), 0);
+        assert_eq!(bounded.lines.len(), 40);
+        assert_eq!(bounded.lines.first().unwrap(), "line 11");
+        assert_eq!(bounded.lines.last().unwrap(), "line 50");
+        assert!(bounded.truncated);
+
+        let bounded = bound_pane_text(&text("a\nb\n\n"), 10);
+        assert_eq!(bounded.lines, ["a", "b"]);
+        assert!(!bounded.truncated);
+    }
+
+    #[test]
+    fn pane_text_cuts_a_long_line_on_a_char_boundary() {
+        // 511 ASCII bytes then a 3-byte char: the cut lands before the char.
+        let long = format!("{}€tail", "x".repeat(511));
+        let bounded = bound_pane_text(&text(&long), 5);
+        assert_eq!(bounded.lines.len(), 1);
+        assert_eq!(bounded.lines[0], "x".repeat(511));
+        assert!(bounded.truncated);
+
+        let exact = "y".repeat(512);
+        let bounded = bound_pane_text(&text(&exact), 5);
+        assert_eq!(bounded.lines[0], exact);
+        assert!(!bounded.truncated);
+    }
+
+    #[test]
+    fn pane_text_strips_escapes_and_control_characters() {
+        let raw = "\u{1b}[31mred\u{1b}[0m\r\n\u{1b}]0;title\u{7}after\u{0}\tcol \n\u{1b}]8;;x\u{1b}\\link";
+        let bounded = bound_pane_text(&text(raw), 0);
+        assert_eq!(bounded.lines, ["red", "after\tcol", "link"]);
+    }
+
+    #[test]
+    fn pane_text_reports_a_clipped_read_only_when_lines_are_missing() {
+        let clipped = PaneTextSnapshot {
+            text: "a\nb".to_owned(),
+            clipped: true,
+            ..PaneTextSnapshot::default()
+        };
+        assert!(bound_pane_text(&clipped, 10).truncated);
+        assert!(!bound_pane_text(&clipped, 2).truncated);
+    }
+
+    #[test]
+    fn pane_text_of_an_empty_pane_is_no_lines() {
+        let bounded = bound_pane_text(&text("\n\n  \n"), 0);
+        assert!(bounded.lines.is_empty());
+        assert!(!bounded.truncated);
     }
 }

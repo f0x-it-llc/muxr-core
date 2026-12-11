@@ -17,6 +17,9 @@
 //!   - attach eviction registry (`AttachReq.client_instance_id`): who evicts
 //!     whom, and that a torn-down relay never removes its successor's slot
 //!   - `TokenIdentity`: stable per token, distinct across tokens, redacted
+//!   - `GetPaneText` bounds (`bound_pane_text`, `pane_text_line_limit`): 0 means
+//!     40, the 200-line clamp, the 512-byte cut on a char boundary, and the
+//!     `unsupported:` refusal prefix
 
 // ─── validate_session_name ────────────────────────────────────────────────────
 
@@ -748,6 +751,67 @@ mod attach_eviction {
     }
 }
 
+// ─── GetPaneText bounds ───────────────────────────────────────────────────────
+
+mod pane_text {
+    use muxrd::multiplexer::{
+        PANE_TEXT_UNSUPPORTED, PaneTextSnapshot, bound_pane_text, pane_text_line_limit,
+    };
+
+    fn lines(n: usize) -> PaneTextSnapshot {
+        PaneTextSnapshot {
+            text: (1..=n).map(|i| format!("{i}\n")).collect(),
+            cols: 80,
+            rows: 24,
+            clipped: false,
+        }
+    }
+
+    #[test]
+    fn zero_max_lines_means_forty() {
+        assert_eq!(pane_text_line_limit(0), 40);
+        let bounded = bound_pane_text(&lines(41), 0);
+        assert_eq!(bounded.lines.len(), 40);
+        assert_eq!(bounded.lines[0], "2");
+        assert!(bounded.truncated);
+    }
+
+    #[test]
+    fn max_lines_is_clamped_to_one_through_two_hundred() {
+        assert_eq!(pane_text_line_limit(1), 1);
+        assert_eq!(pane_text_line_limit(999), 200);
+        assert_eq!(bound_pane_text(&lines(500), 999).lines.len(), 200);
+        let one = bound_pane_text(&lines(3), 1);
+        assert_eq!(one.lines, ["3"]);
+        assert!(one.truncated);
+    }
+
+    #[test]
+    fn a_line_is_cut_to_512_bytes_on_a_char_boundary() {
+        // 4-byte chars: 512 is a boundary after 128 of them.
+        let wide = PaneTextSnapshot {
+            text: "🦀".repeat(200),
+            ..PaneTextSnapshot::default()
+        };
+        let bounded = bound_pane_text(&wide, 0);
+        assert_eq!(bounded.lines[0], "🦀".repeat(128));
+        assert!(bounded.truncated);
+        // 3-byte chars: 512 falls inside the 171st, so the cut keeps 170.
+        let euro = PaneTextSnapshot {
+            text: "€".repeat(200),
+            ..PaneTextSnapshot::default()
+        };
+        let bounded = bound_pane_text(&euro, 0);
+        assert_eq!(bounded.lines[0].len(), 510);
+        assert!(bounded.lines[0].chars().all(|c| c == '€'));
+    }
+
+    #[test]
+    fn the_unsupported_prefix_is_stable() {
+        assert_eq!(PANE_TEXT_UNSUPPORTED, "unsupported:");
+    }
+}
+
 // ─── Helper ────────────────────────────────────────────────────────────────────
 
 /// Decode a PEM-encoded certificate to its raw DER bytes.
@@ -763,4 +827,118 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     base64::engine::general_purpose::STANDARD
         .decode(b64.as_bytes())
         .ok()
+}
+
+// ─── ListSessionClients registry ──────────────────────────────────────────────
+
+mod session_client_rows {
+    use muxrd::client_count::SessionClients;
+
+    const SESSION: &str = "zellij:dev";
+
+    /// Two attaches are both listed with their own sizes, a resize changes only
+    /// its own row, and a dropped guard removes its row.
+    #[test]
+    fn rows_follow_resize_and_teardown() {
+        let clients = SessionClients::new();
+        let a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let b = clients.attach_detailed(SESSION, Some("tok-b"), true, 30, 100);
+
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(rows.len(), 2);
+        let sizes: Vec<_> = rows.iter().map(|r| (r.cols, r.rows)).collect();
+        assert!(sizes.contains(&(80, 24)) && sizes.contains(&(100, 30)));
+
+        a.set_size(50, 132);
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert!(rows.iter().any(|r| (r.cols, r.rows) == (132, 50)));
+        assert!(rows.iter().any(|r| (r.cols, r.rows) == (100, 30)));
+
+        drop(a);
+        let rows = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read_only);
+        drop(b);
+        assert!(clients.rows_for(SESSION, None).is_empty());
+        assert_eq!(clients.count(SESSION), 0);
+    }
+
+    /// is_caller is true exactly for rows made with the calling token, and a
+    /// read-only caller sees every row.
+    #[test]
+    fn is_caller_matches_the_calling_token_only() {
+        let clients = SessionClients::new();
+        let _a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let _b = clients.attach_detailed(SESSION, Some("tok-b"), true, 24, 80);
+
+        let as_a = clients.rows_for(SESSION, Some("tok-a"));
+        assert_eq!(as_a.len(), 2);
+        assert_eq!(as_a.iter().filter(|r| r.is_caller).count(), 1);
+        assert!(
+            as_a.iter()
+                .find(|r| r.is_caller)
+                .is_some_and(|r| !r.read_only)
+        );
+
+        let as_b = clients.rows_for(SESSION, Some("tok-b"));
+        assert_eq!(as_b.len(), 2);
+        assert!(
+            as_b.iter()
+                .find(|r| r.is_caller)
+                .is_some_and(|r| r.read_only)
+        );
+
+        assert!(clients.rows_for(SESSION, None).iter().all(|r| !r.is_caller));
+    }
+
+    /// Another session's rows never appear, an unknown session is empty, and a
+    /// plain `attach` (no record) is counted but not listed.
+    #[test]
+    fn rows_are_per_session() {
+        let clients = SessionClients::new();
+        let _a = clients.attach_detailed(SESSION, Some("tok-a"), false, 24, 80);
+        let _o = clients.attach_detailed("tmux:other", Some("tok-a"), false, 40, 120);
+        let _p = clients.attach(SESSION);
+
+        assert_eq!(clients.rows_for(SESSION, None).len(), 1);
+        assert_eq!(clients.rows_for("tmux:other", None)[0].cols, 120);
+        assert!(clients.rows_for("zellij:none", None).is_empty());
+        assert_eq!(clients.count(SESSION), 2);
+    }
+}
+
+// ─── View-only attach ─────────────────────────────────────────────────────────
+
+mod view_only_attach {
+    use muxrd::client_count::SessionClients;
+    use muxrd::proto::AttachReq;
+    use muxrd::relay::effective_read_only;
+
+    fn req(view_only: bool) -> AttachReq {
+        AttachReq {
+            session: "zellij:dev".into(),
+            view_only,
+            ..Default::default()
+        }
+    }
+
+    /// The flag only narrows: a read-only credential stays read-only without it.
+    #[test]
+    fn read_only_token_stays_read_only_without_the_flag() {
+        assert!(effective_read_only(true, &req(false)));
+        assert!(effective_read_only(true, &req(true)));
+        assert!(!effective_read_only(false, &req(false)));
+        assert!(effective_read_only(false, &req(true)));
+    }
+
+    /// A view-only attach by a read-write credential is listed read-only.
+    #[test]
+    fn view_only_attach_is_listed_read_only() {
+        let clients = SessionClients::new();
+        let ro = effective_read_only(false, &req(true));
+        let _g = clients.attach_detailed("zellij:dev", Some("tok"), ro, 24, 80);
+        let rows = clients.rows_for("zellij:dev", Some("tok"));
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read_only);
+    }
 }

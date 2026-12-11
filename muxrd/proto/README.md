@@ -14,9 +14,9 @@ the rules that need more than a line and the ones several RPCs share.
 | `muxr/v1/auth.proto` | `LoginRequest`, `LoginResponse`, `TokenInfo`, `TokenList`, `CreateTokenReq`, `RevokeTokenReq` |
 | `muxr/v1/push.proto` | `RegisterPushTargetReq`, `ListPushTargetsReq`, `PushTargetInfo`, `ListPushTargetsResp`, `RemovePushTargetReq` |
 | `muxr/v1/terminal.proto` | `ClientFrame`, `ServerFrame`, `AttachReq`, `Resize`, `MouseKind`, `MouseInput`, `ControlEvent` |
-| `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq` |
+| `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq`, `SessionClientsReq`, `SessionClientList`, `SessionClient` |
 | `muxr/v1/layout.proto` | `Layout`, `TabMsg`, `PaneMsg` |
-| `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq` |
+| `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq`, `PaneTextReq`, `PaneText` |
 | `muxr/v1/tab.proto` | `NewTabReq`, `RenameTabReq` |
 | `muxr/v1/space.proto` | `Space`, `SpaceList`, `SwitchSpaceReq`, `CreateSpaceReq`, `RenameSpaceReq`, `CloseSpaceReq` |
 | `muxr/v1/agent.proto` | `AgentStatus`, `AgentMark`, `AgentMsg`, `AgentSummary`, `AgentList`, `AgentEvent` |
@@ -71,8 +71,10 @@ a client can disable the controls the server would refuse.
 A **read-only** token may:
 
 - call every read: `ListSessions`, `GetLayout`, `GetSpaces`, `ListAgents`,
-  `WatchAgents`, `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` (command
-  lines empty, see [Host vitals](#host-vitals));
+  `WatchAgents`, `GetPaneText` (see [Pane text](#pane-text)), `ListSessionClients` (see
+  [Session clients](#session-clients)), `WatchVitals`,
+  `GetVitalsHistory`, `WatchProcesses` (command lines empty, see
+  [Host vitals](#host-vitals));
 - navigate its own view: `GoToTab`, `FocusPane`, `ScrollPane`,
   `SwitchSpace`;
 - `AttachTerminal`, resume hints included (see [Resume hints](#resume-hints)).
@@ -112,8 +114,13 @@ ignore values it does not know.
 | `push-notifications` | The server has a notification relay configured; `notification_relay_url` names it. | Push is unsupported. |
 | `agents` | At least one served backend reports agents: `ListAgents` can return entries, and `PaneMsg.agent` and `SessionInfo.agents` may be set. | `ListAgents` answers empty and those fields stay unset. |
 | `agents-stream` | `WatchAgents` delivers live agent changes. | `WatchAgents` sends its one snapshot and ends; poll `ListAgents` instead. |
+| `agent-state-since` | At least one served backend reports agents: `AgentMsg.state_since_unix_s` and `AgentMark.state_since_unix_s` are filled (see [Time in state](#agent-state-since)). | Both fields are 0; show no duration. |
 | `split-direction` | Every enabled backend honours `NewPaneReq.direction`: `RIGHT` puts the new pane to the right of the pane it splits, `DOWN` below it. | The field is ignored and the backend places the pane itself. |
+| `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
+| `session-clients` | Always: `ListSessionClients` is served (see [Session clients](#session-clients)). | Do not call `ListSessionClients`. |
+| `attach-view-only` | Always: `AttachReq.view_only` is honoured (see [View-only attach](#view-only-attach)). | Do not offer view-only attach: an older daemon ignores field 8 and attaches read-write. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
+| `signals-extended` | Host monitoring is on and `SignalProcess` accepts `PROCESS_SIGNAL_STOP`, `CONT`, `QUIT`, `USR1` and `USR2` as well as `TERM`, `KILL`, `INT` and `HUP`. Always advertised together with `host-vitals`. | Send only `TERM`, `KILL`, `INT` or `HUP`. An older daemon answers the five new values with `INVALID_ARGUMENT`. |
 
 `NewPaneReq.direction` (`SplitDirection`) picks where a new tiled pane goes
 relative to the pane it splits. `UNSPECIFIED` (the default) keeps the
@@ -243,8 +250,9 @@ for equality.
 therefore enumerate the daemon's spaces with `GetSpaces` and read the tab
 and pane **structure** of every one of them through `space_id`, not just the
 space its own connection is viewing; the `NOT_FOUND` answer also tells it
-which ids exist. Pane **content** still needs an attach, and nothing on
-this path mutates or moves focus. `GetLayout` and `GetSpaces` are one
+which ids exist. Pane **content** is available through an attach or
+through `GetPaneText`, under the rule stated in [Pane text](#pane-text),
+and nothing on this path mutates or moves focus. `GetLayout` and `GetSpaces` are one
 disclosure surface and must agree: do not add a read-only rejection to one
 without revisiting the other. `ListAgents` and `WatchAgents` belong to the
 same surface (agent kinds, names, titles and summaries are structure, not
@@ -309,6 +317,116 @@ without a hint can never silently send a floating pane down the tiled path.
 `target_is_focused_floating` is true only when the target is the focused,
 visible floating pane (`target_is_floating && floating_visible &&
 is_focused`).
+
+## Pane text
+
+`GetPaneText` (`PaneTextReq` → `PaneText`) reads a bounded plain-text
+snapshot of one pane without attaching to it: no client is created, and no
+focus moves and nothing is resized on any backend. It is advertised by the
+`pane-text` capability and is a read, permitted for read-only tokens. A
+read-only token can read the visible text of every non-plugin pane of a
+session on zellij, herdr and rex, where a read-only attach can already
+navigate to every pane; on tmux a read-only token can read only the panes
+the read-only attach shows: the active window, or only its zoomed pane,
+because a read-only tmux attach cannot change windows or unzoom (any other
+pane, or one the layout does not list, is answered `ok = false`). Read-write tokens can
+read any non-plugin pane. Pane text is session-wide: it is not scoped to the
+caller's herdr space.
+
+- `PaneTextReq.session` is a `SessionRef`. `session` is resolved and
+  checked exactly as for `GetLayout`; `connection_id` follows the
+  [Routing](#routing) rules but never selects a relay, because the pane is
+  addressed by its id and the read moves nothing; `space_id` is ignored.
+- `pane_id` is `GetLayout`'s `PaneMsg.id`. A plugin pane (`is_plugin =
+  true`), which `GetLayout` never lists, is refused with `ok = false`.
+- `max_lines` counts lines from the bottom of the pane: 0 means 40, and
+  anything else is clamped to 1..=200.
+
+The answer's `lines` are the pane's last visible lines, top to bottom, as
+plain text: escape sequences and control characters are removed (a tab is
+kept), trailing whitespace is dropped and trailing blank lines are trimmed,
+so an empty pane answers `ok = true` with no lines. Each line is at most 512
+bytes, cut on a character boundary. `truncated` is true when lines past
+`max_lines` were left out or a line was cut. `cols` and `rows` are the pane's
+size in cells; 0 when the backend did not report it.
+
+`ok = false` means nothing was read; `error` says why. A pane the session
+does not hold is such an answer, not a status. A backend that cannot read
+pane text answers `ok = false` with `error` starting `unsupported:`. A
+missing `session` or a malformed session id answers `INVALID_ARGUMENT`, an
+unknown session `NOT_FOUND`, and a backend failure a terse `INTERNAL`.
+
+| Backend | Answers with | How it reads |
+|---|---|---|
+| zellij | text | the `DumpScreen` action of that pane's viewport, without a file path, over a non-attached CLI connection; the pane's size from the session's layout |
+| tmux | text | `capture-pane -p` on the pane, after checking that the session holds it |
+| rex | text | the terminal's `com.superlogical.terminal.format` output as `text`, read from its end, and its `com.superlogical.terminal.size`, on the connection that joins no session |
+| herdr | text | `pane.read` with source `visible` on the JSON control socket, which attaches nothing and moves no focus; `cols` and `rows` are 0 (the answer has no size). A herdr without `pane.read` answers `ok = false` with `unsupported:` |
+
+## Writing to a pane
+
+`WriteToPane` (`WriteToPaneReq` -> `ActionAck`) sends bytes to a pane's
+terminal. It needs no attach on zellij, tmux, rex or herdr. On herdr it is
+herdr's `pane.send_text`: the bytes reach the pane raw (ESC, CR and Ctrl-C
+included) and herdr's focus does not move. herdr takes **text only**: bytes
+that are not valid UTF-8 answer `ok = false` (`error` says herdr accepts text
+only) and nothing is sent. A herdr without `pane.send_text` answers
+`ok = false` with an `unsupported` error, as does a plugin pane ref; an
+unknown pane is `ok = false` too.
+
+## Session clients
+
+`ListSessionClients` (`SessionClientsReq` -> `SessionClientList`) lists the
+terminal attaches muxrd holds on one session. It is advertised by the
+`session-clients` capability and is a read, permitted for read-only tokens.
+A read-only token sees only its own attaches (rows with `is_caller = true`;
+a read-only caller with no attach of its own gets an empty list). "Own"
+means attaches made with the same token, so holders of one shared read-only
+token see each other's attaches, and `is_caller` does not mean "this
+connection". A read-write token sees all muxrd attaches on the
+session.
+
+- `SessionClientsReq.session` is a `SessionRef`; only `session` is read. It is
+  resolved as for `GetLayout`: a missing `session` or a malformed session id
+  answers `INVALID_ARGUMENT`. A session that does not exist, or that has no
+  attach through muxrd, answers an empty list, not an error.
+- Every `AttachTerminal` stream is listed, on every backend. Native
+  multiplexer clients (a terminal attached to the session without muxrd) are
+  **not** listed, and `SessionInfo.connected_clients` keeps its meaning (the
+  same count of muxrd attaches).
+- Rows of other sessions never appear. Rows are ordered oldest attach first.
+
+Each `SessionClient` is `cols` and `rows` (the client's current terminal
+size, following its `Resize` frames; the same floored size the backend
+uses), `read_only` (the attach's credential is read-only), `is_caller` (the
+attach was made with the same session token, that is the same login, as this
+call) and `attached_unix_s` (the wall-clock second the attach registered).
+A row disappears when its stream ends, whatever the reason.
+
+Clients are anonymous apart from `is_caller`: rows carry **no token name**,
+because muxrd cannot resolve a login to its token's name.
+
+## View-only attach
+
+`AttachReq.view_only` (field 8, `bool`) asks for a watch-only attach with a
+read-write credential. The attach is opened exactly as a read-only
+credential's attach is on every backend (tmux `-r`; rex without block
+ownership or terminal resize; zellij and herdr render-only: input and
+non-wheel mouse frames dropped), and `ListSessionClients` lists it with
+`read_only = true`.
+
+Unary RPCs made with the same credential keep the credential's rights. A
+unary RPC that names the view-only attach's own `connection_id` is carried
+out by that attach's read-only backend client: creates apply, and so does
+the fullscreen toggle on zellij and herdr; tmux and rex refuse the
+fullscreen toggle with `ok:false`; tab and pane moves behave as on a
+read-only attach (tmux refuses them, rex moves only that view). A request
+without a matching `connection_id` is never routed to a view-only attach.
+
+The flag never widens anything: a read-only credential's attach is view-only
+whatever the flag says. A daemon without the `attach-view-only` capability
+ignores field 8 and attaches **read-write**, so a client must offer
+view-only attach only when the capability is present.
 
 ## Closing a space
 
@@ -398,6 +516,21 @@ completion. proto3 cannot tell 0 from unset, and an agent that has never
 completed has no completion counter, so `has_completion_seq` is its
 presence flag: read `completion_seq` only when `has_completion_seq` is true.
 
+<a id="agent-state-since"></a>
+### Time in state
+
+`AgentMsg.state_since_unix_s` is the Unix second (server wall clock) at
+which muxrd first saw the agent in its current status; a client shows
+"needs you - 2m" as its own clock minus this value. `0` means unknown. It is
+"since muxrd saw it", not the agent's own clock: an agent already in a status
+when muxrd starts, or when a backend is first polled, is stamped at that
+observation. The stamp changes only when the status (or the agent's kind)
+changes, never on a title, summary or output change, and an agent that leaves
+the inventory and returns is stamped afresh. `ListAgents`, the `WatchAgents`
+events and the `AgentMark` on `GetLayout`'s `PaneMsg.agent` carry the same
+value for the same agent. Advertised by the `agent-state-since` capability;
+the field is additive, so older clients ignore it.
+
 ## Host vitals
 
 `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess`
@@ -428,8 +561,13 @@ mostly NaN until the rings fill.
 
 `SignalProcess` answers `PERMISSION_DENIED` for a read-only token,
 `FAILED_PRECONDITION` when monitoring is off, and `INVALID_ARGUMENT` for pid 0
-or an unspecified or unknown signal. A target that is not found, has changed since it was
-listed (start time), is not allowed (pid 1, muxrd itself, a thread id) or
+or an unspecified or unknown signal. The signals are `TERM`, `KILL`, `INT`
+and `HUP`, plus `STOP`, `CONT`, `QUIT`, `USR1` and `USR2` (capability
+`signals-extended`, advertised whenever `host-vitals` is). A client gates the
+five new values on that capability, because an older daemon answers them with
+`INVALID_ARGUMENT`; it must not send one to probe support. A target that is not
+found, has changed since it was listed (start time), is not allowed (pid 1,
+muxrd itself, a thread id) or
 is refused by the operating system comes back as `ActionAck{ok: false}` with
 display-only error text: a client treats any `ok: false` as "not signalled"
 and must not parse the text. `ok: true` means the signal was sent, not that

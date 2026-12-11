@@ -980,6 +980,7 @@ mod tests {
                 session: "herdr:herdr".to_owned(),
                 sender: tx,
                 read_only: false,
+                view_only: false,
             },
         );
         // Exact match resolves.

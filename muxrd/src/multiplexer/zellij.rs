@@ -26,7 +26,8 @@ use crate::{actions, ipc, query};
 
 use super::types::{
     ActionAck, FullscreenHint, LayoutSnapshot, MuxEvent, MuxMouseKind, MuxServerMsg,
-    PaneFullscreenContext, PaneRef, PaneSnapshot, ResizeDir, ResizeKind, ScrollDir, TabSnapshot,
+    PaneFullscreenContext, PaneRef, PaneSnapshot, PaneTextRead, PaneTextSnapshot, ResizeDir,
+    ResizeKind, ScrollDir, TabSnapshot, UnknownSession,
 };
 use super::{DualHandle, MuxBackend, MuxReceiver, MuxSender};
 
@@ -368,6 +369,32 @@ impl MuxBackend for ZellijBackend {
         actions::write_to_pane(session, to_pane_id(pane), bytes)
     }
 
+    fn supports_pane_text(&self) -> bool {
+        true
+    }
+
+    fn pane_text(&self, session: &str, pane: PaneRef) -> Result<PaneTextRead> {
+        // The layout read (ListTabs + ListPanes, no attach) confirms the pane
+        // is in this session and supplies its size; the dump then reads its
+        // viewport over the same non-attached CLI connection. A session with
+        // no socket is unknown, which GetPaneText answers NOT_FOUND.
+        ipc::validate_session_name(session).map_err(|e| anyhow!(e))?;
+        if !ipc::session_socket_path(session).exists() {
+            return Err(anyhow::Error::new(UnknownSession::new(session)));
+        }
+        let snapshot = self.query_layout(session)?;
+        let Some(size) = pane_size(&snapshot, pane) else {
+            return Ok(PaneTextRead::Refused(format!(
+                "pane {} is not in session '{session}'",
+                pane.id
+            )));
+        };
+        Ok(pane_text_from_dump(
+            actions::dump_screen(session, to_pane_id(pane))?,
+            size,
+        ))
+    }
+
     fn focus_pane(&self, session: &str, pane: PaneRef) -> Result<ActionAck> {
         actions::focus_pane(session, to_pane_id(pane))
     }
@@ -529,6 +556,34 @@ impl MuxBackend for ZellijBackend {
     fn backend_version(&self) -> String {
         reported_zellij_version(super::detect::detected_zellij_version())
     }
+}
+
+/// `(cols, rows)` of `pane` in `snapshot`, or `None` when the snapshot does
+/// not hold it.
+fn pane_size(snapshot: &LayoutSnapshot, pane: PaneRef) -> Option<(u32, u32)> {
+    snapshot
+        .tabs
+        .iter()
+        .flat_map(|t| &t.panes)
+        .find(|p| p.id == pane.id && p.is_plugin == pane.is_plugin)
+        .map(|p| (p.cols, p.rows))
+}
+
+/// A `DumpScreen` ack as a pane-text read: its `Log` lines are the text, a
+/// failed ack (`LogError`) is a refusal.
+fn pane_text_from_dump(ack: ActionAck, (cols, rows): (u32, u32)) -> PaneTextRead {
+    if !ack.ok {
+        return PaneTextRead::Refused(
+            ack.error
+                .unwrap_or_else(|| "zellij refused the screen dump".to_owned()),
+        );
+    }
+    PaneTextRead::Text(PaneTextSnapshot {
+        text: ack.info.unwrap_or_default(),
+        cols,
+        rows,
+        clipped: false,
+    })
 }
 
 /// The zellij version reported to clients: the installed binary's version
@@ -714,6 +769,86 @@ mod tests {
         use super::super::SplitDirection;
         assert_eq!(to_split_direction(SplitDirection::Right), Direction::Right);
         assert_eq!(to_split_direction(SplitDirection::Down), Direction::Down);
+    }
+
+    fn layout_with(panes: Vec<PaneSnapshot>) -> LayoutSnapshot {
+        LayoutSnapshot {
+            tabs: vec![TabSnapshot {
+                panes,
+                ..TabSnapshot::default()
+            }],
+        }
+    }
+
+    fn sized(id: u32, is_plugin: bool, cols: u32, rows: u32) -> PaneSnapshot {
+        PaneSnapshot {
+            id,
+            is_plugin,
+            cols,
+            rows,
+            ..PaneSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn pane_size_matches_id_and_kind() {
+        let snap = layout_with(vec![sized(1, true, 10, 1), sized(1, false, 80, 24)]);
+        assert_eq!(pane_size(&snap, PaneRef::terminal(1)), Some((80, 24)));
+        assert_eq!(pane_size(&snap, PaneRef::plugin(1)), Some((10, 1)));
+        assert_eq!(pane_size(&snap, PaneRef::terminal(2)), None);
+    }
+
+    #[test]
+    fn a_dump_ack_becomes_the_pane_text_or_a_refusal() {
+        let read = pane_text_from_dump(
+            ActionAck {
+                ok: true,
+                error: None,
+                info: Some("$ echo hi\nhi".to_owned()),
+            },
+            (80, 24),
+        );
+        assert_eq!(
+            read,
+            PaneTextRead::Text(PaneTextSnapshot {
+                text: "$ echo hi\nhi".to_owned(),
+                cols: 80,
+                rows: 24,
+                clipped: false,
+            })
+        );
+        let empty = pane_text_from_dump(
+            ActionAck {
+                ok: true,
+                error: None,
+                info: None,
+            },
+            (1, 1),
+        );
+        assert!(matches!(empty, PaneTextRead::Text(ref t) if t.text.is_empty()));
+        let refused = pane_text_from_dump(
+            ActionAck {
+                ok: false,
+                error: Some("No such pane".to_owned()),
+                info: None,
+            },
+            (80, 24),
+        );
+        assert_eq!(refused, PaneTextRead::Refused("No such pane".to_owned()));
+    }
+
+    #[test]
+    fn zellij_reads_pane_text() {
+        assert!(ZellijBackend.supports_pane_text());
+    }
+
+    #[test]
+    fn pane_text_of_a_session_with_no_socket_is_an_unknown_session() {
+        let session = format!("muxrd-no-such-session-{}", std::process::id());
+        let err = ZellijBackend
+            .pane_text(&session, PaneRef::terminal(0))
+            .unwrap_err();
+        assert!(UnknownSession::in_chain(&err), "{err:#}");
     }
 
     #[test]

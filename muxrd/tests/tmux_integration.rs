@@ -40,6 +40,7 @@
 //! | `new_floating_pane_follows_the_version` | `new_pane(floating)`: a floating pane on 3.7+, an honest failed ack below |
 //! | `toggle_fullscreen_flips_zoom` | `toggle_pane_fullscreen` sets and clears `is_fullscreen` / `fullscreen_active` |
 //! | `write_to_pane_reaches_the_shell` | `write_to_pane` bytes run in the pane (`capture-pane -p`) |
+//! | `pane_text_reads_an_unfocused_pane_without_side_effects` | `pane_text` of a pane that printed a marker; focus, sizes and clients unchanged |
 //! | `attach_renders_resizes_and_takes_input` | `open_attach`: alternate screen, `send_resize`, `send_input_bytes` |
 //! | `read_only_attach_never_changes_the_pane` | a read-only attach drops input and wheel, refuses focus changes |
 //! | `wheel_follows_the_mouse_option` | `send_mouse` with `mouse off` (dropped) and `mouse on` (copy mode) |
@@ -69,7 +70,8 @@ use muxrd::multiplexer::tmux::commands::Tmux;
 use muxrd::multiplexer::tmux::paths::{TMUX_BIN_ENV, TMUX_SOCKET_ENV, TmuxVersion};
 use muxrd::multiplexer::{
     AgentStatus, FullscreenHint, LayoutSnapshot, MuxBackend, MuxMouseKind, MuxReceiver,
-    MuxServerMsg, PaneRef, PaneSnapshot, SplitDirection, TmuxBackend, spawn_tmux_event_kernel,
+    MuxServerMsg, PaneRef, PaneSnapshot, PaneTextRead, SplitDirection, TmuxBackend,
+    bound_pane_text, spawn_tmux_event_kernel,
 };
 
 // ─── constants ──────────────────────────────────────────────────────────────────
@@ -311,6 +313,29 @@ impl Server {
     /// The visible text of `pane` (`capture-pane -p`).
     fn capture(&self, pane: u32) -> String {
         self.tmux(&["capture-pane", "-p", "-t", &format!("%{pane}")])
+    }
+
+    /// Every pane of `session` with its focus and size, one per line: what a
+    /// read must leave as it found it.
+    fn focus_and_sizes(&self, session: &str) -> String {
+        self.tmux(&[
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            "#{pane_id} active=#{pane_active} window_active=#{window_active} \
+             #{pane_width}x#{pane_height} zoomed=#{window_zoomed_flag}",
+        ])
+    }
+
+    /// Every client attached to this server, control-mode ones included.
+    fn clients(&self) -> Vec<String> {
+        let out = self.run(&["list-clients", "-F", "#{client_name}"]);
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Expand `format` against `pane`.
@@ -879,6 +904,74 @@ fn write_to_pane_reaches_the_shell() {
             .any(|l| l == "MARK_4242")),
         "MARK_4242 not in the pane:\n{}",
         server.capture(pane)
+    );
+}
+
+#[test]
+#[ignore = "needs tmux 3.5a or newer; owns a private tmux server"]
+fn pane_text_reads_an_unfocused_pane_without_side_effects() {
+    let server = Server::start();
+    let session = server.session("text");
+    let pane = server.first_pane(&session);
+    // The typed line does not contain the printed text, so finding it proves
+    // the shell printed it.
+    server.type_into(&session, pane, b"printf '%s_%s\\n' PANE 7777\r");
+    assert!(
+        wait_until(WAIT, || server
+            .capture(pane)
+            .lines()
+            .any(|l| l == "PANE_7777")),
+        "PANE_7777 not in the pane:\n{}",
+        server.capture(pane)
+    );
+    // A second pane takes the focus, so the read is of an unfocused pane.
+    let other = server.split(&session);
+    assert_ne!(other, pane);
+    let before = server.focus_and_sizes(&session);
+    let clients_before = server.clients();
+    assert!(
+        before.contains(&format!("%{other} active=1")),
+        "the split pane is not focused:\n{before}"
+    );
+
+    let read = server
+        .backend
+        .pane_text(&session, PaneRef::terminal(pane))
+        .expect("pane_text");
+    let PaneTextRead::Text(snapshot) = read else {
+        panic!("pane_text refused: {read:?}");
+    };
+    let window = server.pane(&session, pane).expect("the pane is listed");
+    assert_eq!((snapshot.cols, snapshot.rows), (window.cols, window.rows));
+    let bounded = bound_pane_text(&snapshot, 0);
+    assert!(
+        bounded.lines.iter().any(|l| l == "PANE_7777"),
+        "PANE_7777 not in the read: {:?}",
+        bounded.lines
+    );
+    assert!(
+        bounded.lines.last().is_some_and(|l| !l.trim().is_empty()),
+        "trailing blank lines are trimmed: {:?}",
+        bounded.lines
+    );
+
+    assert_eq!(
+        server.focus_and_sizes(&session),
+        before,
+        "the read moved focus or resized a pane"
+    );
+    assert_eq!(server.clients(), clients_before, "the read added a client");
+
+    // A pane id of another session is refused, not read.
+    let elsewhere = server.session("text-other");
+    let foreign = server.first_pane(&elsewhere);
+    let read = server
+        .backend
+        .pane_text(&session, PaneRef::terminal(foreign))
+        .expect("pane_text");
+    assert!(
+        matches!(&read, PaneTextRead::Refused(why) if why.contains("is not in session")),
+        "{read:?}"
     );
 }
 
