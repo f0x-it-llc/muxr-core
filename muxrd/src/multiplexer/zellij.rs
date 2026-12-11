@@ -27,7 +27,7 @@ use crate::{actions, ipc, query};
 use super::types::{
     ActionAck, FullscreenHint, LayoutSnapshot, MuxEvent, MuxMouseKind, MuxServerMsg,
     PaneFullscreenContext, PaneRef, PaneSnapshot, PaneTextRead, PaneTextSnapshot, ResizeDir,
-    ResizeKind, ScrollDir, TabSnapshot,
+    ResizeKind, ScrollDir, TabSnapshot, UnknownSession,
 };
 use super::{DualHandle, MuxBackend, MuxReceiver, MuxSender};
 
@@ -376,7 +376,12 @@ impl MuxBackend for ZellijBackend {
     fn pane_text(&self, session: &str, pane: PaneRef) -> Result<PaneTextRead> {
         // The layout read (ListTabs + ListPanes, no attach) confirms the pane
         // is in this session and supplies its size; the dump then reads its
-        // viewport over the same non-attached CLI connection.
+        // viewport over the same non-attached CLI connection. A session with
+        // no socket is unknown, which GetPaneText answers NOT_FOUND.
+        ipc::validate_session_name(session).map_err(|e| anyhow!(e))?;
+        if !ipc::session_socket_path(session).exists() {
+            return Err(anyhow::Error::new(UnknownSession::new(session)));
+        }
         let snapshot = self.query_layout(session)?;
         let Some(size) = pane_size(&snapshot, pane) else {
             return Ok(PaneTextRead::Refused(format!(
@@ -835,6 +840,15 @@ mod tests {
     #[test]
     fn zellij_reads_pane_text() {
         assert!(ZellijBackend.supports_pane_text());
+    }
+
+    #[test]
+    fn pane_text_of_a_session_with_no_socket_is_an_unknown_session() {
+        let session = format!("muxrd-no-such-session-{}", std::process::id());
+        let err = ZellijBackend
+            .pane_text(&session, PaneRef::terminal(0))
+            .unwrap_err();
+        assert!(UnknownSession::in_chain(&err), "{err:#}");
     }
 
     #[test]
