@@ -33,8 +33,9 @@
 //! `Increase` is `-R` and `Decrease` is `-L`.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -47,6 +48,8 @@ use crate::multiplexer::types::{ResizeDir, ResizeKind};
 const RUN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes sent per `send-keys -H` invocation.
 const HEX_CHUNK: usize = 256;
+/// tmux's refusal of `send-keys` whose target client is read-only.
+const READ_ONLY_CLIENT: &str = "client is read-only";
 /// Cells moved per `resize-pane`.
 const RESIZE_STEP: &str = "5";
 /// The record marker line.
@@ -428,14 +431,32 @@ impl Tmux {
     /// Run `tmux -L <name>|-S <path> <args>` with a 5 s timeout (the child is killed on
     /// expiry). stdout and stderr are captured; decode them lossily.
     pub fn run(&self, args: &[&str]) -> Result<Output> {
+        self.run_with(args, None)
+    }
+
+    /// [`Self::run`] with `input` on the child's stdin, written by its own
+    /// thread so a child that never reads cannot block the deadline.
+    fn run_with(&self, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
         let mut child = Command::new(&self.bin)
             .args(self.socket.base_args())
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("spawn {:?}", self.bin))?;
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            let input = input.to_vec();
+            // A write error means the child exited or closed stdin early; its
+            // exit status says what happened.
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
         let drain = |pipe: Option<Box<dyn Read + Send>>| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -471,7 +492,12 @@ impl Tmux {
 
     /// Run a command and map its exit status onto an [`ActionAck`].
     pub fn ack(&self, args: &[&str]) -> Result<ActionAck> {
-        let out = self.run(args)?;
+        self.ack_with(args, None)
+    }
+
+    /// [`Self::ack`] with `input` on stdin.
+    fn ack_with(&self, args: &[&str], input: Option<&[u8]>) -> Result<ActionAck> {
+        let out = self.run_with(args, input)?;
         if out.status.success() {
             Ok(ack_ok(
                 String::from_utf8_lossy(&out.stdout).trim().to_owned(),
@@ -562,19 +588,62 @@ impl Tmux {
 
     /// Send raw bytes to a pane as hex, 256 bytes per invocation. Stops at the
     /// first failing chunk and returns its ack.
+    ///
+    /// tmux 3.7 to 3.8a refuse `send-keys` when its target client is read-only,
+    /// and from the command line that is the server's most recently active
+    /// client, on any session: one read-only or view-only attach anywhere then
+    /// refuses every write. A paste buffer has no target client, so on that
+    /// refusal the bytes not yet sent go through [`Self::paste_bytes`].
     pub fn send_keys_hex(&self, pane: u32, bytes: &[u8]) -> Result<ActionAck> {
         let target = pane_arg(pane);
         let mut last = ack_ok("");
-        for chunk in bytes.chunks(HEX_CHUNK) {
+        for (i, chunk) in bytes.chunks(HEX_CHUNK).enumerate() {
             let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
             let mut args = vec!["send-keys", "-t", target.as_str(), "-H"];
             args.extend(hex.iter().map(String::as_str));
             last = self.ack(&args)?;
             if !last.ok {
+                if last
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(READ_ONLY_CLIENT))
+                {
+                    return self.paste_bytes(pane, &bytes[i * HEX_CHUNK..]);
+                }
                 return Ok(last);
             }
         }
         Ok(last)
+    }
+
+    /// Write raw bytes to a pane through a one-shot named buffer:
+    /// `load-buffer` from stdin, then `paste-buffer -d -r` (no newline
+    /// translation, no bracketed paste, the buffer deleted). A failed paste
+    /// deletes the buffer itself.
+    fn paste_bytes(&self, pane: u32, bytes: &[u8]) -> Result<ActionAck> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let name = format!(
+            "muxrd-write-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let load = self.ack_with(&["load-buffer", "-b", &name, "-"], Some(bytes))?;
+        if !load.ok {
+            return Ok(load);
+        }
+        let paste = self.ack(&[
+            "paste-buffer",
+            "-d",
+            "-r",
+            "-b",
+            &name,
+            "-t",
+            &pane_arg(pane),
+        ])?;
+        if !paste.ok {
+            let _ = self.run(&["delete-buffer", "-b", &name]);
+        }
+        Ok(paste)
     }
 
     pub fn select_pane(&self, pane: u32) -> Result<ActionAck> {
@@ -785,6 +854,8 @@ mod tests {
                  d='{d}'\n\
                  printf '%s\\n' \"$@\" >> \"$d/log\"\n\
                  printf '==\\n' >> \"$d/log\"\n\
+                 cat >> \"$d/stdin\"\n\
+                 if [ -f \"$d/fail-$3\" ]; then cat \"$d/fail-$3\" >&2; exit 1; fi\n\
                  [ -f \"$d/out\" ] && cat \"$d/out\"\n\
                  [ -f \"$d/err\" ] && cat \"$d/err\" >&2\n\
                  if [ -f \"$d/code\" ]; then exit \"$(cat \"$d/code\")\"; fi\n\
@@ -1114,6 +1185,48 @@ mod tests {
         assert_eq!(calls[0][4], "00");
         assert_eq!(calls[0][4 + 255], "ff");
         assert_eq!(calls[2][4], "00");
+    }
+
+    #[test]
+    fn a_read_only_target_client_refusal_pastes_the_unsent_bytes() {
+        let f = Fake::new("3.7c");
+        f.set("fail-send-keys", "client is read-only\n");
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i % 256) as u8).collect();
+        let ack = f.tmux.send_keys_hex(7, &bytes).unwrap();
+        assert!(ack.ok, "{ack:?}");
+        let calls = f.calls();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls[0][..4], v(&["send-keys", "-t", "%7", "-H"])[..]);
+        let name = calls[1][2].clone();
+        assert!(name.starts_with("muxrd-write-"), "{name}");
+        assert_eq!(calls[1], v(&["load-buffer", "-b", &name, "-"]));
+        assert_eq!(
+            calls[2],
+            v(&["paste-buffer", "-d", "-r", "-b", &name, "-t", "%7"])
+        );
+        assert_eq!(std::fs::read(f.dir.join("stdin")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_failed_paste_deletes_its_buffer() {
+        let f = Fake::new("3.7c");
+        f.set("fail-send-keys", "client is read-only\n");
+        f.set("fail-paste-buffer", "can't find pane: %7\n");
+        let ack = f.tmux.send_keys_hex(7, b"hi").unwrap();
+        assert!(!ack.ok);
+        assert_eq!(ack.error.as_deref(), Some("can't find pane: %7"));
+        let calls = f.calls();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls[3], v(&["delete-buffer", "-b", &calls[1][2]]));
+    }
+
+    #[test]
+    fn another_send_keys_refusal_is_returned_without_a_paste() {
+        let f = Fake::new("3.7c");
+        f.set("fail-send-keys", "can't find pane: %7\n");
+        let ack = f.tmux.send_keys_hex(7, b"hi").unwrap();
+        assert_eq!(ack.error.as_deref(), Some("can't find pane: %7"));
+        assert_eq!(f.calls().len(), 1);
     }
 
     #[test]
