@@ -119,18 +119,18 @@ use super::wire::{
 /// safety ceiling rather than an expected latency — it guarantees `open_attach`
 /// and the sender's writes never wedge indefinitely. The reader half deliberately
 /// has **no** read timeout (it blocks on the reader thread, which is correct).
-const WIRE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const WIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Cell pixel dimensions advertised in `TerminalHello`. `0` disables Kitty graphics
 /// negotiation — muxrd relays raw ANSI to kterm, which carries its own renderer,
 /// so we never request herdr-side graphics frames (matching the spike).
-const CELL_PX_DISABLED: u32 = 0;
+pub(super) const CELL_PX_DISABLED: u32 = 0;
 
 /// Value muxrd sends for herdr's `pixel_mouse` flag (`TerminalHello` and `Resize`).
 /// It advertises that the client sends coherent exact geometry for SGR pixel mouse
 /// input — muxrd sends zero cell dimensions ([`CELL_PX_DISABLED`]) and forwards
 /// wheel events as `AttachScroll`, so it has no pixel geometry to offer.
-const PIXEL_MOUSE_DISABLED: bool = false;
+pub(super) const PIXEL_MOUSE_DISABLED: bool = false;
 
 /// Number of connect+handshake attempts a single [`HerdrMuxSender::reattach`]
 /// makes before giving up and tearing down the AttachTerminal stream. The old
@@ -429,7 +429,7 @@ fn discover_protocol(control: &HerdrControl) -> Result<u32> {
 /// connection, which is why the sender carries this value rather than deriving it
 /// once at attach time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttachMode {
+pub(super) enum AttachMode {
     /// Writable direct attach: muxrd becomes herdr's **owner** of that terminal.
     ///
     /// Sent as `AttachTerminal { takeover: true }`, which evicts whichever client
@@ -531,7 +531,7 @@ impl AttachMode {
 /// the read and write timeouts still at [`WIRE_TIMEOUT`] — the caller splits it via
 /// [`split_wire`]. Shared by [`open_attach`] and [`HerdrMuxSender::reattach`] so the
 /// initial attach and every reconnect run byte-for-byte the same handshake.
-fn connect_and_attach(
+pub(super) fn connect_and_attach(
     wire_socket: &Path,
     rows: u16,
     cols: u16,
@@ -585,7 +585,7 @@ fn connect_and_attach(
 /// indefinitely (clear its read timeout); the writer keeps the bounded write
 /// timeout. SO_RCVTIMEO / SO_SNDTIMEO are independent, so clearing the read timeout
 /// never un-bounds writes and vice versa.
-fn split_wire(stream: UnixStream) -> Result<(UnixStream, UnixStream)> {
+pub(super) fn split_wire(stream: UnixStream) -> Result<(UnixStream, UnixStream)> {
     let read_half = stream.try_clone().context("clone herdr wire read half")?;
     read_half
         .set_read_timeout(None)
@@ -1464,6 +1464,18 @@ impl MuxSender for HerdrMuxSender {
 
     fn relay_teardown_flag(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.teardown))
+    }
+
+    /// The pane whose terminal THIS connection is attached to right now: the
+    /// registry id recorded for [`Self::current_terminal_id`], which every
+    /// re-point (focus, tab, space, create) updates. A lock and a scan of the
+    /// shared registry, no I/O. `None` only when the terminal was never
+    /// registered, which an attach target always is.
+    fn attached_pane(&self) -> Option<PaneRef> {
+        self.control
+            .pane_registry()
+            .id_for_terminal(&self.current_terminal_id)
+            .map(PaneRef::terminal)
     }
 
     fn box_clone(&self) -> Box<dyn MuxSender> {
@@ -3776,6 +3788,23 @@ mod tests {
     fn attach_mode_follows_the_read_only_flag() {
         assert_eq!(AttachMode::for_read_only(true), AttachMode::Observe);
         assert_eq!(AttachMode::for_read_only(false), AttachMode::Control);
+    }
+
+    /// `attached_pane` names the pane of the terminal the connection is on, by
+    /// the shared registry, so the relay can tell a pane stream which pane its
+    /// attach shows after any re-point; an unregistered terminal is unknown.
+    #[test]
+    fn attached_pane_is_the_registry_pane_of_the_current_terminal() {
+        let (write, _peer) = UnixStream::pair().unwrap();
+        let mut sender = dummy_sender(write);
+        assert_eq!(sender.attached_pane(), None, "term-1 is not registered yet");
+        let reg = sender.control.pane_registry();
+        let first = reg.assign_or_get("w1:p1", "term-1");
+        let second = reg.assign_or_get("w1:p2", "term-2");
+        assert_eq!(sender.attached_pane(), Some(PaneRef::terminal(first)));
+        // A re-point moves `current_terminal_id`; the answer follows it.
+        sender.current_terminal_id = "term-2".into();
+        assert_eq!(sender.attached_pane(), Some(PaneRef::terminal(second)));
     }
 
     /// The regression that matters most: a read-only viewer navigating (focus,

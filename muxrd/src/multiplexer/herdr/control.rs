@@ -197,6 +197,12 @@ impl HerdrControl {
         &self.panes
     }
 
+    /// The JSON-API socket this client talks to — the path a long-lived
+    /// `events.subscribe` connection (the pane-stream adapter's) must use too.
+    pub(super) fn api_socket(&self) -> &std::path::Path {
+        &self.api_socket
+    }
+
     /// The shared tab registry. Used by the relay's per-connection tab switch
     /// (`HerdrMuxSender::go_to_tab` → `herdr_tab_id`) to map neutral `u64` tab ids
     /// to herdr's String ids without a daemon-global `tab.focus`.
@@ -743,6 +749,16 @@ impl HerdrControl {
                 workspace_id: Some(workspace_id),
             },
         )?;
+        match self.call_typed("pane.list", params)? {
+            ApiResult::PaneList { panes } => Ok(panes),
+            other => Err(unexpected("pane.list", &other)),
+        }
+    }
+
+    /// `pane.list` with no workspace: every pane on the daemon, each with its
+    /// tab, terminal and `scroll.viewport_rows`. Registers nothing.
+    pub fn list_all_panes(&self) -> Result<Vec<PaneInfo>> {
+        let params = Self::to_params("pane.list", WorkspaceScopedParams { workspace_id: None })?;
         match self.call_typed("pane.list", params)? {
             ApiResult::PaneList { panes } => Ok(panes),
             other => Err(unexpected("pane.list", &other)),

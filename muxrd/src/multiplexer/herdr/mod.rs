@@ -28,6 +28,9 @@
 //!   `MuxSender`/`MuxReceiver`/`DualHandle` data plane (P2.03).
 //! - [`backend`] — `HerdrBackend`, the `MuxBackend` impl composing control +
 //!   relay + registries into a complete second backend (P2.04).
+//! - [`panes`] — pane streams (`WatchPanes`): one `ObserveTerminal` observer
+//!   per mirrored pane, layout from `pane.layout` and the pushed layout and
+//!   focus events.
 //!
 //! # Licence discipline
 //!
@@ -49,6 +52,7 @@
 pub mod api;
 pub mod backend;
 pub mod control;
+pub mod panes;
 pub mod paths;
 pub mod registry;
 pub mod relay;

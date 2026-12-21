@@ -32,6 +32,7 @@
 //! | `smoke_relay_new_pane_lands_in_the_relays_space_and_keeps_daemon_focus` | `MuxSender::new_pane` on a relay attached in a NON-focused space: the pane lands there, the stream follows, the daemon's focus stays |
 //! | `smoke_relay_new_tab_lands_in_the_relays_space_and_keeps_daemon_focus` | `MuxSender::new_tab`, same shape |
 //! | `smoke_relay_create_space_switches_the_relay_and_keeps_daemon_focus` | `MuxSender::create_space`: a new space, the relay switched to it, the daemon's focus unchanged |
+//! | `smoke_pane_streams_mirror_the_other_panes_of_a_tab` | `watch_panes` beside a read-write attach on a three-pane tab: one observer per other pane at its own grid, bytes from an unfocused pane, a full-width line uncropped, a closed pane gone then out of the layout, and no pane resized and no focus moved |
 //!
 //! The four observe-mode tests attach to the SAME workspace, so run them serially
 //! (`-- --ignored --test-threads=1`): concurrent attaches take each other over by
@@ -58,8 +59,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use muxrd::multiplexer::{
-    AgentSummary, CreateOutcome, CreatedView, HerdrBackend, MuxBackend, MuxEvent, MuxMouseKind,
-    MuxReceiver, MuxSender, MuxServerMsg, PaneRef, ResumeTarget,
+    AgentSummary, CreateOutcome, CreatedView, ExcludedAttach, HerdrBackend, MuxBackend, MuxEvent,
+    MuxMouseKind, MuxReceiver, MuxSender, MuxServerMsg, PaneGrid, PaneRef, PaneStream,
+    PaneStreamItem, PaneStreamRequest, PaneStreamTab, ResumeTarget,
 };
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
@@ -1936,4 +1938,334 @@ fn smoke_relay_pane_exit_reports_pane_exited_and_survivor_reattaches() {
     );
     assert!(got_frame, "the fresh attach must stream the surviving pane");
     focus.expect("FocusPane on the fresh connection must be acknowledged ok");
+}
+
+// ─── smoke_pane_streams_mirror_the_other_panes_of_a_tab ──────────────────────
+
+/// Closes a herdr tab on drop (also on panic).
+struct TabGuard(String);
+
+impl Drop for TabGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(herdr_bin())
+            .args(["tab", "close", &self.0])
+            .output();
+    }
+}
+
+/// The herdr id at `path` (`result.root_pane.pane_id`, …) of a herdr CLI reply.
+fn cli_field(raw: &str, path: &[&str]) -> String {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .unwrap_or_else(|e| panic!("herdr CLI reply is not JSON: {e}\n{raw}"));
+    let mut v = &parsed;
+    for key in path {
+        v = &v[*key];
+    }
+    v.as_str()
+        .unwrap_or_else(|| panic!("no {path:?} in the herdr CLI reply:\n{raw}"))
+        .to_string()
+}
+
+/// The next pane-stream item, or a panic naming what was awaited.
+fn next_item(rt: &tokio::runtime::Runtime, stream: &mut PaneStream, what: &str) -> PaneStreamItem {
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(8), stream.recv()).await })
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .unwrap_or_else(|| panic!("the stream ended while waiting for {what}"))
+}
+
+/// `watch_panes` on herdr, against a tab of three panes A | B / C made for the
+/// test (unfocused, so nothing else on the daemon moves), with a read-write
+/// attach on A standing in for the phone and excluded from the stream:
+///
+/// - the first item is the layout of all three panes, then one seed each for B
+///   and C (never A), at each pane's own grid, and the open time is printed;
+/// - bytes written to the unfocused pane B arrive on B's renders, and a line
+///   exactly as wide as B's own terminal (`tput cols` in the pane) arrives
+///   whole on one row, with B's seed grid equal to that width — neither cropped
+///   nor padded;
+/// - closing C yields `Gone` for C and then a layout without it;
+/// - herdr's focus and every pane's pty rows are what they were before the
+///   stream (observer resizes never reach a pty), and the attach on A keeps its
+///   stream and its size.
+///
+/// Run it against an ISOLATED herdr, never a user's own server: it creates and
+/// closes a tab in the daemon's focused workspace.
+#[test]
+#[ignore = "requires an isolated live herdr 0.9.5 with a workspace (set HERDR_SOCKET_PATH, HERDR_BIN); creates + closes a tab of three panes"]
+fn smoke_pane_streams_mirror_the_other_panes_of_a_tab() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime for the stream");
+    let b = backend();
+    assert!(b.supports_pane_streams());
+    let focus_before = focused_pane().0;
+
+    // ── A tab of three panes: A | B / C, none focused ────────────────────────
+    let raw = herdr_cli(&["tab", "create"]);
+    let tab = cli_field(&raw, &["result", "tab", "tab_id"]);
+    let _tab = TabGuard(tab.clone());
+    let space = cli_field(&raw, &["result", "tab", "workspace_id"]);
+    let label = cli_field(&raw, &["result", "tab", "label"]);
+    let a = cli_field(&raw, &["result", "root_pane", "pane_id"]);
+    let raw = herdr_cli(&["pane", "split", &a, "--direction", "right", "--no-focus"]);
+    let pb = find_pane_id(&serde_json::from_str(&raw).unwrap()).expect("split reply names B");
+    let raw = herdr_cli(&["pane", "split", &pb, "--direction", "down", "--no-focus"]);
+    let pc = find_pane_id(&serde_json::from_str(&raw).unwrap()).expect("split reply names C");
+    assert_eq!(
+        focused_pane().0,
+        focus_before,
+        "building the tab moved no focus"
+    );
+
+    // Neutral ids, by geometry: A is left, B top right, C bottom right.
+    let layout = b
+        .query_layout_for_space(HERDR_SESSION, Some(&space))
+        .expect("query_layout_for_space() failed");
+    let shown = layout
+        .tabs
+        .iter()
+        .find(|t| t.name == label && t.panes.len() == 3)
+        .expect("the test tab is in the layout");
+    let id_at = |pick: &dyn Fn(&muxrd::multiplexer::PaneSnapshot) -> bool| {
+        shown
+            .panes
+            .iter()
+            .find(|p| pick(p))
+            .expect("pane by geometry")
+            .id
+    };
+    let (ia, ib, ic) = (
+        id_at(&|p| p.x == 0),
+        id_at(&|p| p.x > 0 && p.y == 0),
+        id_at(&|p| p.x > 0 && p.y > 0),
+    );
+    println!("[panes] tab {tab}: A={a}/{ia} B={pb}/{ib} C={pc}/{ic}");
+
+    // ── The phone: a read-write attach on A at 70x20 ──────────────────────────
+    let handle = b
+        .open_attach_with_resume(
+            HERDR_SESSION,
+            20,
+            70,
+            false,
+            &ResumeTarget {
+                space_id: Some(space.clone()),
+                tab_id: Some(shown.tab_id),
+                pane_id: Some(ia),
+            },
+        )
+        .expect("open_attach_with_resume() failed");
+    assert_eq!(
+        handle.resumed_view.as_ref().map(|v| v.pane),
+        Some(PaneRef::terminal(ia)),
+        "the attach must land on A"
+    );
+    let (mut owner, receiver) = handle.split();
+    let owner_probe = StreamProbe::start(receiver, "owner");
+    assert!(owner_probe.frames_grow_past(0), "no frame for the attach");
+    std::thread::sleep(SETTLE);
+    let rows_before = all_pane_rows();
+    let rows_of = |rows: &[(String, u64)], id: &str| {
+        rows.iter()
+            .find(|(p, _)| p == id)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| panic!("pane {id} not listed"))
+    };
+    assert_eq!(rows_of(&rows_before, &a), 20, "the attach sized A");
+
+    // ── The stream ────────────────────────────────────────────────────────────
+    let (_exclude_tx, exclude_rx) = tokio::sync::watch::channel(Some(PaneRef::terminal(ia)));
+    let opened = std::time::Instant::now();
+    let mut stream = {
+        let _enter = rt.enter();
+        b.watch_panes(PaneStreamRequest {
+            session: HERDR_SESSION.to_string(),
+            tab: PaneStreamTab::FollowAttach,
+            max_panes: 8,
+            exclude: Some(ExcludedAttach { pane: exclude_rx }),
+            read_only: false,
+        })
+        .unwrap_or_else(|e| panic!("watch_panes() failed: {e}"))
+    };
+    let open_call = opened.elapsed();
+    let PaneStreamItem::Layout(first) = next_item(&rt, &mut stream, "the first layout") else {
+        panic!("the first item must be a layout");
+    };
+    let ids: Vec<u32> = first.panes.iter().map(|p| p.id).collect();
+    assert_eq!(
+        ids,
+        [ia, ib, ic],
+        "all three panes, A included, in layout order"
+    );
+    assert!(first.unmirrored_pane_ids.is_empty());
+
+    let mut seeds: std::collections::HashMap<u32, PaneGrid> = Default::default();
+    let mut b_bytes: Vec<u8> = Vec::new();
+    while seeds.len() < 2 {
+        match next_item(&rt, &mut stream, "the seeds of B and C") {
+            PaneStreamItem::Render(r) => {
+                assert_ne!(r.pane_id, ia, "the excluded pane is never mirrored");
+                if let Some(grid) = r.seed {
+                    seeds.insert(r.pane_id, grid);
+                }
+                if r.pane_id == ib {
+                    b_bytes.extend_from_slice(&r.data);
+                }
+            }
+            other => panic!("expected seeds, got {other:?}"),
+        }
+    }
+    println!(
+        "[panes] watch_panes returned in {open_call:?}, both seeds in {:?}; seeds {seeds:?}",
+        opened.elapsed()
+    );
+    let rows_now = all_pane_rows();
+    assert_eq!(
+        seeds[&ib].rows as u64,
+        rows_of(&rows_now, &pb),
+        "B's seed has B's pty rows"
+    );
+    assert_eq!(
+        seeds[&ic].rows as u64,
+        rows_of(&rows_now, &pc),
+        "C's seed has C's pty rows"
+    );
+
+    // ── Bytes from the unfocused pane B, and a line exactly B's width ──────────
+    let word = marker("mirror");
+    let ack = b
+        .write_to_pane(
+            HERDR_SESSION,
+            PaneRef::terminal(ib),
+            format!(
+                "clear; sleep 0.5; echo {word}:COLS=$(tput cols); \
+                 s=$(printf '0123456789%.0s' $(seq 1 40)); printf '%s\\n' \"${{s:0:$(tput cols)}}\"\r"
+            )
+            .into_bytes(),
+        )
+        .expect("write_to_pane() failed");
+    assert!(ack.ok, "write_to_pane refused: {ack:?}");
+    // herdr sends cell diffs, skipping cells that did not change; the screen is
+    // cleared (and rendered blank) first, and neither line has a blank cell, so
+    // each arrives as one contiguous run.
+    let cols_marker = format!("{word}:COLS=");
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let pane_cols: usize = loop {
+        let text = String::from_utf8_lossy(&b_bytes).into_owned();
+        if let Some(at) = text.find(&cols_marker) {
+            let digits: String = text[at + cols_marker.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(cols) = digits.parse::<usize>() {
+                let line: String = "0123456789".repeat(40).chars().take(cols).collect();
+                if text.contains(&line) {
+                    break cols;
+                }
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's full-width line never arrived; B's bytes: {text:?}"
+        );
+        match next_item(&rt, &mut stream, "B's output") {
+            PaneStreamItem::Render(r) if r.pane_id == ib => {
+                if let Some(grid) = r.seed {
+                    seeds.insert(ib, grid);
+                    b_bytes.clear();
+                }
+                b_bytes.extend_from_slice(&r.data);
+            }
+            PaneStreamItem::Render(_) | PaneStreamItem::Layout(_) => {}
+            other => panic!("unexpected item while waiting for B's output: {other:?}"),
+        }
+    };
+    println!(
+        "[panes] B reports {pane_cols} columns; its seed grid is {:?}",
+        seeds[&ib]
+    );
+    assert_eq!(
+        seeds[&ib].cols as usize, pane_cols,
+        "B's observer is exactly as wide as B's terminal: a full-width line is neither \
+         cropped nor padded"
+    );
+
+    // ── The other client: the stream resized no pty and moved no focus ────────
+    // (Observing at each pane's grid, and the reseeds, are all observer-side.)
+    let rows_streaming = all_pane_rows();
+    for (pane, name) in [(&a, "A"), (&pb, "B"), (&pc, "C")] {
+        assert_eq!(
+            rows_of(&rows_streaming, pane),
+            rows_of(&rows_before, pane),
+            "the stream never resized {name}"
+        );
+    }
+    assert_eq!(focused_pane().0, focus_before, "the stream moved no focus");
+
+    // ── Closing C: gone, then a layout without it ──────────────────────────────
+    herdr_cli(&["pane", "close", &pc]);
+    let mut gone = false;
+    let mut b_seed = seeds[&ib];
+    let layout = loop {
+        match next_item(&rt, &mut stream, "C gone and the new layout") {
+            PaneStreamItem::Gone { pane_id } if pane_id == ic => gone = true,
+            PaneStreamItem::Layout(l) if !l.panes.iter().any(|p| p.id == ic) => break l,
+            PaneStreamItem::Render(r) => {
+                assert_ne!(r.pane_id, ic, "no render for C after it closed");
+                if let (true, Some(grid)) = (r.pane_id == ib, r.seed) {
+                    b_seed = grid;
+                }
+            }
+            PaneStreamItem::Layout(_) | PaneStreamItem::Gone { .. } => {}
+            PaneStreamItem::Failed(e) => panic!("the stream failed: {e}"),
+        }
+    };
+    assert!(gone, "C's Gone precedes the layout without it");
+    let ids: Vec<u32> = layout.panes.iter().map(|p| p.id).collect();
+    assert_eq!(ids, [ia, ib]);
+
+    // herdr itself may re-lay B out to the full height (it does when a desktop
+    // client is attached; headless it keeps B's pty): if B's pty changed, the
+    // stream reseeds B at its new rows.
+    std::thread::sleep(SETTLE);
+    let b_rows = rows_of(&all_pane_rows(), &pb);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while u64::from(b_seed.rows) != b_rows {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B's pty has {b_rows} rows but its last seed is {b_seed:?}"
+        );
+        if let PaneStreamItem::Render(r) = next_item(&rt, &mut stream, "B's reseed")
+            && let (true, Some(grid)) = (r.pane_id == ib, r.seed)
+        {
+            b_seed = grid;
+        }
+    }
+    println!("[panes] after C closed: B has {b_rows} pty rows, its seed is {b_seed:?}");
+    assert_eq!(focused_pane().0, focus_before, "the stream moved no focus");
+    assert_eq!(
+        rows_of(&all_pane_rows(), &a),
+        20,
+        "A keeps its owner's size"
+    );
+    assert!(
+        !owner_probe.ended(),
+        "the attach on A was never taken over or ended"
+    );
+    let frames = owner_probe.frames();
+    owner
+        .send_input_chars("echo still-mine\r")
+        .expect("owner input");
+    assert!(
+        owner_probe.frames_grow_past(frames),
+        "the attach on A still streams"
+    );
+
+    // ── Teardown ──────────────────────────────────────────────────────────────
+    drop(stream);
+    std::thread::sleep(Duration::from_millis(300));
+    owner.send_client_exited().ok();
+    println!("[panes] PASS");
 }

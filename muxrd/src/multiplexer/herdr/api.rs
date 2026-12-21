@@ -575,7 +575,25 @@ pub struct PaneInfo {
     pub state_labels: HashMap<String, String>,
     #[serde(default)]
     pub agent_session: Option<AgentSessionInfo>,
+    /// The pane's viewport, when herdr reports it (`pane.list`, `pane.get`).
+    /// Its `viewport_rows` is herdr's own report of the pane's pty rows.
+    #[serde(default)]
+    pub scroll: Option<PaneScrollInfo>,
     pub revision: u64,
+}
+
+/// herdr's `PaneScrollInfo`: where a pane's viewport sits in its scrollback.
+///
+/// `viewport_rows` is the pane's pty row count, the one grid dimension herdr
+/// reports; it follows a direct attach's resize and a desktop client's render,
+/// where the layout rect does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PaneScrollInfo {
+    #[serde(default)]
+    pub offset_from_bottom: u64,
+    #[serde(default)]
+    pub max_offset_from_bottom: u64,
+    pub viewport_rows: u64,
 }
 
 /// One agent record from `session.snapshot`'s `agents` array.
