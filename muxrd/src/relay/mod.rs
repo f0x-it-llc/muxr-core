@@ -134,8 +134,8 @@ mod types;
 // Re-export public surface (used by grpc.rs as `crate::relay::<Name>`).
 pub use types::{
     AttachKey, AttachLease, AttachRegistry, ControlEntry, ControlRegistry, FloatingHint,
-    MAX_CLIENT_INSTANCE_ID_LEN, RelayControl, RelayViewState, ServerFrameStream, ViewStateEntry,
-    ViewStateRegistry, next_attach_arrival,
+    LiveAttach, LiveAttachGuard, LiveAttachRegistry, MAX_CLIENT_INSTANCE_ID_LEN, RelayControl,
+    RelayViewState, ServerFrameStream, ViewStateEntry, ViewStateRegistry, next_attach_arrival,
 };
 // The session-token re-check cadence, shared with `WatchAgents` (`grpc::agent_ops`).
 pub(crate) use types::TOKEN_RECHECK_INTERVAL;
@@ -148,6 +148,20 @@ pub(crate) use types::TOKEN_RECHECK_INTERVAL;
 /// must outlive and span every connection.
 static ATTACH_REGISTRY: std::sync::LazyLock<AttachRegistry> =
     std::sync::LazyLock::new(AttachRegistry::new);
+
+// ─── Process-wide live-attach registry ────────────────────────────────────────
+
+/// Every live `AttachTerminal` relay by `connection_id`, with the pane it shows:
+/// what `WatchPanes` resolves `exclude_connection_id` against. Process-wide for
+/// the same reason as [`ATTACH_REGISTRY`]: the attach and the `WatchPanes` call
+/// may arrive on different HTTP/2 connections.
+static LIVE_ATTACHES: std::sync::LazyLock<LiveAttachRegistry> =
+    std::sync::LazyLock::new(LiveAttachRegistry::new);
+
+/// The process-wide [`LiveAttachRegistry`].
+pub fn live_attaches() -> &'static LiveAttachRegistry {
+    &LIVE_ATTACHES
+}
 
 // ─── Unguessable per-connection id ────────────────────────────────────────────
 
@@ -399,7 +413,7 @@ pub async fn attach_relay(
     // view it landed on, and the ephemeral query would report the daemon-GLOBAL
     // focus in the daemon's active-or-first workspace — precisely what the resume
     // exists to override.
-    {
+    let initial_pane = {
         let view_state_init = view_state.clone();
         let conn_id = connection_id.clone();
         // Option C: the registry stores the opaque *id* the client echoes (not the
@@ -447,6 +461,7 @@ pub async fn attach_relay(
                 }
             }
         };
+        let focused_pane = relay_vs.focused_pane;
         view_state_init.insert(
             conn_id,
             crate::relay::ViewStateEntry {
@@ -454,7 +469,11 @@ pub async fn attach_relay(
                 state: relay_vs,
             },
         );
-    }
+        // The pane this attach shows, as far as is known at open: the sender's
+        // own answer where it has one (a single-pane attach), else the seeded
+        // focus. The inbound task republishes it after every routed control.
+        sender.attached_pane().or(focused_pane)
+    };
 
     // ── 3c (cont.): NOW register the control sender (FX-QUERY part C). ────────
     // View-state is initialized and the render thread + query plumbing are live,
@@ -473,6 +492,10 @@ pub async fn attach_relay(
             view_only,
         },
     );
+    // WatchPanes exclusion: from here on `exclude_connection_id` can name this
+    // attach. The guard lives as long as the inbound task (below).
+    let live_guard =
+        live_attaches().register(&connection_id, &count_key, token.as_deref(), initial_pane);
 
     // ── 3a. Attach eviction (AttachReq.client_instance_id). ─────────────────
     // Registration is the LAST setup step: the backend attach, reader thread
@@ -505,25 +528,30 @@ pub async fn attach_relay(
     }
 
     // ── 4. Inbound: tokio task pumping ClientFrames → IPC sender ────────────
-    tokio::spawn(inbound::inbound_loop(
-        inbound,
-        sender,
-        backend,
-        guard,
-        session_name,
-        connection_id,
-        read_only,
-        credential_read_only,
-        (rows, cols),
-        token,
-        client_guard,
-        ctrl_rx,
-        control,
-        clients,
-        query_tx,
-        view_state,
-        attach_lease,
-    ));
+    tokio::spawn(async move {
+        // Deregisters the live attach when the inbound task ends, whatever ends it.
+        let _live = live_guard;
+        inbound::inbound_loop(
+            inbound,
+            sender,
+            backend,
+            guard,
+            session_name,
+            connection_id,
+            read_only,
+            credential_read_only,
+            (rows, cols),
+            token,
+            client_guard,
+            ctrl_rx,
+            control,
+            clients,
+            query_tx,
+            view_state,
+            attach_lease,
+        )
+        .await;
+    });
 
     // ── 5. Outbound stream from the channel receiver ────────────────────────
     let stream = ReceiverStream::new(rx);

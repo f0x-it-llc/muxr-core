@@ -13,7 +13,7 @@ the rules that need more than a line and the ones several RPCs share.
 | `muxr/v1/version.proto` | `BackendVersion`, `VersionInfo` |
 | `muxr/v1/auth.proto` | `LoginRequest`, `LoginResponse`, `TokenInfo`, `TokenList`, `CreateTokenReq`, `RevokeTokenReq` |
 | `muxr/v1/push.proto` | `RegisterPushTargetReq`, `ListPushTargetsReq`, `PushTargetInfo`, `ListPushTargetsResp`, `RemovePushTargetReq` |
-| `muxr/v1/terminal.proto` | `ClientFrame`, `ServerFrame`, `AttachReq`, `Resize`, `MouseKind`, `MouseInput`, `ControlEvent` |
+| `muxr/v1/terminal.proto` | `ClientFrame`, `ServerFrame`, `AttachReq`, `Resize`, `MouseKind`, `MouseInput`, `ControlEvent`, `WatchPanesReq`, `PaneStreamFrame`, `PaneLayoutEvent`, `PaneRender`, `PaneGone` |
 | `muxr/v1/session.proto` | `SessionList`, `SessionInfo`, `RenameSessionReq`, `CreateSessionReq`, `SessionClientsReq`, `SessionClientList`, `SessionClient` |
 | `muxr/v1/layout.proto` | `Layout`, `TabMsg`, `PaneMsg` |
 | `muxr/v1/pane.proto` | `WriteToPaneReq`, `NewPaneReq`, `SplitDirection`, `RenamePaneReq`, `ResizeDirection`, `ResizeKind`, `ResizePaneReq`, `ToggleFullscreenReq`, `ScrollDirection`, `ScrollReq`, `PaneTextReq`, `PaneText` |
@@ -77,7 +77,9 @@ A **read-only** token may:
   [Host vitals](#host-vitals));
 - navigate its own view: `GoToTab`, `FocusPane`, `ScrollPane`,
   `SwitchSpace`;
-- `AttachTerminal`, resume hints included (see [Resume hints](#resume-hints)).
+- `AttachTerminal`, resume hints included (see [Resume hints](#resume-hints));
+- `WatchPanes`, limited to the tab its own attach shows (see
+  [Pane streams](#pane-streams)).
 
 Everything that mutates session content or shared layout is refused with
 `PERMISSION_DENIED`: `WriteToPane`, `ClosePane`, `NewPane`, `RenamePane`,
@@ -119,6 +121,7 @@ ignore values it does not know.
 | `pane-text` | At least one served backend answers `GetPaneText` with text (see [Pane text](#pane-text)). | Do not call `GetPaneText`; every session answers `ok = false`, `unsupported:`. |
 | `session-clients` | Always: `ListSessionClients` is served (see [Session clients](#session-clients)). | Do not call `ListSessionClients`. |
 | `attach-view-only` | Always: `AttachReq.view_only` is honoured (see [View-only attach](#view-only-attach)). | Do not offer view-only attach: an older daemon ignores field 8 and attaches read-write. |
+| `pane-streams` | At least one served backend serves `WatchPanes` (see [Pane streams](#pane-streams)). A session of another backend still answers `UNIMPLEMENTED`, and a backend whose peer lacks what it needs answers `FAILED_PRECONDITION`. | Do not call `WatchPanes`; show the single attached pane. |
 | `host-vitals` | Host monitoring is on: `WatchVitals`, `GetVitalsHistory`, `WatchProcesses` and `SignalProcess` are served. Read at call time, so it can appear or vanish between calls. | Do not call those four RPCs; they answer `FAILED_PRECONDITION`. |
 | `signals-extended` | Host monitoring is on and `SignalProcess` accepts `PROCESS_SIGNAL_STOP`, `CONT`, `QUIT`, `USR1` and `USR2` as well as `TERM`, `KILL`, `INT` and `HUP`. Always advertised together with `host-vitals`. | Send only `TERM`, `KILL`, `INT` or `HUP`. An older daemon answers the five new values with `INVALID_ARGUMENT`. |
 
@@ -574,11 +577,121 @@ and must not parse the text. `ok: true` means the signal was sent, not that
 the process exited. A full token may signal any process the user muxrd runs as
 may signal.
 
+## Pane streams
+
+`WatchPanes` (`WatchPanesReq` -> stream of `PaneStreamFrame`) mirrors the
+panes of one tab beside the caller's own `AttachTerminal`: the tab's layout,
+then read-only render bytes per pane, so a client can draw the multiplexer's
+own split layout with the focused pane still the one interactive attach. It
+is advertised by the `pane-streams` capability and is a read, permitted for
+read-only tokens under the rule below. It is additive: `AttachTerminal` and
+its frames are unchanged.
+
+**It never takes ownership of a pane, never resizes one and never moves any
+focus**, on any backend. To act on a mirrored pane a client uses the existing
+RPCs (`FocusPane` with its attach's `connection_id`, which re-points the
+attach; the stream then follows, see below).
+
+### Request
+
+- `session`: the session id, resolved and checked as for every session RPC
+  (`INVALID_ARGUMENT` for a malformed id, `NOT_FOUND` for an unknown session
+  or a backend this server does not drive).
+- `tab_id`: `GetLayout`'s `TabMsg.tab_id`. 0 = the tab the excluded attach
+  shows, followed as that attach moves; with no excluded attach, the
+  session's active tab, followed as it changes. Non-zero = that tab only.
+- `exclude_connection_id`: the caller's `AttachTerminal` connection id. Its
+  pane is listed in the layout but never mirrored, and the stream follows it
+  across focus, tab and space moves (the excluded pane and a mirror swap roles
+  inside one layout revision). It must name a live attach opened with the
+  **same session token** (the same login) on the **same session**; an unknown
+  id, another token's attach and an attach of another session all answer the
+  same `FAILED_PRECONDITION` ("reattach required"). A view-only attach may be
+  the excluded one. When the excluded attach ends, the stream ends (OK); a
+  client reopens it with its new connection id after reattaching.
+- `max_panes`: 0 = 8; clamped to 16.
+- `client_instance_id`: as `AttachReq.client_instance_id`, but for streams:
+  a later-received `WatchPanes` with the same non-empty id under the same
+  token replaces the earlier one, which ends (OK). Empty = no replacement; an
+  id longer than 128 bytes is ignored. Stream ids and attach ids live in
+  separate registries: a stream never evicts an attach or the reverse.
+
+**Read-only tokens.** A read-only token may watch only the tab its own attach
+shows: it must name that attach in `exclude_connection_id`
+(`PERMISSION_DENIED` otherwise), and a non-zero `tab_id` must be the tab that
+attach's pane is in now (`PERMISSION_DENIED` otherwise, including while the
+attach's pane is not yet known). Its stream always follows the attach, so it
+never shows a tab the attach does not. A read-write token may watch any tab.
+
+### Frames and ordering
+
+- The first frame is a `layout` (`PaneLayoutEvent`): the tab id, its area in
+  cells, every pane of the tab (the excluded one included, plugin panes never)
+  as `PaneMsg` with its rect, the tab's focused pane, the panes over the cap in
+  `unmirrored_pane_ids`, and a `revision` that starts at 1 and increases with
+  every layout of the stream. A layout is sent again on every layout or focus
+  change and whenever the excluded attach moves.
+- **A layout precedes any render for its panes.** A `render` (`PaneRender`)
+  carries the `revision` of the last layout sent before it; panes the last
+  layout does not mirror get no render.
+- **A size change is followed by a reset.** A pane's first render after it
+  becomes mirrored is a `reset` (a full seed replacing the pane's state), and
+  after a pane's grid size changes the next render for it is a `reset` with
+  the new size. `cols` and `rows` are set on every reset (the grid the bytes
+  were rendered for, which is not necessarily the `PaneMsg` rect: a herdr rect
+  includes borders) and 0 on increments. A client drops increments for a pane
+  until that pane's first reset; the server never sends one before it.
+- `gone` (`PaneGone`): a mirrored pane's render stream ended (the pane closed
+  or left the mirror set); other panes keep streaming. A later render for the
+  pane is a reset.
+- Panes over the cap are listed in `unmirrored_pane_ids` and get no render; a
+  client draws a placeholder. Panes are chosen in layout order.
+
+### Limits
+
+| Limit | Value | Where |
+|---|---|---|
+| Mirrored panes, default | 8 | `PANE_STREAM_DEFAULT_PANES` |
+| Mirrored panes, hard cap | 16 | `PANE_STREAM_MAX_PANES` |
+| Increment bytes per mirrored pane | 128 KiB per 1 s window | `PANE_STREAM_BYTE_BUDGET`, `PANE_STREAM_BUDGET_WINDOW` |
+
+(constants in `muxrd/src/multiplexer/types.rs`). The byte budget is applied per
+pane: once a pane's increments pass it inside a window, its queued and further
+increments are dropped for the rest of the window and **one** fresh `reset` is
+sent when the window ends. A client that reads slower than the stream produces
+gets the same treatment, so it receives a fresh seed rather than an unbounded
+queue.
+
+### Ending and errors
+
+Errors before the first frame: the session errors above; `UNIMPLEMENTED`
+(naming the backend) for a session whose backend has no pane streams;
+`FAILED_PRECONDITION` with the reason when the backend's peer lacks what pane
+streams need, or for a refused `exclude_connection_id`; `PERMISSION_DENIED`
+for the read-only rule; a terse `INTERNAL` for a backend failure.
+
+Once open, the stream ends with OK when the client goes away, when a later
+stream with the same `client_instance_id` replaces it, when the excluded
+attach ends, or when the backend ends it (a watched tab closed). The session
+token is re-validated every 30 s, as on `WatchAgents`, and a revoked token
+ends the stream with `UNAUTHENTICATED`. A backend failure ends it with that
+failure's status.
+
+| Backend | Answers | How it serves (planned where not yet served) |
+|---|---|---|
+| zellij | `UNIMPLEMENTED` | An attach already streams the whole composited session. |
+| tmux | `UNIMPLEMENTED` | As zellij. |
+| herdr | `UNIMPLEMENTED` in this release | One `ObserveTerminal` connection per mirrored pane, sized to the pane's pty; layout from `pane.layout` and `layout.updated` events, focus from the focus events. Needs wire protocol 22 and `pane.layout`, checked at run time; a herdr without them answers `FAILED_PRECONDITION`. |
+| rex | `UNIMPLEMENTED` in this release | One read-only block attach per mirrored pane on its own control connection; layout re-read from `session.view` on `session_view_changed`, and a reseed on each block's `size_changed`. |
+
 ## Pane streams: backend facts
 
 Measured on 2026-12-21 against isolated servers, as input for the pane-streams
-wire. Nothing here is API yet. "Verified" names the version the observation
-was made on; herdr 0.9.0 was not re-checked.
+wire; the contract that rests on them is [Pane streams](#pane-streams).
+"Verified" names the version the observation was made on. herdr 0.9.0 was not
+checked: the downloaded 0.9.0 binary could not be run in the probe session, so
+whether it serves `pane.layout` is unknown, and pane streams on herdr are gated
+by a run-time capability check rather than by a version number.
 
 ### herdr (verified 0.9.5, wire protocol 22)
 
@@ -657,3 +770,11 @@ muxrd CPU stayed at or below 0.3% on herdr and reached 10% on rex. herdr
 throttles itself to screen diffs; rex forwards every byte the program writes,
 so a rex stream needs a byte budget or coalescing in muxrd before it reaches a
 phone.
+
+### Caps and byte budget chosen
+
+The pane caps stay at 8 by default and 16 at most. The probe suggested 4 and 8
+from the rex numbers, but with a byte budget in place the pane count is not
+what drives the cost: the budget is 128 KiB of increments per mirrored pane per
+1 s window, so 8 busy rex panes deliver at most about 1 MiB/s, and a busy herdr
+pane (about 14 KB/s at most above) never reaches it.

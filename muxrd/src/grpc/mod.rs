@@ -3,7 +3,7 @@
 //! Surface: `GetVersion`, `Login` (public, no bearer), `AttachTerminal` (bidi
 //! relay), `ListSessions`/`GetLayout`/`GetSpaces`/`ListAgents` (typed reads),
 //! `WatchAgents` (server-streaming read over the internal event bus), `GetPaneText`
-//! (a bounded pane text read), the
+//! (a bounded pane text read), `WatchPanes` (read-only mirrors of a tab's panes), the
 //! host-vitals RPCs `WatchVitals`/`GetVitalsHistory`/`WatchProcesses`/`SignalProcess`
 //! (over the monitor handle; `SignalProcess` is the mutating one, refused for read-only
 //! tokens), and the pane/tab/session/space mutating ops.
@@ -26,7 +26,8 @@ use crate::proto::{
     RemovePushTargetReq, RenamePaneReq, RenameSessionReq, RenameSpaceReq, RenameTabReq,
     ResizePaneReq, ScrollReq, SessionClientList, SessionClientsReq, SessionList, SessionRef,
     SignalProcessRequest, SpaceList, SwitchSpaceReq, TabTarget, ToggleFullscreenReq, VersionInfo,
-    VitalsHistory, VitalsHistoryRequest, WatchProcessesRequest, WatchVitalsRequest, WriteToPaneReq,
+    VitalsHistory, VitalsHistoryRequest, WatchPanesReq, WatchProcessesRequest, WatchVitalsRequest,
+    WriteToPaneReq,
 };
 
 mod agent_ops;
@@ -34,6 +35,7 @@ pub mod helpers;
 mod layout;
 mod monitor_ops;
 mod pane_ops;
+mod pane_stream_ops;
 mod push_ops;
 mod session_ops;
 mod space_ops;
@@ -318,6 +320,20 @@ impl Muxr for MuxrService {
         request: Request<Streaming<ClientFrame>>,
     ) -> Result<Response<Self::AttachTerminalStream>, Status> {
         self.attach_terminal_impl(request).await
+    }
+
+    // ── WatchPanes (capability `pane-streams`) ──────────────────────────────
+
+    type WatchPanesStream = pane_stream_ops::PaneStreamFrames;
+
+    /// Read-only mirrors of a tab's other panes: layout, then render bytes per
+    /// pane. Read-only allowed, limited to the tab the caller's attach shows.
+    /// See [`pane_stream_ops`].
+    async fn watch_panes(
+        &self,
+        request: Request<WatchPanesReq>,
+    ) -> Result<Response<Self::WatchPanesStream>, Status> {
+        self.watch_panes_impl(request).await
     }
 
     // ── ListSessions (C1) ───────────────────────────────────────────────────

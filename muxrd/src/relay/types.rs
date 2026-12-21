@@ -571,6 +571,117 @@ impl Drop for AttachLease {
     }
 }
 
+// ─── Live attaches (WatchPanes exclusion) ─────────────────────────────────────
+
+/// What `WatchPanes` learns about one live attach it is asked to exclude.
+#[derive(Debug, Clone)]
+pub struct LiveAttach {
+    /// The canonical session id (`<backend>:<bare>`) the attach was opened on.
+    pub session: String,
+    /// Identity of the session token that opened it; `None` without one, which
+    /// no caller can match.
+    pub token: Option<crate::auth::TokenIdentity>,
+    /// The pane the attach shows (`None` while unknown); its sender is dropped
+    /// when the attach ends.
+    pub pane: tokio::sync::watch::Receiver<Option<PaneRef>>,
+}
+
+/// One registered attach: its public record plus the publishing half of its
+/// pane watch.
+#[derive(Debug)]
+struct LiveAttachSlot {
+    attach: LiveAttach,
+    publisher: tokio::sync::watch::Sender<Option<PaneRef>>,
+}
+
+/// Registry of live attaches by `connection_id`, so `WatchPanes` can resolve
+/// `exclude_connection_id` to an attach of the same credential and follow the
+/// pane it shows.
+///
+/// Each relay registers once its attach is open and publishes its pane after
+/// every routed control ([`Self::publish_pane`]); the [`LiveAttachGuard`] held
+/// by its inbound task removes the entry, which drops the watch sender and
+/// tells every follower that the attach ended. Cheap to clone; clones share one
+/// map.
+#[derive(Clone, Debug, Default)]
+pub struct LiveAttachRegistry {
+    slots: Arc<dashmap::DashMap<String, LiveAttachSlot>>,
+}
+
+impl LiveAttachRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register the attach `connection_id` on the canonical `session`, opened
+    /// with `token`, showing `pane`. The entry lives until the returned guard
+    /// drops.
+    pub fn register(
+        &self,
+        connection_id: &str,
+        session: &str,
+        token: Option<&str>,
+        pane: Option<PaneRef>,
+    ) -> LiveAttachGuard {
+        let (publisher, receiver) = tokio::sync::watch::channel(pane);
+        self.slots.insert(
+            connection_id.to_owned(),
+            LiveAttachSlot {
+                attach: LiveAttach {
+                    session: session.to_owned(),
+                    token: token.map(crate::auth::TokenIdentity::of),
+                    pane: receiver,
+                },
+                publisher,
+            },
+        );
+        LiveAttachGuard {
+            registry: self.clone(),
+            connection_id: connection_id.to_owned(),
+        }
+    }
+
+    /// The live attach `connection_id` names, if any.
+    pub fn lookup(&self, connection_id: &str) -> Option<LiveAttach> {
+        self.slots.get(connection_id).map(|s| s.attach.clone())
+    }
+
+    /// Record that the attach `connection_id` now shows `pane`. Followers are
+    /// woken only when the value changed; an unregistered id is a no-op.
+    pub fn publish_pane(&self, connection_id: &str, pane: Option<PaneRef>) {
+        if let Some(slot) = self.slots.get(connection_id) {
+            slot.publisher.send_if_modified(|current| {
+                let changed = *current != pane;
+                *current = pane;
+                changed
+            });
+        }
+    }
+
+    /// Number of registered attaches.
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Whether no attach is registered.
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+}
+
+/// Removes one attach from its [`LiveAttachRegistry`] when dropped.
+#[derive(Debug)]
+pub struct LiveAttachGuard {
+    registry: LiveAttachRegistry,
+    connection_id: String,
+}
+
+impl Drop for LiveAttachGuard {
+    fn drop(&mut self) {
+        self.registry.slots.remove(&self.connection_id);
+    }
+}
+
 // ─── Internal types ───────────────────────────────────────────────────────────
 
 /// Reply channel handed to `get_layout` for a single layout query (FX-QUERY).

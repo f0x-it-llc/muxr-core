@@ -465,7 +465,12 @@ pub(crate) async fn inbound_loop(
                     // dropped a command outside the read-only boundary. (Loop
                     // continues on other arms.)
                 }
-            } }
+            }
+            // Every move of this attach's pane is a routed control, so this is
+            // the one place it can change: tell any WatchPanes stream that
+            // excludes this attach where it is now.
+            publish_attached_pane(&*sender, &view_state, &connection_id);
+            }
 
             // ── Inbound client frames ────────────────────────────────────────
             next = inbound.next() => match next {
@@ -552,6 +557,26 @@ pub(crate) async fn inbound_loop(
     // evicted relay's successor keeps its slot (`AttachRegistry::deregister`).
     drop(attach_lease);
     // _guard drops here → reader thread shutdown.
+}
+
+// ─── WatchPanes exclusion ─────────────────────────────────────────────────────
+
+/// Publish the pane this attach shows to the live-attach registry
+/// ([`super::live_attaches`]): the sender's own answer when it knows it
+/// ([`MuxSender::attached_pane`]), else the focused pane this relay tracks
+/// (`None` after a bare tab or space switch). Followers are woken only on a
+/// change; an attach that never registered is a no-op.
+fn publish_attached_pane(
+    sender: &dyn MuxSender,
+    view_state: &ViewStateRegistry,
+    connection_id: &str,
+) {
+    let pane = sender.attached_pane().or_else(|| {
+        view_state
+            .get(connection_id)
+            .and_then(|entry| entry.state.focused_pane)
+    });
+    super::live_attaches().publish_pane(connection_id, pane);
 }
 
 // ─── Resize floor ───────────────────────────────────────────────────────────
@@ -4038,5 +4063,82 @@ mod tests {
             assert_eq!((out.toggles, out.creates), (0, 0));
             assert!(out.inputs.is_empty());
         }
+    }
+
+    // ── WatchPanes exclusion: the live-attach registry ───────────────────────
+
+    /// An open attach is registered under its connection id with its session
+    /// and token; a routed FocusPane republishes its pane; the entry goes when
+    /// the attach ends, which closes every follower's watch.
+    #[tokio::test]
+    async fn an_attach_registers_publishes_its_pane_and_deregisters_on_teardown() {
+        use crate::proto::AttachReq;
+
+        let (keep_open, rx) = std::sync::mpsc::channel::<MuxServerMsg>();
+        let backend = NoBackend::default();
+        *backend.attach.0.lock().unwrap() = Some(DualHandle {
+            sender: Box::new(FakeSender::plain()),
+            receiver: Box::new(ChannelRx(rx)),
+            session_name: "dev".into(),
+            resumed_view: None,
+        });
+        let backends = crate::multiplexer::BackendSet::single(
+            crate::cli::BackendKind::Zellij,
+            Arc::new(backend),
+        );
+        let frames = [client_frame::Kind::Attach(AttachReq {
+            session: "zellij:dev".into(),
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        })]
+        .into_iter()
+        .map(grpc_frame)
+        .collect();
+        let decoder = tonic_prost::ProstDecoder::<ClientFrame>::new(Default::default());
+        let inbound =
+            Streaming::<ClientFrame>::new_request(decoder, FramesBody(frames), None, None);
+        let control: ControlRegistry = Arc::new(dashmap::DashMap::new());
+        let _stream = crate::relay::attach_relay(
+            inbound,
+            false,
+            Some("tok-live".into()),
+            crate::client_count::SessionClients::new(),
+            control.clone(),
+            Arc::new(dashmap::DashMap::new()),
+            backends,
+        )
+        .await
+        .expect("attach_relay opens");
+
+        let (connection_id, ctrl) = {
+            let entry = control.iter().next().expect("the relay registered");
+            (entry.key().clone(), entry.sender.clone())
+        };
+        let live = crate::relay::live_attaches()
+            .lookup(&connection_id)
+            .expect("the attach is registered for WatchPanes");
+        assert_eq!(live.session, "zellij:dev");
+        assert_eq!(live.token, Some(crate::auth::TokenIdentity::of("tok-live")));
+        let mut pane = live.pane;
+
+        ctrl.send(RelayControl::FocusPane(PaneRef::terminal(7)))
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        tokio::time::timeout(wait, pane.wait_for(|p| *p == Some(PaneRef::terminal(7))))
+            .await
+            .expect("the focus move is published")
+            .expect("the attach is still live");
+
+        // The backend stream ends → the relay tears down → the entry goes.
+        drop(keep_open);
+        tokio::time::timeout(wait, async { while pane.changed().await.is_ok() {} })
+            .await
+            .expect("the follower sees the attach end");
+        assert!(
+            crate::relay::live_attaches()
+                .lookup(&connection_id)
+                .is_none()
+        );
     }
 }

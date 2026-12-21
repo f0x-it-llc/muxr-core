@@ -110,6 +110,11 @@ impl MuxrService {
         capabilities.push("session-clients".to_owned());
         // Additive capability flag — AttachReq.view_only is honoured. Always on.
         capabilities.push("attach-view-only".to_owned());
+        // Additive capability flag — WatchPanes is served by at least one
+        // served backend; on the others it answers UNIMPLEMENTED.
+        if self.backends.iter().any(|(_, b)| b.supports_pane_streams()) {
+            capabilities.push("pane-streams".to_owned());
+        }
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -539,6 +544,34 @@ mod tests {
         ]));
         let info = version(&one).await;
         assert!(has(&info, "pane-text"), "{:?}", info.capabilities);
+    }
+
+    // ── "pane-streams" capability ────────────────────────────────────────────
+
+    /// Advertised iff at least one served backend serves pane streams. No real
+    /// backend does yet (every one keeps the unsupported default), so a server
+    /// with all four kinds hides it; a serving stand-in beside them shows it.
+    #[tokio::test]
+    async fn pane_streams_is_advertised_iff_a_served_backend_serves_them() {
+        use crate::grpc::helpers::create_test_support::RecordingCreates;
+        use crate::grpc::pane_stream_ops::tests::StreamBackend;
+
+        let without = || Arc::new(RecordingCreates::default()) as _;
+        let none = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+            (BackendKind::Herdr, without()),
+            (BackendKind::Tmux, without()),
+            (BackendKind::Rex, without()),
+        ]));
+        let info = version(&none).await;
+        assert!(!has(&info, "pane-streams"), "{:?}", info.capabilities);
+
+        let one = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+            (BackendKind::Rex, Arc::new(StreamBackend::default()) as _),
+        ]));
+        let info = version(&one).await;
+        assert!(has(&info, "pane-streams"), "{:?}", info.capabilities);
     }
 
     // ── latest_version ───────────────────────────────────────────────────────
