@@ -573,3 +573,87 @@ display-only error text: a client treats any `ok: false` as "not signalled"
 and must not parse the text. `ok: true` means the signal was sent, not that
 the process exited. A full token may signal any process the user muxrd runs as
 may signal.
+
+## Pane streams: backend facts
+
+Measured on 2026-12-21 against isolated servers, as input for the pane-streams
+wire. Nothing here is API yet. "Verified" names the version the observation
+was made on; herdr 0.9.0 was not re-checked.
+
+### herdr (verified 0.9.5, wire protocol 22)
+
+- **Concurrent observers.** One process held a writable `AttachTerminal` on one
+  pane plus 1, 4, 8 and 16 `ObserveTerminal` connections on 16 other panes,
+  then 64 observers on 4 panes (16 per pane). Every observer got `Welcome` and a
+  full frame, then live incremental frames; no error, no eviction, and the
+  owner's stream and input were unaffected. No limit was reached. A pane can be
+  observed by the same process that owns it.
+- **Frames.** First `Terminal { full: true }`, then `full: false` cell diffs
+  of the rendered screen; a change that leaves the screen identical sends no
+  frame. At most about 34 frames/s per pane.
+- **Size.** An observer is rendered at its own `TerminalHello`/`Resize` size,
+  as a top-left crop (or padding) of the pane's grid; it does not follow the
+  pane. An owner's resize or a takeover sends the observer nothing; the
+  observer's own `Resize` gets a full frame at the new size. To show the whole
+  pane, the observer must be sized to the pane's pty, and herdr reports only
+  the rows of it (`pane.get` `scroll.viewport_rows`). The layout `rect` is not
+  the pty size: it includes borders, and a pane in a tab that was never shown
+  keeps the size it was created with.
+- **Endings.** Pane closed: `ServerShutdown { reason: "terminal attach ended:
+  terminal <id> not found" }`, and herdr leaves the socket open. Unknown target:
+  `Welcome` without error, then `ServerShutdown { reason: "terminal session
+  observe failed: terminal target <id> not found" }`. Another owner taking the
+  pane: the previous owner gets `"terminal attach taken over"`, observers get
+  nothing.
+- **Layout.** `pane.layout { pane_id }` returns `workspace_id`, `tab_id`,
+  `zoomed`, `area`, `focused_pane_id`, `panes[] { pane_id, focused, rect }` and
+  `splits[] { id, direction, ratio, rect }`; a rect is `{ x, y, width, height }`
+  in cells of herdr's own tab area (120x40 with no terminal client). A call takes
+  about 0.16 ms. `events.subscribe` type `layout.updated` pushes the whole-tab
+  snapshot (envelope event name `layout_updated`) on split, close, resize and
+  zoom. Focus changes come only as `pane.focused`, `tab.focused` and
+  `workspace.focused`. A pty resize by a direct attach emits no event.
+- **Open cost.** A serial `HerdrBackend::open_attach_with_resume` took about
+  250 ms per attach; the raw handshake takes 0.3 to 4 ms.
+
+### rex (verified 1.0.1, API revision 31)
+
+- **Concurrent read-only attaches.** muxrd held one read-write attach plus 1, 4,
+  8, 16 and 32 read-only attaches on distinct blocks of one session, one control
+  connection per attach, about 9 ms per open; every one was seeded and live and
+  the owner was unaffected. One control connection can also carry data
+  connections to 8 different blocks at once. A second data connection to the
+  same block from the same client is rejected (`already connected to this
+  stream`, reject 0x02).
+- **Read-only is muxrd's.** rex has no viewer mode: a data connection is an
+  output stream, and `terminal.write` succeeds without owning the block. muxrd's
+  read-only attach simply never calls `own_block`, `resize` or `write`.
+- **Seed and resize.** The relay seeds with `SEED_RESET` plus `format` VT. When
+  the owner resizes the block, the stream carries a `resize` message
+  `{ cols, rows, owner }`, which the relay consumes, and then whatever the
+  program redraws; a read-only attach is not reseeded. Output is always
+  formatted for the block's size, and a read-only attach's own resize changes
+  nothing. A closed block ends the data connection with status 4000.
+- **Layout.** `session_view_changed { revision }` is pushed on split, focus,
+  zoom and owner changes, `active_window_changed { window_id }` on a window
+  switch, and a per-block `size_changed { columns, rows, owner }` block event on
+  a pty resize. None carries geometry: re-read `session.view` (p50 3.3 ms, p95
+  7.7 ms, 16 KB for a 36-block session).
+
+### Load with 4 observed panes
+
+Release build, owner plus 4 observers, 10 s windows. Bytes are the total the
+4 streams delivered to muxrd; muxrd CPU is the relay process without gRPC.
+
+| workload in each pane | herdr B/s (frames/s per pane) | rex B/s (messages/s per pane) |
+|---|---|---|
+| idle | 0 | 0 |
+| `yes \| head -c 200000` every 1 s | 790 (3) | 1.08 M (35-104) |
+| `seq \| head -c 200000` every 1 s | 4.6 K (3) | 0.94 M (4-9) |
+| `yes` without pause | 7.3 K (26) | 30.6 M (360-450) |
+| `seq` without pause | 55 K (34) | 26.6 M (1050-1300) |
+
+muxrd CPU stayed at or below 0.3% on herdr and reached 10% on rex. herdr
+throttles itself to screen diffs; rex forwards every byte the program writes,
+so a rex stream needs a byte budget or coalescing in muxrd before it reaches a
+phone.
