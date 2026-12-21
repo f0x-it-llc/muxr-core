@@ -31,6 +31,10 @@
 //!   (`session.attach`, which `data.connect` and block ownership need),
 //!   seeded from `format`, forwarded from the block's data connection,
 //!   re-pointed on focus moves.
+//! - [`panes`] — pane streams (`WatchPanes`): read-only mirrors of a
+//!   window's blocks, one data connection each on one control connection per
+//!   stream, the layout re-read from `session.view` on Rex's hints, each
+//!   mirror held to the per-pane byte budget.
 //! - [`subscribe`] — the event kernel: one control connection watching every
 //!   session, keeping the agent rows from terminal `program_status` and
 //!   publishing status, pane-close and layout events on the event bus.
@@ -42,6 +46,7 @@ pub mod api;
 pub mod backend;
 pub mod control;
 pub mod layout;
+pub mod panes;
 pub mod paths;
 pub mod registry;
 pub mod relay;
