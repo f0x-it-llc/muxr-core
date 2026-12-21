@@ -39,7 +39,11 @@
 //! terminals and `scroll.viewport_rows`), so a burst of events is one read. A
 //! [`SAFETY_POLL`] re-read catches what herdr does not push — a pty resized by a
 //! direct attach emits nothing. A layout item is emitted only when the pane set,
-//! a rect, the focus, the tab, the area or the mirror split changed.
+//! a rect, the focus, the tab, the area, the mirror split or the excluded pane
+//! changed; the excluded pane compared is the one the read was made with.
+//!
+//! A fixed tab the registry does not know, or one with no panes left at the
+//! first read, is refused with `PaneStreamError::UnknownTab`.
 //!
 //! ## Observer size
 //!
@@ -63,6 +67,16 @@
 //! (bounded by [`HELD_SEED_CAP`]), so a slow consumer gets one coalesced seed.
 //! Layout and gone items are never dropped: they wait in an outbox, and no
 //! render overtakes a queued layout.
+//!
+//! ## Reseed requests
+//!
+//! The gRPC layer drops a render of a pane that is the excluded attach's when it
+//! takes it, and then asks for a fresh seed of that pane
+//! (`PaneStream::request_reseed`): a move of the attach there and back before
+//! the next layout read leaves the layout unchanged, so only the gRPC layer
+//! knows. The coordinator takes the requests on every wake-up and asks herdr
+//! for a full frame of each pane it still observes, exactly as after a budget
+//! window; increments of the pane are dropped until that seed is out.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -81,7 +95,8 @@ use tokio::sync::{oneshot, watch};
 use crate::multiplexer::types::{
     PANE_STREAM_BUDGET_WINDOW, PANE_STREAM_BYTE_BUDGET, PaneGrid, PaneRef, PaneSnapshot,
     PaneStream, PaneStreamError, PaneStreamItem, PaneStreamLayout, PaneStreamRender,
-    PaneStreamRequest, PaneStreamTab, UnknownSession, pane_stream_channel, select_mirrored_panes,
+    PaneStreamRequest, PaneStreamTab, ReseedRequests, UnknownSession, pane_stream_channel,
+    select_mirrored_panes,
 };
 
 use super::api::{PaneInfo, PaneLayoutPane, PaneLayoutRect, PaneLayoutSnapshot};
@@ -230,6 +245,10 @@ struct Mirror {
 struct View {
     layout: PaneStreamLayout,
     mirrors: Vec<Mirror>,
+    /// The excluded attach's pane the view was built with. The layout key
+    /// holds this one, never a later read of the watch: a move published
+    /// between the read and its apply must still re-send the layout.
+    excluded: Option<PaneRef>,
 }
 
 /// Build the [`View`] of one `pane.layout` snapshot. `infos` is an unscoped
@@ -289,6 +308,7 @@ fn build_view(
             unmirrored_pane_ids: selection.unmirrored,
         },
         mirrors,
+        excluded,
     }
 }
 
@@ -756,17 +776,18 @@ pub(super) fn open_with_stats(
         PaneStreamTab::FollowAttach => Target::FollowAttach,
         PaneStreamTab::Active => Target::Active,
         PaneStreamTab::Fixed(tab_id) => {
-            let herdr_tab = control.tab_registry().herdr_tab_id(tab_id).ok_or_else(|| {
-                PaneStreamError::Failed(anyhow!("herdr: no tab {tab_id} in this session"))
-            })?;
+            let herdr_tab = control
+                .tab_registry()
+                .herdr_tab_id(tab_id)
+                .ok_or(PaneStreamError::UnknownTab(tab_id))?;
             Target::Fixed(herdr_tab)
         }
     };
 
     let (inbox_tx, inbox) = mpsc::channel();
-    let (tx, stream) = pane_stream_channel();
+    let (tx, stream, reseeds) = pane_stream_channel();
     let excluded = req.exclude.as_ref().map(|e| e.pane.clone());
-    let mut coordinator = Coordinator {
+    let mut coordinator = Coordinator::new(Parts {
         control,
         wire,
         protocol: info.protocol,
@@ -774,19 +795,10 @@ pub(super) fn open_with_stats(
         cap: req.max_panes,
         excluded: excluded.clone(),
         tx: tx.clone(),
+        reseeds,
         inbox_tx: inbox_tx.clone(),
-        observers: HashMap::new(),
-        outbox: VecDeque::new(),
-        last_key: None,
-        subscription: None,
-        resubscribe_at: None,
-        next_generation: 1,
-        cooldown: HashMap::new(),
-        dirty_at: None,
-        next_read: Instant::now() + SAFETY_POLL,
-        read_failures: 0,
         stats: Arc::clone(&stats),
-    };
+    });
     let generation = coordinator.next_generation();
     let subscription =
         start_subscription(sub_stream, sub_reader, generation, inbox_tx.clone(), &stats)
@@ -796,10 +808,15 @@ pub(super) fn open_with_stats(
     // The first read happens here, so a tab that is not there, or a herdr that
     // fails, is refused before the stream opens; its layout is the first item.
     let first = match coordinator.read() {
+        // Only a fixed tab is ever gone: it closed since the registry saw it.
         Ok(Shown::TabGone) => {
-            return Err(PaneStreamError::Failed(anyhow!(
-                "herdr: the requested tab has no panes (closed?)"
-            )));
+            return Err(match req.tab {
+                PaneStreamTab::Fixed(tab_id) => {
+                    log::info!("herdr pane stream: tab {tab_id} has no panes (closed?) at open");
+                    PaneStreamError::UnknownTab(tab_id)
+                }
+                _ => PaneStreamError::Failed(anyhow!("herdr: the shown tab has no panes")),
+            });
         }
         Ok(read) => read,
         Err(e) => return Err(PaneStreamError::Failed(e)),
@@ -877,8 +894,11 @@ struct Observer {
 #[derive(Debug)]
 enum Shown {
     View(View),
-    /// Nothing to show (the excluded attach's pane is unknown or gone).
-    Nothing,
+    /// Nothing to show (the excluded attach's pane, as read then, is unknown
+    /// or gone).
+    Nothing {
+        excluded: Option<PaneRef>,
+    },
     /// The fixed tab has no panes left: the stream ends.
     TabGone,
 }
@@ -890,6 +910,20 @@ enum Flow {
     End,
 }
 
+/// What a [`Coordinator`] is built from.
+struct Parts {
+    control: Arc<HerdrControl>,
+    wire: PathBuf,
+    protocol: u32,
+    target: Target,
+    cap: usize,
+    excluded: Option<watch::Receiver<Option<PaneRef>>>,
+    tx: tokio::sync::mpsc::Sender<PaneStreamItem>,
+    reseeds: ReseedRequests,
+    inbox_tx: mpsc::Sender<Input>,
+    stats: Arc<StreamStats>,
+}
+
 struct Coordinator {
     control: Arc<HerdrControl>,
     wire: PathBuf,
@@ -898,11 +932,15 @@ struct Coordinator {
     cap: usize,
     excluded: Option<watch::Receiver<Option<PaneRef>>>,
     tx: tokio::sync::mpsc::Sender<PaneStreamItem>,
+    /// Panes the gRPC layer dropped a render of: each still observed gets a
+    /// fresh seed before any further increment.
+    reseeds: ReseedRequests,
     inbox_tx: mpsc::Sender<Input>,
     observers: HashMap<u32, Observer>,
     /// Items that must not be dropped (layout, gone, failure), in order.
     outbox: VecDeque<PaneStreamItem>,
-    /// [`layout_key`] of the last layout queued, with the excluded pane then.
+    /// [`layout_key`] of the last layout queued, with the excluded pane its
+    /// view was built with ([`View::excluded`]).
     last_key: Option<(PaneStreamLayout, Option<PaneRef>)>,
     subscription: Option<(u64, Conn)>,
     resubscribe_at: Option<Instant>,
@@ -917,6 +955,31 @@ struct Coordinator {
 }
 
 impl Coordinator {
+    fn new(p: Parts) -> Self {
+        Self {
+            control: p.control,
+            wire: p.wire,
+            protocol: p.protocol,
+            target: p.target,
+            cap: p.cap,
+            excluded: p.excluded,
+            tx: p.tx,
+            reseeds: p.reseeds,
+            inbox_tx: p.inbox_tx,
+            observers: HashMap::new(),
+            outbox: VecDeque::new(),
+            last_key: None,
+            subscription: None,
+            resubscribe_at: None,
+            next_generation: 1,
+            cooldown: HashMap::new(),
+            dirty_at: None,
+            next_read: Instant::now() + SAFETY_POLL,
+            read_failures: 0,
+            stats: p.stats,
+        }
+    }
+
     fn next_generation(&mut self) -> u64 {
         let generation = self.next_generation;
         self.next_generation += 1;
@@ -930,6 +993,7 @@ impl Coordinator {
     // ── Reading ──────────────────────────────────────────────────────────────
 
     /// Read the shown tab: two JSON calls (`pane.layout`, unscoped `pane.list`).
+    /// The excluded pane is read once, here, and travels with the result.
     fn read(&self) -> Result<Shown> {
         let excluded = self.excluded_pane();
         let (layout, infos) = match &self.target {
@@ -938,11 +1002,11 @@ impl Coordinator {
                     .filter(|p| !p.is_plugin)
                     .and_then(|p| self.control.pane_registry().herdr_pane_id(p.id))
                 else {
-                    return Ok(Shown::Nothing);
+                    return Ok(Shown::Nothing { excluded });
                 };
                 let layout = match self.control.pane_layout(Some(&herdr_pane)) {
                     Ok(layout) => layout,
-                    Err(e) if is_pane_not_found(&e) => return Ok(Shown::Nothing),
+                    Err(e) if is_pane_not_found(&e) => return Ok(Shown::Nothing { excluded }),
                     Err(e) => return Err(e),
                 };
                 (layout, self.control.list_all_panes()?)
@@ -1036,9 +1100,10 @@ impl Coordinator {
     fn apply(&mut self, read: Shown, now: Instant) -> Flow {
         let view = match read {
             Shown::View(view) => view,
-            Shown::Nothing => View {
+            Shown::Nothing { excluded } => View {
                 layout: PaneStreamLayout::default(),
                 mirrors: Vec::new(),
+                excluded,
             },
             Shown::TabGone => {
                 log::info!("herdr pane stream: the watched tab closed, ending the stream");
@@ -1065,8 +1130,10 @@ impl Coordinator {
         }
 
         // The excluded pane is part of the key: a move of it re-sends the layout
-        // even when the tab itself did not change.
-        let key = (layout_key(&view.layout), self.excluded_pane());
+        // even when the tab itself did not change. It is the pane the view was
+        // built with: a move published since the read is not in this layout,
+        // and the refresh that move triggers must find the key different.
+        let key = (layout_key(&view.layout), view.excluded);
         if self.last_key.as_ref() != Some(&key) {
             self.queue_layout(view.layout);
             self.last_key = Some(key);
@@ -1283,7 +1350,9 @@ impl Coordinator {
             }
             return;
         }
-        if observer.suppressed {
+        if observer.suppressed || observer.needs_reseed {
+            // A seed is due: an increment now would build on a state the
+            // client may not have.
             return;
         }
         if !observer.budget.admit(now, bytes.len()) {
@@ -1312,6 +1381,7 @@ impl Coordinator {
     /// Deliver what is queued, in order: the outbox first, then held seeds;
     /// request the seeds that are due. `End` once the stream is closed.
     fn upkeep(&mut self, now: Instant) -> Flow {
+        self.take_reseeds();
         while let Some(item) = self.outbox.pop_front() {
             match self.tx.try_send(item) {
                 Ok(()) => {}
@@ -1346,6 +1416,22 @@ impl Coordinator {
             }
         }
         Flow::Continue
+    }
+
+    /// Take the gRPC layer's reseed requests: an observed pane whose next
+    /// render is not already a seed (one held, or a full frame asked for) gets
+    /// one, and no increment of it goes out before. A pane no longer observed
+    /// needs nothing: a new observer starts with a seed.
+    fn take_reseeds(&mut self) {
+        for pane in self.reseeds.take() {
+            let Some(observer) = self.observers.get_mut(&pane) else {
+                continue;
+            };
+            if observer.awaiting_since.is_none() && observer.held_seed.is_none() {
+                log::debug!("herdr pane stream: pane {pane} reseeds (a render of it was dropped)");
+                observer.needs_reseed = true;
+            }
+        }
     }
 
     /// Hand the last item over even into a full channel, for a bounded time.

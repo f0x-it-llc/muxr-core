@@ -869,6 +869,14 @@ pub const PANE_STREAM_BUDGET_WINDOW: std::time::Duration = std::time::Duration::
 /// with `try_send`; a full channel is the backpressure signal (see
 /// [`PANE_STREAM_BYTE_BUDGET`]).
 pub const PANE_STREAM_CHANNEL_BOUND: usize = 64;
+/// The most `WatchPanes` streams the server holds at once, opening ones
+/// included; the next open answers `RESOURCE_EXHAUSTED`. Each holds a backend
+/// thread plus one backend connection (and thread) per mirrored pane, and its
+/// open holds a blocking-pool thread, so this bounds all of them.
+pub const PANE_STREAM_MAX_STREAMS: usize = 16;
+/// The most of those [`PANE_STREAM_MAX_STREAMS`] one session token holds at
+/// once, so one token cannot take every slot.
+pub const PANE_STREAM_MAX_STREAMS_PER_TOKEN: usize = 4;
 
 /// The number of panes a request for `requested` mirrors: 0 means
 /// [`PANE_STREAM_DEFAULT_PANES`], anything else is clamped to
@@ -893,8 +901,9 @@ pub enum PaneStreamTab {
     /// changes (`tab_id` 0 with no excluded attach; read-write only).
     Active,
     /// This tab only (`tab_id` non-zero; read-write only). A tab id the session
-    /// does not hold is refused at open ([`PaneStreamError::Failed`]); a tab
-    /// that closes later ends the stream (the adapter drops its sender).
+    /// does not hold, or a tab that has closed, is refused at open
+    /// ([`PaneStreamError::UnknownTab`]); a tab that closes later ends the
+    /// stream (the adapter drops its sender).
     Fixed(u64),
 }
 
@@ -993,8 +1002,12 @@ pub enum PaneStreamError {
     /// herdr without wire protocol 22 or `pane.layout`): `FAILED_PRECONDITION`
     /// with the reason.
     Unavailable(String),
-    /// Anything else: an unknown session or tab ([`UnknownSession`] in the
-    /// chain → `NOT_FOUND`) or a backend failure (`INTERNAL`, cause logged).
+    /// The fixed tab asked for ([`PaneStreamTab::Fixed`]) is not one of the
+    /// session's, or has closed: `NOT_FOUND` naming the tab, so a client that
+    /// raced `GetLayout` against a closing tab can tell it from a failure.
+    UnknownTab(u64),
+    /// Anything else: an unknown session ([`UnknownSession`] in the chain →
+    /// `NOT_FOUND`) or a backend failure (`INTERNAL`, cause logged).
     Failed(anyhow::Error),
 }
 
@@ -1003,6 +1016,7 @@ impl std::fmt::Display for PaneStreamError {
         match self {
             Self::Unsupported(why) => write!(f, "pane streams unsupported: {why}"),
             Self::Unavailable(why) => write!(f, "pane streams unavailable: {why}"),
+            Self::UnknownTab(tab_id) => write!(f, "no tab {tab_id} in this session"),
             Self::Failed(e) => write!(f, "pane stream failed: {e:#}"),
         }
     }
@@ -1020,6 +1034,7 @@ impl std::error::Error for PaneStreamError {}
 #[derive(Debug)]
 pub struct PaneStream {
     rx: tokio::sync::mpsc::Receiver<PaneStreamItem>,
+    reseeds: ReseedRequests,
 }
 
 impl PaneStream {
@@ -1028,13 +1043,62 @@ impl PaneStream {
     pub async fn recv(&mut self) -> Option<PaneStreamItem> {
         self.rx.recv().await
     }
+
+    /// Ask the adapter for a fresh seed of `pane_id`. The gRPC layer calls it
+    /// when it dropped a render of that pane (the pane was the excluded
+    /// attach's when the render was taken): the client is then missing bytes,
+    /// so no increment of the pane may reach it before a new seed, and the
+    /// adapter must send one even when the pane is quiet. Never blocks.
+    pub fn request_reseed(&self, pane_id: u32) {
+        self.reseeds.request(pane_id);
+    }
+}
+
+/// The adapter's end of [`PaneStream::request_reseed`]: the panes the gRPC
+/// layer wants a fresh seed for. An adapter takes them as it goes and, for
+/// each pane it still mirrors, sends a seed before any further increment.
+/// A pane it no longer mirrors needs nothing: its next mirror starts with a
+/// seed anyway.
+#[derive(Debug, Clone, Default)]
+pub struct ReseedRequests {
+    panes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>,
+}
+
+impl ReseedRequests {
+    fn request(&self, pane_id: u32) {
+        self.lock().insert(pane_id);
+    }
+
+    /// The panes asked for since the last call, in id order; clears them.
+    pub fn take(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.lock()).into_iter().collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u32>> {
+        self.panes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// A new pane-stream channel of [`PANE_STREAM_CHANNEL_BOUND`] items: the
-/// adapter keeps the sender, the backend entry returns the [`PaneStream`].
-pub fn pane_stream_channel() -> (tokio::sync::mpsc::Sender<PaneStreamItem>, PaneStream) {
+/// adapter keeps the sender and the [`ReseedRequests`], the backend entry
+/// returns the [`PaneStream`].
+pub fn pane_stream_channel() -> (
+    tokio::sync::mpsc::Sender<PaneStreamItem>,
+    PaneStream,
+    ReseedRequests,
+) {
     let (tx, rx) = tokio::sync::mpsc::channel(PANE_STREAM_CHANNEL_BOUND);
-    (tx, PaneStream { rx })
+    let reseeds = ReseedRequests::default();
+    (
+        tx,
+        PaneStream {
+            rx,
+            reseeds: reseeds.clone(),
+        },
+        reseeds,
+    )
 }
 
 /// Which listed panes a pane stream mirrors.
@@ -1332,11 +1396,32 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_a_pane_stream_closes_the_adapter_side() {
-        let (tx, stream) = pane_stream_channel();
+        let (tx, stream, _reseeds) = pane_stream_channel();
         assert!(!tx.is_closed());
         drop(stream);
         assert!(tx.is_closed());
         tx.closed().await;
         assert!(tx.try_send(PaneStreamItem::Gone { pane_id: 1 }).is_err());
+    }
+
+    /// A reseed request reaches the adapter's end once per pane, in id order,
+    /// and is consumed by the take.
+    #[test]
+    fn reseed_requests_reach_the_adapter_once_per_pane() {
+        let (_tx, stream, reseeds) = pane_stream_channel();
+        assert!(reseeds.take().is_empty());
+        stream.request_reseed(7);
+        stream.request_reseed(3);
+        stream.request_reseed(7);
+        assert_eq!(reseeds.take(), [3, 7]);
+        assert!(reseeds.take().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_tab_names_the_tab() {
+        assert_eq!(
+            PaneStreamError::UnknownTab(42).to_string(),
+            "no tab 42 in this session"
+        );
     }
 }

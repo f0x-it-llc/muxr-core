@@ -615,6 +615,11 @@ attach; the stream then follows, see below).
   token replaces the earlier one, which ends (OK). Empty = no replacement; an
   id longer than 128 bytes is ignored. Stream ids and attach ids live in
   separate registries: a stream never evicts an attach or the reverse.
+  The earlier stream ends as soon as the replacing request has passed its
+  checks and holds a stream slot (see Limits), before the new stream's
+  backend open: a replacement whose open then fails leaves neither stream, and
+  the client opens again. A replacement is never refused for the slot of the
+  stream it replaces: it takes that slot over.
 
 **Read-only tokens.** A read-only token may watch only the tab its own attach
 shows: it must name that attach in `exclude_connection_id`
@@ -644,6 +649,11 @@ never shows a tab the attach does not. A read-write token may watch any tab.
 - `gone` (`PaneGone`): a mirrored pane's render stream ended (the pane closed
   or left the mirror set); other panes keep streaming. A later render for the
   pane is a reset.
+- **No increment after a gap.** When the server drops a render of a mirrored
+  pane (the excluded attach showed that pane at that moment, even if it has
+  since moved back), the next render it sends for the pane is a `reset`; no
+  increment of the pane reaches the client in between. A client therefore
+  never applies an increment to a state that is missing bytes.
 - Panes over the cap are listed in `unmirrored_pane_ids` and get no render; a
   client draws a placeholder. Panes are chosen in layout order.
 
@@ -654,6 +664,8 @@ never shows a tab the attach does not. A read-write token may watch any tab.
 | Mirrored panes, default | 8 | `PANE_STREAM_DEFAULT_PANES` |
 | Mirrored panes, hard cap | 16 | `PANE_STREAM_MAX_PANES` |
 | Increment bytes per mirrored pane | 128 KiB per 1 s window | `PANE_STREAM_BYTE_BUDGET`, `PANE_STREAM_BUDGET_WINDOW` |
+| Pane streams open at once, server-wide | 16 | `PANE_STREAM_MAX_STREAMS` |
+| Pane streams open at once, per session token | 4 | `PANE_STREAM_MAX_STREAMS_PER_TOKEN` |
 
 (constants in `muxrd/src/multiplexer/types.rs`). The byte budget is applied per
 pane: once a pane's increments pass it inside a window, its queued and further
@@ -662,16 +674,32 @@ sent when the window ends. A client that reads slower than the stream produces
 gets the same treatment, so it receives a fresh seed rather than an unbounded
 queue.
 
+The stream limits count every stream the server holds, read-only tokens' and
+streams still opening included; past either, the open answers
+`RESOURCE_EXHAUSTED` with a message naming the limit reached (the per-token
+one is checked first). A stream holds its slot from before its backend open
+until it ends, however it ends; an open that fails frees its slot, and one
+that times out frees it once the backend gives up. A replacement (same
+`client_instance_id`, see Request) takes over the slot of the live stream it
+replaces, so it is not refused at a limit; a stream that is still opening has
+no slot to hand over, and its replacement needs a free one.
+
 ### Ending and errors
 
 Errors before the first frame: the session errors above; `UNIMPLEMENTED`
 (naming the backend) for a session whose backend has no pane streams;
 `FAILED_PRECONDITION` with the reason when the backend's peer lacks what pane
 streams need, or for a refused `exclude_connection_id`; `PERMISSION_DENIED`
-for the read-only rule; a terse `INTERNAL` for a backend failure.
+for the read-only rule; `NOT_FOUND` naming the tab ("no tab N in this
+session") for a non-zero `tab_id` the session does not hold or that has
+closed, so a client that raced `GetLayout` against a closing tab can tell it
+from a failure; `RESOURCE_EXHAUSTED` naming the limit when the server-wide or
+the per-token stream limit is reached (see Limits); a terse `INTERNAL` for a
+backend failure or an open that timed out.
 
 Once open, the stream ends with OK when the client goes away, when a later
-stream with the same `client_instance_id` replaces it, when the excluded
+stream with the same `client_instance_id` replaces it (one replaced while it
+was still opening ends at once, with no frame), when the excluded
 attach ends, or when the backend ends it (a watched tab closed). The session
 token is re-validated every 30 s, as on `WatchAgents`, and a revoked token
 ends the stream with `UNAUTHENTICATED`. A backend failure ends it with that

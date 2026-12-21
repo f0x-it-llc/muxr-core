@@ -42,7 +42,9 @@
 //! The shown window is the excluded attach's (followed through
 //! [`ExcludedAttach::pane`](crate::multiplexer::ExcludedAttach)), the
 //! session's active one, or a fixed one. While the attach's pane is unknown
-//! nothing is shown: the layout is empty. A fixed window that closes ends the
+//! nothing is shown: the layout is empty. A fixed window that is not the
+//! session's, or no longer placed, at open is refused
+//! (`PaneStreamError::UnknownTab`); one that closes later ends the
 //! stream without an error (the sender is dropped); a session that goes ends
 //! it with an [`UnknownSession`] failure, a lost control connection with a
 //! plain one.
@@ -53,6 +55,14 @@
 //! `Gone`, the layout follows, and the block it left is mirrored afresh, its
 //! seed after that layout. Stopping a mirror waits for its thread, so no
 //! render of a stopped mirror follows its `Gone`.
+//!
+//! A move there and back between two looks (`excluded_moved` compares
+//! values) is not seen here, yet the gRPC layer may have dropped renders of
+//! the block the attach briefly showed. It then asks for a fresh seed of that
+//! pane (`PaneStream::request_reseed`); the stream's thread takes the
+//! requests on every wake and raises the mirror's reseed signal, and the
+//! mirror drops what it holds and sends a seed before any further increment
+//! (unless a seed is already due).
 //!
 //! ## Mirrors
 //! Each mirror runs on a thread of its own (`Mirror`): it reads its data
@@ -103,7 +113,8 @@ use tokio::sync::watch;
 use crate::multiplexer::types::{
     MirrorSelection, PANE_STREAM_BUDGET_WINDOW, PANE_STREAM_BYTE_BUDGET, PaneGrid, PaneRef,
     PaneStream, PaneStreamError, PaneStreamItem, PaneStreamLayout, PaneStreamRender,
-    PaneStreamRequest, PaneStreamTab, UnknownSession, pane_stream_channel, select_mirrored_panes,
+    PaneStreamRequest, PaneStreamTab, ReseedRequests, UnknownSession, pane_stream_channel,
+    select_mirrored_panes,
 };
 
 use super::api::{
@@ -252,7 +263,7 @@ fn open(
         tuning: p.tuning,
         client,
     });
-    let (tx, stream) = pane_stream_channel();
+    let (tx, stream, reseeds) = pane_stream_channel();
     let (notes_tx, notes) = std_mpsc::channel();
     let mut excluded = req.exclude.map(|e| e.pane);
     let excluded_pane = excluded.as_mut().and_then(|rx| *rx.borrow_and_update());
@@ -264,6 +275,7 @@ fn open(
         excluded_pane,
         events,
         tx,
+        reseeds,
         notes_tx,
         notes,
         revision: view.revision,
@@ -533,9 +545,14 @@ impl End {
         match self {
             Self::Unavailable(why) => PaneStreamError::Unavailable(why),
             Self::SessionGone => PaneStreamError::Failed(unknown_session(&w.ctx.bare)),
-            Self::TabClosed => {
-                PaneStreamError::Failed(anyhow!("{:?}: not a window of this rex session", w.tab))
-            }
+            // Only a fixed window closes the stream: one this session does not
+            // hold, or no longer places.
+            Self::TabClosed => match w.tab {
+                PaneStreamTab::Fixed(tab_id) => PaneStreamError::UnknownTab(tab_id),
+                other => {
+                    PaneStreamError::Failed(anyhow!("{other:?}: not a window of this rex session"))
+                }
+            },
             Self::Lost(why) => PaneStreamError::Failed(anyhow!("rex connection lost: {why}")),
             Self::Failed(e) => PaneStreamError::Failed(e),
             Self::Cancelled | Self::AttachEnded => {
@@ -556,6 +573,8 @@ struct MirrorHandle {
     stop: Arc<AtomicBool>,
     /// Raised by the mirror when it announced its own `Gone`.
     gone: Arc<AtomicBool>,
+    /// Raised by the stream to have the mirror send a fresh seed.
+    reseed: Arc<AtomicBool>,
     thread: JoinHandle<()>,
 }
 
@@ -570,6 +589,9 @@ struct Watcher {
     excluded_pane: Option<PaneRef>,
     events: EventReceiver,
     tx: Sender<PaneStreamItem>,
+    /// Panes the gRPC layer dropped a render of: each mirror still running
+    /// is told to reseed.
+    reseeds: ReseedRequests,
     notes_tx: std_mpsc::Sender<Note>,
     notes: std_mpsc::Receiver<Note>,
     /// The last view read.
@@ -662,6 +684,7 @@ impl Watcher {
             while let Ok(Note::Ended { pane }) = self.notes.try_recv() {
                 self.mirror_ended(pane);
             }
+            self.take_reseeds();
             let moved = match self.excluded_moved() {
                 Ok(moved) => moved,
                 Err(end) => return end,
@@ -684,6 +707,21 @@ impl Watcher {
 
     fn mark_dirty(&mut self) {
         self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Pass the gRPC layer's reseed requests to the mirrors they name; a
+    /// pane no longer mirrored needs nothing (a new mirror starts with a
+    /// seed).
+    fn take_reseeds(&self) {
+        for pane in self.reseeds.take() {
+            if let Some(handle) = self.mirrors.get(&pane) {
+                log::debug!(
+                    "rex pane stream [{}]: pane {pane} reseeds (a render of it was dropped)",
+                    self.ctx.label
+                );
+                handle.reseed.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     fn on_event(&mut self, envelope: EventEnvelope) -> Result<(), End> {
@@ -1000,6 +1038,7 @@ impl Watcher {
             Ok(conn) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 let gone = Arc::new(AtomicBool::new(false));
+                let reseed = Arc::new(AtomicBool::new(false));
                 let mirror = Mirror::new(
                     Arc::clone(&self.ctx),
                     pane,
@@ -1009,6 +1048,7 @@ impl Watcher {
                     Signals {
                         stop: Arc::clone(&stop),
                         gone: Arc::clone(&gone),
+                        reseed: Arc::clone(&reseed),
                         notes: self.notes_tx.clone(),
                     },
                 );
@@ -1017,8 +1057,15 @@ impl Watcher {
                     .spawn(move || mirror.run())
                 {
                     Ok(thread) => {
-                        self.mirrors
-                            .insert(pane, MirrorHandle { stop, gone, thread });
+                        self.mirrors.insert(
+                            pane,
+                            MirrorHandle {
+                                stop,
+                                gone,
+                                reseed,
+                                thread,
+                            },
+                        );
                         return Ok(());
                     }
                     Err(e) => anyhow::Error::new(e).context("spawn a mirror thread"),
@@ -1094,6 +1141,8 @@ struct Signals {
     stop: Arc<AtomicBool>,
     /// Raised by the mirror as it announces its own `Gone`.
     gone: Arc<AtomicBool>,
+    /// Raised by the stream when the gRPC layer asked for a fresh seed.
+    reseed: Arc<AtomicBool>,
     notes: std_mpsc::Sender<Note>,
 }
 
@@ -1253,6 +1302,21 @@ impl Mirror {
     /// the budget window, and reseed when one is due.
     fn settle(&mut self) -> Result<(), MirrorEnd> {
         let tuning = self.ctx.tuning;
+        if self.signals.reseed.swap(false, Ordering::SeqCst) && !self.need_seed {
+            // The gRPC layer dropped a render of this pane: nothing more of
+            // it goes out before a fresh seed. With `need_seed` already set
+            // one is on its way (a budget window's end keeps its own pace).
+            log::debug!(
+                "rex pane stream [{}]: pane {} reseeds (a render of it was dropped)",
+                self.ctx.label,
+                self.pane
+            );
+            self.dropped += self.pending.len();
+            self.pending.clear();
+            self.pending_since = None;
+            self.need_seed = true;
+            self.reseed_due = true;
+        }
         if self.pending.len() >= tuning.flush_bytes
             || self
                 .pending_since
@@ -2453,6 +2517,70 @@ mod tests {
         assert_read_only(&fake);
     }
 
+    /// The attach moves to a2 and back faster than the stream looks, while
+    /// the gRPC layer drops a render of a2 and asks for its reseed. Whatever
+    /// the stream saw of the move, a2 ends with a fresh seed (a new `format`
+    /// read) and its output follows that seed as increments.
+    #[test]
+    fn a_there_and_back_move_ends_with_a_fresh_seed_for_the_briefly_excluded_pane() {
+        let fake = Fake::start();
+        let regs = Regs::new();
+        let (mut reader, _thread, moves) = following(&fake, &regs, "block:a1", tuning());
+        let (a1, a2, a3) = (
+            regs.pane("block:a1"),
+            regs.pane("block:a2"),
+            regs.pane("block:a3"),
+        );
+        reader.layout();
+        reader.seeds(&[a2, a3]);
+
+        moves.send(Some(PaneRef::terminal(a2))).unwrap();
+        moves.send(Some(PaneRef::terminal(a1))).unwrap();
+        // Let a hand-over the stream did see settle, then count a2's seeds.
+        reader.drain(Duration::from_millis(200));
+        let formats = fake.formats("block:a2");
+        reader.stream.request_reseed(a2);
+        let items = reader.until(|i| is_render_of(i, a2, true));
+        assert!(
+            fake.formats("block:a2") > formats,
+            "a fresh seed was read for a2: {items:?}"
+        );
+        let Some(PaneStreamItem::Render(seed)) = items.last() else {
+            unreachable!()
+        };
+        assert!(seed.data.starts_with(SEED_RESET));
+
+        fake.push_data("block:a2", b"AFTER-RESEED");
+        reader.until(|i| {
+            matches!(i, PaneStreamItem::Render(r) if r.pane_id == a2 && r.seed.is_none()
+                && contains(&r.data, b"AFTER-RESEED"))
+        });
+        // a3 was not asked for and is left alone.
+        assert_eq!(fake.formats("block:a3"), 1);
+        assert_read_only(&fake);
+    }
+
+    /// A reseed request for a pane that is not mirrored reads nothing.
+    #[test]
+    fn a_reseed_request_for_an_unmirrored_pane_reads_nothing() {
+        let fake = Fake::start();
+        let regs = Regs::new();
+        let (mut reader, _thread, _moves) = following(&fake, &regs, "block:a1", tuning());
+        let (a1, a2, a3) = (
+            regs.pane("block:a1"),
+            regs.pane("block:a2"),
+            regs.pane("block:a3"),
+        );
+        reader.layout();
+        reader.seeds(&[a2, a3]);
+        reader.stream.request_reseed(a1);
+        reader.stream.request_reseed(4242);
+        assert!(reader.drain(Duration::from_millis(200)).is_empty());
+        assert_eq!(fake.formats("block:a1"), 0);
+        assert_eq!(fake.formats("block:a2"), 1);
+        assert_eq!(fake.formats("block:a3"), 1);
+    }
+
     #[test]
     fn a_remote_resize_reseeds_the_pane_at_its_new_size() {
         let fake = Fake::start();
@@ -2783,11 +2911,22 @@ mod tests {
         let open_with = |tab: PaneStreamTab| {
             open(params(&fake, &regs, tuning()), request(tab, None, 8)).map(|(s, _)| s)
         };
-        // A tab that is not one of this session's.
+        // A tab that is not one of this session's: an unknown tab, named.
         assert!(matches!(
             open_with(PaneStreamTab::Fixed(9999)),
-            Err(PaneStreamError::Failed(_))
+            Err(PaneStreamError::UnknownTab(9999))
         ));
+        // A window of this session that has closed: the same.
+        let w2 = regs.tab("window:w2");
+        let mut view = standard_view();
+        view["windows"].as_array_mut().unwrap().truncate(1);
+        fake.set_view(view);
+        match open_with(PaneStreamTab::Fixed(w2)) {
+            Err(PaneStreamError::UnknownTab(tab)) => assert_eq!(tab, w2),
+            other => panic!("expected UnknownTab({w2}), got {other:?}"),
+        }
+        fake.set_view(standard_view());
+        assert_eq!(fake.count("data.connect"), 0, "nothing was mirrored");
         // A server without data connections for a joined client.
         lock(&fake.shared)
             .fail

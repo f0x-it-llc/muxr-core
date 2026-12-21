@@ -13,18 +13,42 @@
 //! to `PaneStreamFrame`s and enforces the ordering contract whatever the
 //! adapter does: revisions are stamped here, a render for a pane the last
 //! layout does not mirror is dropped, and a pane's increments are dropped until
-//! its first seed. The stream ends when the client goes, when a later stream
-//! with the same `client_instance_id` under the same token replaces it, when the
-//! excluded attach ends, when the adapter ends it, or — with `UNAUTHENTICATED` —
-//! when the session token stops validating (re-checked every
-//! [`TOKEN_RECHECK_INTERVAL`], as `WatchAgents` does). Dropping the
-//! [`PaneStream`] when the pump ends is the backend's cancel signal.
+//! its first seed. A render of the pane the excluded attach shows when the pump
+//! takes it is dropped too; the pane then counts as unseeded again (its
+//! increments are dropped until a fresh seed) and the adapter is asked for that
+//! seed ([`PaneStream::request_reseed`]), because a move of the attach there and
+//! back between two of its reads is invisible to it. The stream ends when the
+//! client goes, when a later stream with the same `client_instance_id` under the
+//! same token replaces it, when the excluded attach ends, when the adapter ends
+//! it, or — with `UNAUTHENTICATED` — when the session token stops validating
+//! (re-checked every [`TOKEN_RECHECK_INTERVAL`], as `WatchAgents` does).
+//! Dropping the [`PaneStream`] when the pump ends is the backend's cancel
+//! signal.
+//!
+//! ## Slots
+//!
+//! Every stream, opening or live, holds one slot: at most
+//! [`PANE_STREAM_MAX_STREAMS`] server-wide and
+//! [`PANE_STREAM_MAX_STREAMS_PER_TOKEN`] per token identity, else the open
+//! answers `RESOURCE_EXHAUSTED` naming the limit. The slot is taken after the
+//! request's checks and before the backend open, rides with the blocking open
+//! (a timed-out open keeps it until the backend call returns, because it still
+//! holds a blocking-pool thread), and is then held by the pump, so it is freed
+//! however the stream ends.
+//!
+//! **Replacement order.** A stream that replaces an earlier one of its
+//! `client_instance_id` takes over the earlier stream's slot when that stream is
+//! live, then registers, which ends the earlier stream at once — before the new
+//! one's backend open, so a failed replacement leaves neither. An earlier stream
+//! that is still opening has no slot to hand over (its open still holds a
+//! thread): the replacement takes a fresh slot, and is refused at a limit
+//! without ending anything.
 //!
 //! [`MuxBackend::watch_panes`]: crate::multiplexer::MuxBackend::watch_panes
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -32,11 +56,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Interval, MissedTickBehavior};
 use tonic::{Request, Response, Status};
 
+use crate::auth::TokenIdentity;
 use crate::cli::BackendKind;
 use crate::multiplexer::{
-    ExcludedAttach, LayoutSnapshot, MuxBackend, PaneRef, PaneStream, PaneStreamError,
-    PaneStreamItem, PaneStreamLayout, PaneStreamRender, PaneStreamRequest, PaneStreamTab,
-    UnknownSession, UnknownSpace, make_id, pane_stream_cap, resolve_session_kind,
+    ExcludedAttach, LayoutSnapshot, MuxBackend, PANE_STREAM_MAX_STREAMS,
+    PANE_STREAM_MAX_STREAMS_PER_TOKEN, PaneRef, PaneStream, PaneStreamError, PaneStreamItem,
+    PaneStreamLayout, PaneStreamRender, PaneStreamRequest, PaneStreamTab, UnknownSession,
+    UnknownSpace, make_id, pane_stream_cap, resolve_session_kind,
 };
 use crate::proto::{
     PaneGone, PaneLayoutEvent, PaneMsg, PaneRender, PaneStreamFrame, WatchPanesReq,
@@ -81,13 +107,20 @@ type TokenValidator = Arc<dyn Fn(&str) -> anyhow::Result<bool> + Send + Sync>;
 static PANE_STREAM_INSTANCES: std::sync::LazyLock<AttachRegistry> =
     std::sync::LazyLock::new(AttachRegistry::new);
 
+/// The slots every pane stream of this process holds (see the module docs).
+static PANE_STREAM_SLOTS: std::sync::LazyLock<StreamSlots> =
+    std::sync::LazyLock::new(StreamSlots::default);
+
 /// What one open needs besides the request: the registries it resolves and
-/// registers against, and the token re-check. Production uses the process-wide
-/// registries; tests build their own.
+/// registers against, the slots it takes, the open's deadline and the token
+/// re-check. Production uses the process-wide registries and slots; tests
+/// build their own.
 #[derive(Clone)]
 struct StreamEnv {
     attaches: LiveAttachRegistry,
     instances: AttachRegistry,
+    slots: StreamSlots,
+    open_timeout: Duration,
     validate: TokenValidator,
     token_recheck: Duration,
 }
@@ -97,8 +130,165 @@ impl StreamEnv {
         Self {
             attaches: crate::relay::live_attaches().clone(),
             instances: PANE_STREAM_INSTANCES.clone(),
+            slots: PANE_STREAM_SLOTS.clone(),
+            open_timeout: WATCH_PANES_OPEN_TIMEOUT,
             validate: Arc::new(|t: &str| crate::ipc::validate_session_token(t)),
             token_recheck: TOKEN_RECHECK_INTERVAL,
+        }
+    }
+}
+
+// ─── Slots ────────────────────────────────────────────────────────────────────
+
+/// Locks a mutex whose data stays consistent across a panic (plain counts).
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The token a slot counts against; `None` for a request that carried none
+/// (it fails its first token re-check, but holds a slot until then).
+type SlotToken = Option<TokenIdentity>;
+
+/// Streams counted now: all of them, and per token.
+#[derive(Debug, Default)]
+struct SlotCounts {
+    total: usize,
+    per_token: HashMap<SlotToken, usize>,
+}
+
+/// A live stream's slot, which the stream replacing it may take over.
+type SlotCell = Arc<Mutex<Option<StreamSlot>>>;
+
+/// The pane-stream slots (see the module docs): [`PANE_STREAM_MAX_STREAMS`]
+/// in all, [`PANE_STREAM_MAX_STREAMS_PER_TOKEN`] per token. Cheap to clone;
+/// clones share the counts.
+#[derive(Clone, Debug, Default)]
+struct StreamSlots {
+    counts: Arc<Mutex<SlotCounts>>,
+    /// The slots of live streams, by stream id.
+    live: Arc<Mutex<HashMap<String, SlotCell>>>,
+}
+
+/// Which limit refused a slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotRefusal {
+    PerToken,
+    ServerWide,
+}
+
+impl StreamSlots {
+    /// Take a fresh slot for `token`, or say which limit is reached (the
+    /// token's own first, so a client learns when it is the one to blame).
+    fn try_acquire(&self, token: SlotToken) -> Result<StreamSlot, SlotRefusal> {
+        let mut counts = lock(&self.counts);
+        if counts.per_token.get(&token).copied().unwrap_or(0) >= PANE_STREAM_MAX_STREAMS_PER_TOKEN {
+            return Err(SlotRefusal::PerToken);
+        }
+        if counts.total >= PANE_STREAM_MAX_STREAMS {
+            return Err(SlotRefusal::ServerWide);
+        }
+        counts.total += 1;
+        *counts.per_token.entry(token.clone()).or_default() += 1;
+        Ok(StreamSlot {
+            counts: Arc::clone(&self.counts),
+            token,
+        })
+    }
+
+    /// Take over the slot of the live stream `stream_id`, if it is live and
+    /// still holds one. At most one taker gets it.
+    fn take_over(&self, stream_id: &str) -> Option<StreamSlot> {
+        let cell = lock(&self.live).get(stream_id).map(Arc::clone)?;
+        lock(&cell).take()
+    }
+
+    /// Hold `slot` as the live stream `stream_id`'s, until the returned guard
+    /// drops (or a replacement takes it over).
+    fn go_live(&self, stream_id: &str, slot: StreamSlot) -> LiveSlot {
+        let cell: SlotCell = Arc::new(Mutex::new(Some(slot)));
+        lock(&self.live).insert(stream_id.to_owned(), Arc::clone(&cell));
+        LiveSlot {
+            live: Arc::clone(&self.live),
+            stream_id: stream_id.to_owned(),
+            cell,
+        }
+    }
+
+    /// Streams holding a slot now.
+    #[cfg(test)]
+    fn in_use(&self) -> usize {
+        lock(&self.counts).total
+    }
+
+    /// Streams of `token` holding a slot now.
+    #[cfg(test)]
+    fn in_use_by(&self, token: &str) -> usize {
+        lock(&self.counts)
+            .per_token
+            .get(&Some(TokenIdentity::of(token)))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// One stream's slot, counted until dropped.
+#[derive(Debug)]
+struct StreamSlot {
+    counts: Arc<Mutex<SlotCounts>>,
+    token: SlotToken,
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.counts);
+        counts.total = counts.total.saturating_sub(1);
+        if let Some(n) = counts.per_token.get_mut(&self.token) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.per_token.remove(&self.token);
+            }
+        }
+    }
+}
+
+/// A live stream's hold on its slot, owned by its pump: dropping it frees the
+/// slot unless a replacement took it over.
+#[derive(Debug)]
+struct LiveSlot {
+    live: Arc<Mutex<HashMap<String, SlotCell>>>,
+    stream_id: String,
+    cell: SlotCell,
+}
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        lock(&self.live).remove(&self.stream_id);
+        let slot = lock(&self.cell).take();
+        drop(slot);
+    }
+}
+
+/// The `RESOURCE_EXHAUSTED` answer for a refused slot, naming the limit.
+fn slot_refused_status(refusal: SlotRefusal) -> Status {
+    match refusal {
+        SlotRefusal::PerToken => {
+            log::info!(
+                "WatchPanes: the token holds {PANE_STREAM_MAX_STREAMS_PER_TOKEN} streams already \
+                 → resource_exhausted"
+            );
+            Status::resource_exhausted(format!(
+                "WatchPanes: at most {PANE_STREAM_MAX_STREAMS_PER_TOKEN} pane streams may be \
+                 open per token"
+            ))
+        }
+        SlotRefusal::ServerWide => {
+            log::info!(
+                "WatchPanes: {PANE_STREAM_MAX_STREAMS} streams already open → resource_exhausted"
+            );
+            Status::resource_exhausted(format!(
+                "WatchPanes: at most {PANE_STREAM_MAX_STREAMS} pane streams may be open on this \
+                 server"
+            ))
         }
     }
 }
@@ -198,31 +388,59 @@ impl MuxrService {
             exclude: excluded.map(|a| ExcludedAttach { pane: a.pane }),
             read_only,
         };
-        log::debug!("WatchPanes: session='{bare}' opening {tab:?}, up to {max_panes} pane(s)");
-        let stream = open_backend_stream(kind, backend, backend_req).await?;
-
-        // Registration is the last setup step, as in `attach_relay`: a failed
-        // or cancelled open never replaces the live stream.
+        // The slot comes before the registration and the backend open (see the
+        // module docs): a replacement takes over the slot of the live stream it
+        // replaces; anything else takes a fresh one or is refused here, before
+        // it has ended or opened anything.
         let stream_id = format!("{:032x}", rand::random::<u128>());
+        let label = format!("{}…", &stream_id[..8]);
         let key = AttachKey::new(token.as_deref(), &req.client_instance_id);
+        let taken_over = key
+            .as_ref()
+            .and_then(|key| env.instances.holder(key))
+            .and_then(|holder| env.slots.take_over(&holder));
+        let slot = match taken_over {
+            Some(slot) => slot,
+            None => env
+                .slots
+                .try_acquire(token.as_deref().map(TokenIdentity::of))
+                .map_err(slot_refused_status)?,
+        };
+
+        // Registering ends the stream this one replaces now, before this
+        // one's open: its slot is this one's already.
         let (lease, replaced) = env.instances.register(key, &stream_id, arrival);
         if let (Some(key), Some(replaced)) = (lease.key(), replaced) {
             log::info!(
-                "WatchPanes: instance {} reopened as stream {}… — replacing stream {}…",
+                "WatchPanes: instance {} reopened as stream {label} — replacing stream {}…",
                 key.redacted_instance_id(),
-                &stream_id[..8],
                 short_conn(&replaced)
             );
+        }
+        if lease.is_evicted() {
+            // A later-received stream of this instance already holds it.
+            log::info!("WatchPanes [{label}]: replaced before it opened");
+            return Ok(FrameStream::ended());
+        }
+
+        log::debug!("WatchPanes: session='{bare}' opening {tab:?}, up to {max_panes} pane(s)");
+        let (stream, slot) =
+            open_backend_stream(kind, backend, backend_req, slot, env.open_timeout).await?;
+        if lease.is_evicted() {
+            // Replaced while it opened: the backend stream drops here.
+            log::info!("WatchPanes [{label}]: replaced while it opened");
+            return Ok(FrameStream::ended());
         }
 
         let (tx, rx) = mpsc::channel(FRAME_CHANNEL_BOUND);
         let (fatal_tx, fatal_rx) = oneshot::channel();
         let pump = Pump {
-            label: format!("{}…", &stream_id[..8]),
+            label,
             kind,
             stream,
             excluded: excluded_pane,
             lease,
+            _slot: env.slots.go_live(&stream_id, slot),
             token,
             validate: Arc::clone(&env.validate),
             token_recheck: env.token_recheck,
@@ -313,6 +531,10 @@ fn pane_stream_status(kind: BackendKind, err: PaneStreamError) -> Status {
             log::info!("WatchPanes: the {kind} backend cannot serve pane streams: {why}");
             Status::failed_precondition(format!("WatchPanes: {why}"))
         }
+        PaneStreamError::UnknownTab(tab_id) => {
+            log::info!("WatchPanes: {kind} has no tab {tab_id} in this session → not_found");
+            Status::not_found(format!("WatchPanes: no tab {tab_id} in this session"))
+        }
         PaneStreamError::Failed(e) if UnknownSession::in_chain(&e) => {
             log::info!("WatchPanes: {kind} names no such session: {e:#}");
             Status::not_found("session: no such session")
@@ -325,25 +547,28 @@ fn pane_stream_status(kind: BackendKind, err: PaneStreamError) -> Status {
 }
 
 /// Call the backend's blocking open on the blocking pool, bounded by
-/// [`WATCH_PANES_OPEN_TIMEOUT`]. A stream that opens after the timeout is
-/// dropped where it lands, which cancels it.
+/// `deadline` ([`WATCH_PANES_OPEN_TIMEOUT`] in production). The stream's slot
+/// rides with the call and comes back with the stream. On a timeout the call
+/// keeps the slot until it returns, since it still holds a blocking-pool
+/// thread; the stream it may then open is dropped where it lands, which
+/// cancels it, and the slot is freed with it. A failed open frees the slot.
 async fn open_backend_stream(
     kind: BackendKind,
     backend: Arc<dyn MuxBackend>,
     req: PaneStreamRequest,
-) -> Result<PaneStream, Status> {
-    let open = tokio::task::spawn_blocking(move || backend.watch_panes(req));
-    match tokio::time::timeout(WATCH_PANES_OPEN_TIMEOUT, open).await {
-        Ok(Ok(Ok(stream))) => Ok(stream),
-        Ok(Ok(Err(e))) => Err(pane_stream_status(kind, e)),
+    slot: StreamSlot,
+    deadline: Duration,
+) -> Result<(PaneStream, StreamSlot), Status> {
+    let open = tokio::task::spawn_blocking(move || (backend.watch_panes(req), slot));
+    match tokio::time::timeout(deadline, open).await {
+        Ok(Ok((Ok(stream), slot))) => Ok((stream, slot)),
+        Ok(Ok((Err(e), _slot))) => Err(pane_stream_status(kind, e)),
         Ok(Err(e)) => {
             log::warn!("WatchPanes: open task failed: {e}");
             Err(Status::internal("WatchPanes: open task failed"))
         }
         Err(_elapsed) => {
-            log::warn!(
-                "WatchPanes: the {kind} backend did not open within {WATCH_PANES_OPEN_TIMEOUT:?}"
-            );
+            log::warn!("WatchPanes: the {kind} backend did not open within {deadline:?}");
             Err(Status::internal("WatchPanes: backend open timed out"))
         }
     }
@@ -426,8 +651,13 @@ struct FrameMapper {
 #[derive(Debug)]
 enum Mapped {
     Frame(PaneStreamFrame),
-    /// Dropped by the ordering contract (reason, for the debug log).
-    Dropped(&'static str),
+    /// Dropped by the ordering contract (reason, for the debug log), and the
+    /// pane to ask the adapter a fresh seed of, when the client now misses
+    /// bytes of a pane it had been seeded with.
+    Dropped {
+        why: &'static str,
+        reseed: Option<u32>,
+    },
     /// The adapter failed; the stream ends with this error.
     Failed(PaneStreamError),
 }
@@ -477,11 +707,22 @@ impl FrameMapper {
 
     fn render(&mut self, render: PaneStreamRender, excluded: Option<PaneRef>) -> Mapped {
         let pane_id = render.pane_id;
+        // A pane that is not mirrorable is not seeded (`layout` forgets it).
         if !self.mirrorable.contains(&pane_id) {
-            return Mapped::Dropped("pane not mirrored by the last layout");
+            return Mapped::Dropped {
+                why: "pane not mirrored by the last layout",
+                reseed: None,
+            };
         }
         if excluded.is_some_and(|p| !p.is_plugin && p.id == pane_id) {
-            return Mapped::Dropped("pane is the excluded attach's");
+            // The client now misses these bytes: it gets nothing more of the
+            // pane until a fresh seed, which the adapter is asked for, since
+            // the attach may move away again before the adapter notices it.
+            self.seeded.remove(&pane_id);
+            return Mapped::Dropped {
+                why: "pane is the excluded attach's",
+                reseed: Some(pane_id),
+            };
         }
         let (reset, cols, rows) = match render.seed {
             Some(grid) => {
@@ -489,7 +730,12 @@ impl FrameMapper {
                 (true, grid.cols, grid.rows)
             }
             None if self.seeded.contains(&pane_id) => (false, 0, 0),
-            None => return Mapped::Dropped("increment before the pane's first seed"),
+            None => {
+                return Mapped::Dropped {
+                    why: "increment before the pane's seed",
+                    reseed: None,
+                };
+            }
         };
         Mapped::Frame(frame(pane_stream_frame::Kind::Render(PaneRender {
             pane_id,
@@ -538,6 +784,8 @@ struct Pump {
     /// The excluded attach's pane; its sender drops when the attach ends.
     excluded: Option<watch::Receiver<Option<PaneRef>>>,
     lease: AttachLease,
+    /// The stream's slot, freed when the pump ends however it ends.
+    _slot: LiveSlot,
     token: Option<String>,
     validate: TokenValidator,
     token_recheck: Duration,
@@ -591,8 +839,11 @@ impl Pump {
                                 break end;
                             }
                         }
-                        Mapped::Dropped(why) => {
+                        Mapped::Dropped { why, reseed } => {
                             log::debug!("WatchPanes [{}]: dropped a render: {why}", self.label);
+                            if let Some(pane_id) = reseed {
+                                self.stream.request_reseed(pane_id);
+                            }
                         }
                         Mapped::Failed(e) => break End::Failed(pane_stream_status(self.kind, e)),
                     }
@@ -706,6 +957,19 @@ struct FrameStream {
     done: bool,
 }
 
+impl FrameStream {
+    /// A stream that ends at once with OK: the answer to an open that a
+    /// later stream of the same instance replaced before it opened.
+    fn ended() -> Self {
+        let (_, rx) = mpsc::channel(1);
+        Self {
+            rx,
+            fatal: None,
+            done: false,
+        }
+    }
+}
+
 impl futures::Stream for FrameStream {
     type Item = Result<PaneStreamFrame, Status>;
 
@@ -766,10 +1030,16 @@ pub(in crate::grpc) mod tests {
     pub(in crate::grpc) struct StreamBackend {
         pub(in crate::grpc) seen: Mutex<Vec<SeenRequest>>,
         pub(in crate::grpc) senders: Mutex<Vec<mpsc::Sender<PaneStreamItem>>>,
+        /// The adapter's end of each stream's reseed requests.
+        pub(in crate::grpc) reseeds: Mutex<Vec<crate::multiplexer::ReseedRequests>>,
         /// Answer every open with `Unavailable`.
         pub(in crate::grpc) unavailable: bool,
+        /// Answer a fixed-tab open with `UnknownTab`.
+        pub(in crate::grpc) unknown_tab: bool,
         /// Script nothing: the test sends every item itself.
         pub(in crate::grpc) silent: bool,
+        /// Block the next open until the test sends on (or drops) the gate.
+        pub(in crate::grpc) gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
 
     pub(in crate::grpc) fn script() -> Vec<PaneStreamItem> {
@@ -819,18 +1089,26 @@ pub(in crate::grpc) mod tests {
                 read_only: req.read_only,
                 exclude: req.exclude.clone(),
             });
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.recv();
+            }
             if self.unavailable {
                 return Err(PaneStreamError::Unavailable(
                     "herdr without pane.layout".to_owned(),
                 ));
             }
-            let (tx, stream) = pane_stream_channel();
+            if let (true, PaneStreamTab::Fixed(tab_id)) = (self.unknown_tab, req.tab) {
+                return Err(PaneStreamError::UnknownTab(tab_id));
+            }
+            let (tx, stream, reseeds) = pane_stream_channel();
             if !self.silent {
                 for item in script() {
                     tx.try_send(item).expect("a fresh channel has room");
                 }
             }
             self.senders.lock().unwrap().push(tx);
+            self.reseeds.lock().unwrap().push(reseeds);
             Ok(stream)
         }
         fn query_layout(&self, _: &str) -> anyhow::Result<LayoutSnapshot> {
@@ -964,6 +1242,8 @@ pub(in crate::grpc) mod tests {
         let env = StreamEnv {
             attaches: LiveAttachRegistry::new(),
             instances: AttachRegistry::new(),
+            slots: StreamSlots::default(),
+            open_timeout: Duration::from_secs(5),
             validate: Arc::new(move |_: &str| Ok(still.load(Ordering::SeqCst))),
             token_recheck: Duration::from_secs(3600),
         };
@@ -996,6 +1276,20 @@ pub(in crate::grpc) mod tests {
 
         fn seen(&self) -> std::sync::MutexGuard<'_, Vec<SeenRequest>> {
             self.backend.seen.lock().unwrap()
+        }
+
+        /// Wait until exactly `n` slots are held (a pump frees its slot as it
+        /// finishes, just after its stream ends).
+        async fn slots_settle_at(&self, n: usize) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while self.env.slots.in_use() != n {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "slots in use stayed at {}, expected {n}",
+                    self.env.slots.in_use()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
     }
 
@@ -1148,6 +1442,36 @@ pub(in crate::grpc) mod tests {
         assert!(!status.message().contains("/run"), "{status:?}");
     }
 
+    /// An unknown or closed fixed tab is NOT_FOUND naming the tab, never the
+    /// INTERNAL of a backend failure.
+    #[test]
+    fn an_unknown_tab_maps_to_not_found_naming_the_tab() {
+        let status = pane_stream_status(BackendKind::Herdr, PaneStreamError::UnknownTab(7));
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), "WatchPanes: no tab 7 in this session");
+    }
+
+    /// The open answers it before the stream opens, and frees its slot.
+    #[tokio::test]
+    async fn an_open_on_an_unknown_tab_answers_not_found() {
+        let rig = rig_with(
+            StreamBackend {
+                unknown_tab: true,
+                ..StreamBackend::default()
+            },
+            BackendKind::Rex,
+        );
+        let Err(err) = rig
+            .open(req(SESSION, 5, "", 0, "", Some(TOKEN_A), false))
+            .await
+        else {
+            panic!("an unknown tab must not open");
+        };
+        assert_eq!(err.code(), Code::NotFound, "{err:?}");
+        assert!(err.message().contains("tab 5"), "{err:?}");
+        rig.slots_settle_at(0).await;
+    }
+
     // ── Streaming and ordering ───────────────────────────────────────────────
 
     /// A read-write caller with no attach watches the active tab: the layout
@@ -1203,10 +1527,12 @@ pub(in crate::grpc) mod tests {
             panic!("then the gone");
         };
         assert_eq!(gone.pane_id, 3);
+        assert_eq!(rig.env.slots.in_use(), 1, "the live stream holds a slot");
 
-        // The backend ending its stream ends the RPC cleanly.
+        // The backend ending its stream ends the RPC cleanly, and frees the slot.
         rig.backend.senders.lock().unwrap().clear();
         assert_ended(&mut stream).await;
+        rig.slots_settle_at(0).await;
     }
 
     #[test]
@@ -1250,6 +1576,145 @@ pub(in crate::grpc) mod tests {
         assert_eq!(l.revision, 2);
     }
 
+    /// Once a render of a seeded pane is dropped because the pane is the
+    /// excluded attach's, no increment of it passes until a fresh seed, and
+    /// the adapter is asked for that seed — only for that drop.
+    #[test]
+    fn a_dropped_render_unseeds_its_pane_and_asks_for_a_reseed() {
+        let mut m = FrameMapper::default();
+        let render = |pane_id: u32, seed: bool| {
+            PaneStreamItem::Render(PaneStreamRender {
+                pane_id,
+                data: vec![b'x'],
+                seed: seed.then_some(PaneGrid { cols: 10, rows: 5 }),
+            })
+        };
+        let [layout, ..] = <[PaneStreamItem; 4]>::try_from(script()).unwrap();
+        assert!(matches!(m.map(layout, None), Mapped::Frame(_)));
+        assert!(matches!(m.map(render(1, true), None), Mapped::Frame(_)));
+        // The attach shows pane 1 for a moment: its increment is dropped and
+        // a reseed of pane 1 asked for.
+        assert!(matches!(
+            m.map(render(1, false), Some(PaneRef::terminal(1))),
+            Mapped::Dropped {
+                reseed: Some(1),
+                ..
+            }
+        ));
+        // Back on another pane: pane 1's increments stay dropped, with no
+        // further request, until its seed.
+        for _ in 0..3 {
+            assert!(matches!(
+                m.map(render(1, false), Some(PaneRef::terminal(3))),
+                Mapped::Dropped { reseed: None, .. }
+            ));
+        }
+        assert!(matches!(m.map(render(1, true), None), Mapped::Frame(_)));
+        assert!(matches!(m.map(render(1, false), None), Mapped::Frame(_)));
+        // Drops of other kinds ask for nothing.
+        assert!(matches!(
+            m.map(render(2, false), None),
+            Mapped::Dropped { reseed: None, .. }
+        ));
+    }
+
+    /// The review's counterexample through the whole service: attach on pane
+    /// 1, pane 3 mirrored and seeded; the attach moves to pane 3 (its increment
+    /// is dropped) and back before the backend notices. Nothing of pane 3 is
+    /// forwarded until its fresh seed, and the backend is asked for that seed.
+    #[tokio::test]
+    async fn a_there_and_back_move_forwards_nothing_of_the_pane_before_its_reseed() {
+        let mut rig = rig_with(
+            StreamBackend {
+                silent: true,
+                ..StreamBackend::default()
+            },
+            BackendKind::Rex,
+        );
+        rig.attach("conn-a", SESSION, TOKEN_A, Some(1));
+        let mut stream = rig
+            .open(req(SESSION, 0, "conn-a", 0, "", Some(TOKEN_A), false))
+            .await
+            .expect("opens");
+        let tx = rig.backend.sender(0);
+        let reseeds = rig.backend.reseeds.lock().unwrap()[0].clone();
+        let pane = |id: u32| PaneSnapshot {
+            id,
+            ..PaneSnapshot::default()
+        };
+        let render = |data: &[u8], seed: bool| {
+            PaneStreamItem::Render(PaneStreamRender {
+                pane_id: 3,
+                data: data.to_vec(),
+                seed: seed.then_some(PaneGrid { cols: 40, rows: 10 }),
+            })
+        };
+        let send = |item: PaneStreamItem| tx.try_send(item).expect("room");
+        send(PaneStreamItem::Layout(PaneStreamLayout {
+            tab_id: 1,
+            panes: vec![pane(1), pane(3)],
+            ..PaneStreamLayout::default()
+        }));
+        send(render(b"SEED-1", true));
+        send(render(b"INC-1", false));
+        assert!(matches!(
+            next_frame(&mut stream).await,
+            pane_stream_frame::Kind::Layout(_)
+        ));
+        for want in [&b"SEED-1"[..], b"INC-1"] {
+            let pane_stream_frame::Kind::Render(r) = next_frame(&mut stream).await else {
+                panic!("pane 3 is seeded and streams");
+            };
+            assert_eq!(r.data, want);
+        }
+        assert!(reseeds.take().is_empty());
+
+        // There: the attach shows pane 3 when the pump takes its increment.
+        rig.env
+            .attaches
+            .publish_pane("conn-a", Some(PaneRef::terminal(3)));
+        send(render(b"LOST", false));
+        // The pump took it once the backend is asked for a reseed of pane 3.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let asked = reseeds.take();
+            if !asked.is_empty() {
+                assert_eq!(asked, [3], "the backend is asked for a reseed");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no reseed asked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // And back, before any layout: the backend saw no move.
+        rig.env
+            .attaches
+            .publish_pane("conn-a", Some(PaneRef::terminal(1)));
+        send(render(b"AFTER-LOSS", false));
+        // A marker: whatever reaches the client before it was forwarded.
+        send(PaneStreamItem::Gone { pane_id: 9 });
+        let pane_stream_frame::Kind::Gone(gone) = next_frame(&mut stream).await else {
+            panic!("no increment of pane 3 may pass after a dropped one");
+        };
+        assert_eq!(gone.pane_id, 9);
+        assert!(
+            reseeds.take().is_empty(),
+            "one request per dropped seeded state"
+        );
+
+        // The fresh seed restores the pane; its increments flow again.
+        send(render(b"SEED-2", true));
+        send(render(b"INC-2", false));
+        let pane_stream_frame::Kind::Render(seed) = next_frame(&mut stream).await else {
+            panic!("the reseed");
+        };
+        assert!(seed.reset);
+        assert_eq!(seed.data, b"SEED-2");
+        let pane_stream_frame::Kind::Render(inc) = next_frame(&mut stream).await else {
+            panic!("an increment after the reseed");
+        };
+        assert_eq!((inc.reset, inc.data.as_slice()), (false, &b"INC-2"[..]));
+    }
+
     /// A failure mid-stream ends it with the mapped status.
     #[tokio::test]
     async fn a_backend_failure_mid_stream_ends_with_its_status() {
@@ -1270,6 +1735,7 @@ pub(in crate::grpc) mod tests {
         let err = next(&mut stream).await.expect("an item").unwrap_err();
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert_ended(&mut stream).await;
+        rig.slots_settle_at(0).await;
     }
 
     /// Dropping the RPC stream drops the backend's stream: its sender closes.
@@ -1282,6 +1748,7 @@ pub(in crate::grpc) mod tests {
         tokio::time::timeout(Duration::from_secs(5), tx.closed())
             .await
             .expect("the backend sees the cancel");
+        rig.slots_settle_at(0).await;
     }
 
     // ── Tab selection and caps ───────────────────────────────────────────────
@@ -1475,6 +1942,7 @@ pub(in crate::grpc) mod tests {
             .expect("opens");
         rig.attaches.clear();
         assert_ended(&mut stream).await;
+        rig.slots_settle_at(0).await;
     }
 
     // ── Replacement ──────────────────────────────────────────────────────────
@@ -1521,6 +1989,223 @@ pub(in crate::grpc) mod tests {
                 "stream {i} is live"
             );
         }
+        // The replacement took the first stream's slot over: four streams, four slots.
+        rig.slots_settle_at(4).await;
+        assert_eq!(rig.env.slots.in_use_by(TOKEN_A), 3);
+    }
+
+    // ── Slots ────────────────────────────────────────────────────────────────
+
+    /// The `n`th distinct token of the slot tests.
+    fn token(n: usize) -> String {
+        format!("session-token-{n}")
+    }
+
+    /// Open a silent stream under `token` with `instance` as its id.
+    async fn open_as(rig: &Rig, token: &str, instance: &str) -> Result<FrameStream, Status> {
+        rig.open(req(SESSION, 0, "", 0, instance, Some(token), false))
+            .await
+    }
+
+    fn silent_rig() -> Rig {
+        rig_with(
+            StreamBackend {
+                silent: true,
+                ..StreamBackend::default()
+            },
+            BackendKind::Rex,
+        )
+    }
+
+    /// The limits are the documented ones.
+    #[test]
+    fn the_stream_limits_are_16_in_all_and_4_per_token() {
+        assert_eq!(PANE_STREAM_MAX_STREAMS, 16);
+        assert_eq!(PANE_STREAM_MAX_STREAMS_PER_TOKEN, 4);
+    }
+
+    /// [`PANE_STREAM_MAX_STREAMS`] streams open (four tokens, four each); the
+    /// next is RESOURCE_EXHAUSTED naming the server-wide limit, before the
+    /// backend is asked. Closing one frees its slot for the next open.
+    #[tokio::test]
+    async fn the_stream_past_the_server_wide_limit_is_refused_until_one_closes() {
+        let rig = silent_rig();
+        let mut streams = Vec::new();
+        for i in 0..PANE_STREAM_MAX_STREAMS {
+            let token = token(i / PANE_STREAM_MAX_STREAMS_PER_TOKEN);
+            streams.push(open_as(&rig, &token, "").await.expect("under the limit"));
+        }
+        assert_eq!(rig.env.slots.in_use(), PANE_STREAM_MAX_STREAMS);
+        let opened = rig.seen().len();
+
+        let Err(err) = open_as(&rig, &token(99), "").await else {
+            panic!("the stream past the limit must be refused");
+        };
+        assert_eq!(err.code(), Code::ResourceExhausted, "{err:?}");
+        assert!(err.message().contains("16"), "{err:?}");
+        assert!(err.message().contains("server"), "{err:?}");
+        assert_eq!(rig.seen().len(), opened, "the backend was not asked");
+
+        drop(streams.pop());
+        rig.slots_settle_at(PANE_STREAM_MAX_STREAMS - 1).await;
+        let _next = open_as(&rig, &token(99), "")
+            .await
+            .expect("a closed stream freed its slot");
+        assert_eq!(rig.env.slots.in_use(), PANE_STREAM_MAX_STREAMS);
+    }
+
+    /// One token holds at most [`PANE_STREAM_MAX_STREAMS_PER_TOKEN`] streams;
+    /// past it that token is refused, naming the per-token limit, while another
+    /// token still opens.
+    #[tokio::test]
+    async fn the_per_token_limit_refuses_one_token_while_another_still_opens() {
+        let rig = silent_rig();
+        let mut streams = Vec::new();
+        for _ in 0..PANE_STREAM_MAX_STREAMS_PER_TOKEN {
+            streams.push(open_as(&rig, TOKEN_A, "").await.expect("under the limit"));
+        }
+        let Err(err) = open_as(&rig, TOKEN_A, "").await else {
+            panic!("the token is at its limit");
+        };
+        assert_eq!(err.code(), Code::ResourceExhausted, "{err:?}");
+        assert!(err.message().contains("per token"), "{err:?}");
+        assert!(err.message().contains('4'), "{err:?}");
+        streams.push(
+            open_as(&rig, TOKEN_B, "")
+                .await
+                .expect("another token opens"),
+        );
+        assert_eq!(
+            rig.env.slots.in_use_by(TOKEN_A),
+            PANE_STREAM_MAX_STREAMS_PER_TOKEN
+        );
+        assert_eq!(rig.env.slots.in_use_by(TOKEN_B), 1);
+    }
+
+    /// A refused open frees its slot at once.
+    #[tokio::test]
+    async fn a_failed_open_frees_its_slot() {
+        let rig = rig_with(
+            StreamBackend {
+                unavailable: true,
+                ..StreamBackend::default()
+            },
+            BackendKind::Herdr,
+        );
+        for _ in 0..PANE_STREAM_MAX_STREAMS_PER_TOKEN + 1 {
+            let Err(err) = rig.open(rw("herdr:herdr")).await else {
+                panic!("an unavailable backend must not open");
+            };
+            assert_eq!(err.code(), Code::FailedPrecondition, "never the limit");
+        }
+        assert_eq!(rig.env.slots.in_use(), 0);
+    }
+
+    /// A timed-out open answers at its deadline but keeps its slot while the
+    /// backend call still holds a blocking-pool thread; when the call returns,
+    /// the stream it opened is cancelled and the slot freed.
+    #[tokio::test]
+    async fn a_timed_out_open_frees_its_slot_when_the_backend_call_returns() {
+        let mut rig = silent_rig();
+        rig.env.open_timeout = Duration::from_millis(100);
+        let (release, gate) = std::sync::mpsc::channel();
+        *rig.backend.gate.lock().unwrap() = Some(gate);
+        let Err(err) = rig.open(rw(SESSION)).await else {
+            panic!("a held open must time out");
+        };
+        assert_eq!(err.code(), Code::Internal, "{err:?}");
+        assert!(err.message().contains("timed out"), "{err:?}");
+        assert_eq!(rig.env.slots.in_use(), 1, "the blocked call still holds it");
+
+        release.send(()).unwrap();
+        rig.slots_settle_at(0).await;
+        let late = rig.backend.sender(0);
+        tokio::time::timeout(Duration::from_secs(5), late.closed())
+            .await
+            .expect("the late stream is cancelled");
+    }
+
+    /// At both limits, a stream that replaces a live one of its instance takes
+    /// over that stream's slot: it opens, the replaced one ends, and the count
+    /// does not move. An open that replaces nothing is still refused.
+    #[tokio::test]
+    async fn a_replacement_at_the_limit_takes_over_the_replaced_streams_slot() {
+        let rig = silent_rig();
+        let mut streams = Vec::new();
+        for i in 0..PANE_STREAM_MAX_STREAMS {
+            let token = token(i / PANE_STREAM_MAX_STREAMS_PER_TOKEN);
+            let instance = format!("view-{i}");
+            streams.push(
+                open_as(&rig, &token, &instance)
+                    .await
+                    .expect("under the limit"),
+            );
+        }
+        let token0 = token(0);
+        assert_eq!(
+            rig.env.slots.in_use_by(&token0),
+            PANE_STREAM_MAX_STREAMS_PER_TOKEN
+        );
+
+        let mut replacement = open_as(&rig, &token0, "view-0")
+            .await
+            .expect("a replacement is never refused for the slot it replaces");
+        assert_ended(&mut streams[0]).await;
+        assert_eq!(rig.env.slots.in_use(), PANE_STREAM_MAX_STREAMS);
+        assert_eq!(
+            rig.env.slots.in_use_by(&token0),
+            PANE_STREAM_MAX_STREAMS_PER_TOKEN
+        );
+        let tx = rig.backend.sender(PANE_STREAM_MAX_STREAMS);
+        for item in script() {
+            tx.try_send(item).unwrap();
+        }
+        assert!(matches!(
+            next_frame(&mut replacement).await,
+            pane_stream_frame::Kind::Layout(_)
+        ));
+
+        // The replaced stream's slot is the replacement's: its end freed none.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(rig.env.slots.in_use(), PANE_STREAM_MAX_STREAMS);
+        let Err(err) = open_as(&rig, &token0, "view-new").await else {
+            panic!("a new instance replaces nothing");
+        };
+        assert_eq!(err.code(), Code::ResourceExhausted);
+    }
+
+    /// A replacement of a stream that is still opening has no slot to take
+    /// over: at the limit it is refused, and the opening stream is left alone.
+    #[tokio::test]
+    async fn a_replacement_of_a_stream_still_opening_is_refused_at_the_limit() {
+        let rig = Arc::new(silent_rig());
+        let (release, gate) = std::sync::mpsc::channel();
+        *rig.backend.gate.lock().unwrap() = Some(gate);
+        let opening = {
+            let rig = Arc::clone(&rig);
+            tokio::spawn(async move { open_as(&rig, TOKEN_A, "view-1").await })
+        };
+        // The first open holds its slot while the backend blocks it.
+        rig.slots_settle_at(1).await;
+        let mut others = Vec::new();
+        for _ in 1..PANE_STREAM_MAX_STREAMS_PER_TOKEN {
+            others.push(open_as(&rig, TOKEN_A, "").await.expect("under the limit"));
+        }
+        let Err(err) = open_as(&rig, TOKEN_A, "view-1").await else {
+            panic!("an opening stream has no slot to hand over");
+        };
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        release.send(()).unwrap();
+        let mut opened = opening.await.unwrap().expect("the first open completes");
+        // It is live, not ended by the refused replacement: it streams.
+        let tx = rig.backend.sender(PANE_STREAM_MAX_STREAMS_PER_TOKEN - 1);
+        for item in script() {
+            tx.try_send(item).unwrap();
+        }
+        assert!(matches!(
+            next_frame(&mut opened).await,
+            pane_stream_frame::Kind::Layout(_)
+        ));
     }
 
     // ── Token re-check ───────────────────────────────────────────────────────
@@ -1540,5 +2225,6 @@ pub(in crate::grpc) mod tests {
         let err = next(&mut stream).await.expect("an item").unwrap_err();
         assert_eq!(err.code(), Code::Unauthenticated);
         assert_ended(&mut stream).await;
+        rig.slots_settle_at(0).await;
     }
 }

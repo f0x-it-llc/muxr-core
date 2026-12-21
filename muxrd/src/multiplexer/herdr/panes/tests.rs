@@ -1049,6 +1049,193 @@ async fn a_peer_without_what_pane_streams_need_is_unavailable() {
     }
 }
 
+/// A control over `fake` whose registries know its panes (`w1:pN` is pane `N`)
+/// and tab `w1:t1` (tab 1), as [`open_stream`] sets them up.
+fn registered_control(fake: &FakeHerdr) -> Arc<HerdrControl> {
+    let control = fake.control();
+    for p in fake.with(|s| s.panes.clone()) {
+        control
+            .pane_registry()
+            .assign_or_get(&p.pane_id, &p.terminal_id);
+    }
+    control.tab_registry().assign_or_get("w1:t1");
+    control
+}
+
+/// Items until `done` accepts one (included).
+async fn until(
+    stream: &mut PaneStream,
+    mut done: impl FnMut(&PaneStreamItem) -> bool,
+) -> Vec<PaneStreamItem> {
+    let mut seen = Vec::new();
+    loop {
+        let item = next(stream).await;
+        let stop = done(&item);
+        seen.push(item);
+        if stop {
+            return seen;
+        }
+    }
+}
+
+/// A fixed tab the session does not hold, and one herdr has closed (the
+/// registry still knows it, herdr lists no pane in it), are both refused at
+/// open as unknown tabs naming the tab, and nothing is observed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_or_closed_fixed_tab_at_open_is_an_unknown_tab() {
+    let fake = FakeHerdr::start(three_panes());
+    match open_stream(&fake, PaneStreamTab::Fixed(99), None, 8).await {
+        Err(PaneStreamError::UnknownTab(99)) => {}
+        Err(other) => panic!("expected UnknownTab(99), got {other:?}"),
+        Ok(_) => panic!("expected UnknownTab(99), got a stream"),
+    }
+
+    let control = registered_control(&fake);
+    let closed = control.tab_registry().assign_or_get("w1:t2");
+    let wire = fake.wire.clone();
+    let refused = tokio::task::spawn_blocking(move || {
+        open(
+            control,
+            wire,
+            PaneStreamRequest {
+                session: HERDR_SESSION.into(),
+                tab: PaneStreamTab::Fixed(closed),
+                max_panes: 8,
+                exclude: None,
+                read_only: false,
+            },
+        )
+    })
+    .await
+    .unwrap();
+    match refused {
+        Err(PaneStreamError::UnknownTab(tab)) => assert_eq!(tab, closed),
+        Err(other) => panic!("expected UnknownTab({closed}), got {other:?}"),
+        Ok(_) => panic!("expected UnknownTab({closed}), got a stream"),
+    }
+    assert!(fake.with(|s| s.observers.is_empty()), "nothing observed");
+}
+
+/// The layout key holds the excluded pane the view was built with: a move
+/// published between a read and its apply still re-sends the layout on the
+/// refresh that move triggers (with three panes and no cap the layout itself
+/// is the same either way, so only the key's excluded pane tells them apart).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_published_between_a_read_and_its_apply_still_sends_a_layout() {
+    let fake = FakeHerdr::start(three_panes());
+    let control = registered_control(&fake);
+    let wire = fake.wire.clone();
+    let (exclude_tx, exclude_rx) = watch::channel(Some(PaneRef::terminal(1)));
+    let (tx, _stream, reseeds) = pane_stream_channel();
+    let (inbox_tx, _inbox) = mpsc::channel();
+    tokio::task::spawn_blocking(move || {
+        let mut coordinator = Coordinator::new(Parts {
+            control,
+            wire,
+            protocol: 22,
+            target: Target::FollowAttach,
+            cap: 8,
+            excluded: Some(exclude_rx),
+            tx,
+            reseeds,
+            inbox_tx,
+            stats: Arc::default(),
+        });
+        let read = coordinator.read().expect("the first read");
+        // The attach moves to pane 2 after the read, before its apply.
+        exclude_tx.send(Some(PaneRef::terminal(2))).unwrap();
+        assert_eq!(coordinator.apply(read, Instant::now()), Flow::Continue);
+        assert!(
+            matches!(coordinator.outbox.back(), Some(PaneStreamItem::Layout(_))),
+            "the first layout"
+        );
+        coordinator.outbox.clear();
+
+        // The refresh the move triggers: pane 2 leaves the mirror set and the
+        // layout is sent again.
+        assert_eq!(coordinator.refresh(Instant::now()), Flow::Continue);
+        let outbox: Vec<&PaneStreamItem> = coordinator.outbox.iter().collect();
+        assert!(
+            matches!(
+                outbox[..],
+                [
+                    PaneStreamItem::Gone { pane_id: 2 },
+                    PaneStreamItem::Layout(_)
+                ]
+            ),
+            "{outbox:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The attach moves to pane 2 and back faster than the coordinator reads the
+/// layout, while the gRPC layer drops a render of pane 2 and asks for its
+/// reseed. Whatever the coordinator saw of the move, pane 2 gets a fresh seed
+/// (a full frame asked of herdr), and its increments follow that seed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_there_and_back_move_ends_with_a_fresh_seed_for_the_briefly_excluded_pane() {
+    let fake = FakeHerdr::start(three_panes());
+    let mut opened = open_stream(&fake, PaneStreamTab::FollowAttach, Some(1), 8)
+        .await
+        .unwrap();
+    expect_layout(next(&mut opened.stream).await);
+    seeds_for(&mut opened.stream, &[2, 3]).await;
+
+    let exclude = opened.exclude.as_ref().unwrap();
+    exclude.send(Some(PaneRef::terminal(2))).unwrap();
+    exclude.send(Some(PaneRef::terminal(1))).unwrap();
+    opened.stream.request_reseed(2);
+
+    let items = until(
+        &mut opened.stream,
+        |i| matches!(i, PaneStreamItem::Render(r) if r.pane_id == 2 && r.seed.is_some()),
+    )
+    .await;
+    let Some(PaneStreamItem::Render(seed)) = items.last() else {
+        unreachable!()
+    };
+    assert_eq!(seed.seed, Some(grid(57, 18)));
+    fake.wait_for("herdr asked for pane 2's full frame", |s| {
+        let term2: Vec<&FakeObserver> = s
+            .observers
+            .iter()
+            .filter(|o| o.target == "term-2")
+            .collect();
+        // A same-size resize of its observer, or (had the coordinator seen
+        // the move) a new observer, which starts with a full frame.
+        term2.iter().any(|o| o.resizes == [(57, 18)]) || term2.len() > 1
+    });
+
+    // Increments follow the fresh seed.
+    fake.send_to("term-2", &terminal(false, 57, 18, b"after".to_vec()));
+    until(&mut opened.stream, |i| {
+        matches!(i, PaneStreamItem::Render(r)
+            if r.pane_id == 2 && r.seed.is_none() && r.data == b"after")
+    })
+    .await;
+}
+
+/// A reseed request for a pane the stream no longer observes, or never did,
+/// asks herdr for nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reseed_request_for_an_unobserved_pane_asks_for_nothing() {
+    let fake = FakeHerdr::start(three_panes());
+    let mut opened = open_stream(&fake, PaneStreamTab::FollowAttach, Some(1), 8)
+        .await
+        .unwrap();
+    expect_layout(next(&mut opened.stream).await);
+    seeds_for(&mut opened.stream, &[2, 3]).await;
+    opened.stream.request_reseed(1);
+    opened.stream.request_reseed(42);
+    tokio::time::sleep(TICK * 3).await;
+    assert!(
+        fake.with(|s| s.observers.iter().all(|o| o.resizes.is_empty())),
+        "no full frame was asked for"
+    );
+}
+
 /// With the excluded attach's pane unknown, a follow-the-attach stream shows
 /// nothing (an empty layout) rather than guessing a tab, and observes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -51,12 +51,13 @@ pub use types::{
     ActionAck, AgentMark, AgentSnapshot, AgentStatus, AgentSummary, BoundedPaneText,
     ExcludedAttach, FullscreenHint, LayoutSnapshot, MirrorSelection, MuxEvent, MuxMouseKind,
     MuxServerMsg, PANE_STREAM_BUDGET_WINDOW, PANE_STREAM_BYTE_BUDGET, PANE_STREAM_CHANNEL_BOUND,
-    PANE_STREAM_DEFAULT_PANES, PANE_STREAM_MAX_PANES, PANE_TEXT_UNSUPPORTED, PaneFullscreenContext,
-    PaneGrid, PaneRef, PaneSnapshot, PaneStream, PaneStreamError, PaneStreamItem, PaneStreamLayout,
-    PaneStreamRender, PaneStreamRequest, PaneStreamTab, PaneTextRead, PaneTextSnapshot, ResizeDir,
-    ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot, SplitDirection, TabSnapshot,
-    UnknownSession, UnknownSpace, bound_pane_text, pane_stream_cap, pane_stream_channel,
-    pane_text_line_limit, select_mirrored_panes, sort_agents,
+    PANE_STREAM_DEFAULT_PANES, PANE_STREAM_MAX_PANES, PANE_STREAM_MAX_STREAMS,
+    PANE_STREAM_MAX_STREAMS_PER_TOKEN, PANE_TEXT_UNSUPPORTED, PaneFullscreenContext, PaneGrid,
+    PaneRef, PaneSnapshot, PaneStream, PaneStreamError, PaneStreamItem, PaneStreamLayout,
+    PaneStreamRender, PaneStreamRequest, PaneStreamTab, PaneTextRead, PaneTextSnapshot,
+    ReseedRequests, ResizeDir, ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot,
+    SplitDirection, TabSnapshot, UnknownSession, UnknownSpace, bound_pane_text, pane_stream_cap,
+    pane_stream_channel, pane_text_line_limit, select_mirrored_panes, sort_agents,
 };
 pub use zellij::ZellijBackend;
 
@@ -591,6 +592,12 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
     ///   next render for it is a seed at the new size;
     /// - the excluded attach's pane ([`PaneStreamRequest::exclude`]) is listed
     ///   but never mirrored, and a move of it re-sends the layout;
+    /// - a pane named by a reseed request ([`PaneStream::request_reseed`],
+    ///   taken from the [`ReseedRequests`] of [`pane_stream_channel`]) that is
+    ///   still mirrored gets a fresh seed before any further increment, quiet
+    ///   or not: the gRPC layer dropped a render of it;
+    /// - a [`PaneStreamTab::Fixed`] tab the session does not hold, or no
+    ///   longer holds, is refused at open with [`PaneStreamError::UnknownTab`];
     /// - panes are chosen with [`select_mirrored_panes`] under
     ///   `req.max_panes`, and every mirrored pane is held to
     ///   [`PANE_STREAM_BYTE_BUDGET`];
