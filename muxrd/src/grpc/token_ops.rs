@@ -548,9 +548,10 @@ mod tests {
 
     // ── "pane-streams" capability ────────────────────────────────────────────
 
-    /// Advertised iff at least one served backend serves pane streams. No real
-    /// backend does yet (every one keeps the unsupported default), so a server
-    /// with all four kinds hides it; a serving stand-in beside them shows it.
+    /// Advertised iff at least one served backend serves pane streams. The
+    /// stand-ins here keep the unsupported default, so a server made of them
+    /// hides it and a serving stand-in beside them shows it; the real backends
+    /// are checked in the test below.
     #[tokio::test]
     async fn pane_streams_is_advertised_iff_a_served_backend_serves_them() {
         use crate::grpc::helpers::create_test_support::RecordingCreates;
@@ -572,6 +573,51 @@ mod tests {
         ]));
         let info = version(&one).await;
         assert!(has(&info, "pane-streams"), "{:?}", info.capabilities);
+    }
+
+    /// The real backends: herdr and rex serve pane streams, zellij and tmux do
+    /// not, so the capability shows for either of the first two alone and stays
+    /// hidden on a zellij-and-tmux server. Constructing them opens nothing.
+    #[tokio::test]
+    async fn pane_streams_follows_the_real_backends() {
+        use crate::multiplexer::{HerdrBackend, RexBackend, TmuxBackend};
+
+        let herdr = || Arc::new(HerdrBackend::from_env()) as _;
+        let rex = || Arc::new(RexBackend::new("/nonexistent/rex.sock".into())) as _;
+        let zellij = || Arc::new(ZellijBackend) as _;
+
+        let mut neither = vec![(BackendKind::Zellij, zellij())];
+        if let Ok(tmux) = TmuxBackend::from_env() {
+            neither.push((BackendKind::Tmux, Arc::new(tmux) as _));
+        }
+        let cases = [
+            (neither, false),
+            (
+                vec![
+                    (BackendKind::Zellij, zellij()),
+                    (BackendKind::Herdr, herdr()),
+                ],
+                true,
+            ),
+            (
+                vec![(BackendKind::Zellij, zellij()), (BackendKind::Rex, rex())],
+                true,
+            ),
+            (
+                vec![(BackendKind::Herdr, herdr()), (BackendKind::Rex, rex())],
+                true,
+            ),
+        ];
+        for (backends, expected) in cases {
+            let service = MuxrService::with_backends(BackendSet::new(backends));
+            let info = version(&service).await;
+            assert_eq!(
+                has(&info, "pane-streams"),
+                expected,
+                "{:?}",
+                info.capabilities
+            );
+        }
     }
 
     // ── latest_version ───────────────────────────────────────────────────────

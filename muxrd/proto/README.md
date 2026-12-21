@@ -705,12 +705,21 @@ token is re-validated every 30 s, as on `WatchAgents`, and a revoked token
 ends the stream with `UNAUTHENTICATED`. A backend failure ends it with that
 failure's status.
 
-| Backend | Answers | How it serves (planned where not yet served) |
+| Backend | Answers | How it serves |
 |---|---|---|
 | zellij | `UNIMPLEMENTED` | An attach already streams the whole composited session. |
 | tmux | `UNIMPLEMENTED` | As zellij. |
-| herdr | `UNIMPLEMENTED` in this release | One `ObserveTerminal` connection per mirrored pane, sized to the pane's pty; layout from `pane.layout` and `layout.updated` events, focus from the focus events. Needs wire protocol 22 and `pane.layout`, checked at run time; a herdr without them answers `FAILED_PRECONDITION`. |
-| rex | `UNIMPLEMENTED` in this release | One read-only block attach per mirrored pane on its own control connection; layout re-read from `session.view` on `session_view_changed`, and a reseed on each block's `size_changed`. |
+| herdr | a stream | One `ObserveTerminal` connection per mirrored pane, sized to the pane's own grid; the layout is re-read from `pane.layout` on `layout.updated` and focus events, with a slow safety poll. Needs wire protocol 22, `pane.layout` and the layout subscription, checked when the stream opens; a herdr without them answers `FAILED_PRECONDITION`. |
+| rex | a stream | One control connection per stream and one data connection per mirrored block; the layout is re-read from `session.view` on `session_view_changed`, and a block is reseeded when its size changes. A server without the methods the stream needs answers `FAILED_PRECONDITION`. |
+
+On herdr the seed's `rows` are the pane's own (herdr reports them); its `cols`
+are worked out from the pane's layout rect and herdr's border, because herdr
+reports no column count. They are right while herdr sizes the pane from its
+layout, and can be off for a pane whose terminal does not follow its rect (a
+pane of a server with no client attached, after a split; a pane last sized by
+a direct attach): too wide pads the right edge, too narrow crops it. On rex
+every block is sized by its own owner, so a block's seed size can differ from
+its rect in the layout event; draw a mirror at its seed size.
 
 ## Pane streams: backend facts
 
@@ -754,6 +763,12 @@ by a run-time capability check rather than by a version number.
   snapshot (envelope event name `layout_updated`) on split, close, resize and
   zoom. Focus changes come only as `pane.focused`, `tab.focused` and
   `workspace.focused`. A pty resize by a direct attach emits no event.
+- **Borders.** In a tab with several panes a pane's pty is 3 columns and 2
+  rows smaller than its layout rect; a tab's only pane is 1 column narrower; a
+  zoomed pane takes the tab area with the same border. With a client attached
+  herdr resizes every pane's pty to follow its rect; with none, a pane keeps
+  the size it was created with. An observer's `Resize` to its current size is
+  answered with a full frame.
 - **Open cost.** A serial `HerdrBackend::open_attach_with_resume` took about
   250 ms per attach; the raw handshake takes 0.3 to 4 ms.
 
