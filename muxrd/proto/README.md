@@ -683,6 +683,9 @@ that times out frees it once the backend gives up. A replacement (same
 `client_instance_id`, see Request) takes over the slot of the live stream it
 replaces, so it is not refused at a limit; a stream that is still opening has
 no slot to hand over, and its replacement needs a free one.
+A request received before the stream that already holds its
+`client_instance_id` is stale: it ends at once (OK, no frame) and changes
+neither that stream nor the counts.
 
 ### Ending and errors
 

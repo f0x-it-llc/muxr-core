@@ -42,7 +42,11 @@
 //! one's backend open, so a failed replacement leaves neither. An earlier stream
 //! that is still opening has no slot to hand over (its open still holds a
 //! thread): the replacement takes a fresh slot, and is refused at a limit
-//! without ending anything.
+//! without ending anything. A request received before the stream that holds its
+//! `client_instance_id` is stale: it ends at once and hands back the slot it
+//! took, so the holder stays counted. Slot and registration are claimed as one
+//! step, one open at a time ([`StreamSlots::claim`]), so no open sees a live
+//! stream whose slot a stale request holds for a moment.
 //!
 //! [`MuxBackend::watch_panes`]: crate::multiplexer::MuxBackend::watch_panes
 
@@ -167,6 +171,22 @@ struct StreamSlots {
     counts: Arc<Mutex<SlotCounts>>,
     /// The slots of live streams, by stream id.
     live: Arc<Mutex<HashMap<String, SlotCell>>>,
+    /// Held across one open's slot and registration ([`Self::claim`]).
+    claiming: Arc<Mutex<()>>,
+}
+
+/// What [`StreamSlots::claim`] gave an open.
+enum Claim {
+    /// The stream holds its instance and a slot; `replaced` is the stream it
+    /// ended, if any.
+    Held {
+        lease: AttachLease,
+        slot: StreamSlot,
+        replaced: Option<String>,
+    },
+    /// A later-received stream of the instance already holds it: nothing was
+    /// taken or ended.
+    Stale,
 }
 
 /// Which limit refused a slot.
@@ -200,6 +220,53 @@ impl StreamSlots {
     fn take_over(&self, stream_id: &str) -> Option<StreamSlot> {
         let cell = lock(&self.live).get(stream_id).map(Arc::clone)?;
         lock(&cell).take()
+    }
+
+    /// Hand `slot` back to the live stream `stream_id` it was taken from. A
+    /// stream that has ended since is no longer counted: the slot is freed.
+    fn give_back(&self, stream_id: &str, slot: StreamSlot) {
+        // Under the map lock, so the stream's `LiveSlot` drop (which leaves
+        // the map first) either never sees the slot or frees it itself.
+        let live = lock(&self.live);
+        if let Some(cell) = live.get(stream_id) {
+            *lock(cell) = Some(slot);
+        }
+    }
+
+    /// Claim a slot and the instance `key` for the stream `stream_id`, as one
+    /// step no other open interleaves with (see the module docs): take over
+    /// the slot of the live stream holding `key`, else a fresh one (refused at
+    /// a limit, before anything is ended), then register, which ends the
+    /// stream replaced. A stale request hands back what it took.
+    fn claim(
+        &self,
+        instances: &AttachRegistry,
+        key: Option<AttachKey>,
+        token: SlotToken,
+        stream_id: &str,
+        arrival: u64,
+    ) -> Result<Claim, SlotRefusal> {
+        let _claiming = lock(&self.claiming);
+        let holder = key.as_ref().and_then(|key| instances.holder(key));
+        let taken_over = holder.as_deref().and_then(|h| self.take_over(h));
+        let took_holders = taken_over.is_some();
+        let slot = match taken_over {
+            Some(slot) => slot,
+            None => self.try_acquire(token)?,
+        };
+        let (lease, replaced) = instances.register(key, stream_id, arrival);
+        if lease.is_evicted() {
+            match holder {
+                Some(holder) if took_holders => self.give_back(&holder, slot),
+                _ => drop(slot),
+            }
+            return Ok(Claim::Stale);
+        }
+        Ok(Claim::Held {
+            lease,
+            slot,
+            replaced,
+        })
     }
 
     /// Hold `slot` as the live stream `stream_id`'s, until the returned guard
@@ -316,6 +383,16 @@ impl MuxrService {
         // Stamped before anything slow: of two streams with one instance id,
         // the later-received one wins (`AttachRegistry::register`).
         let arrival = next_attach_arrival();
+        self.open_pane_stream_at(request, env, arrival).await
+    }
+
+    /// [`Self::open_pane_stream`] for a request received at `arrival`.
+    async fn open_pane_stream_at(
+        &self,
+        request: Request<WatchPanesReq>,
+        env: &StreamEnv,
+        arrival: u64,
+    ) -> Result<FrameStream, Status> {
         let token = request
             .extensions()
             .get::<crate::auth::SessionToken>()
@@ -388,39 +465,38 @@ impl MuxrService {
             exclude: excluded.map(|a| ExcludedAttach { pane: a.pane }),
             read_only,
         };
-        // The slot comes before the registration and the backend open (see the
-        // module docs): a replacement takes over the slot of the live stream it
-        // replaces; anything else takes a fresh one or is refused here, before
-        // it has ended or opened anything.
+        // Slot and registration come before the backend open, as one step
+        // (see the module docs): a refusal ends and opens nothing, and a
+        // stale request leaves the stream holding its instance as it was.
         let stream_id = format!("{:032x}", rand::random::<u128>());
         let label = format!("{}…", &stream_id[..8]);
         let key = AttachKey::new(token.as_deref(), &req.client_instance_id);
-        let taken_over = key
-            .as_ref()
-            .and_then(|key| env.instances.holder(key))
-            .and_then(|holder| env.slots.take_over(&holder));
-        let slot = match taken_over {
-            Some(slot) => slot,
-            None => env
-                .slots
-                .try_acquire(token.as_deref().map(TokenIdentity::of))
-                .map_err(slot_refused_status)?,
+        let claim = env
+            .slots
+            .claim(
+                &env.instances,
+                key,
+                token.as_deref().map(TokenIdentity::of),
+                &stream_id,
+                arrival,
+            )
+            .map_err(slot_refused_status)?;
+        let Claim::Held {
+            lease,
+            slot,
+            replaced,
+        } = claim
+        else {
+            // A later-received stream of this instance already holds it.
+            log::info!("WatchPanes [{label}]: replaced before it opened");
+            return Ok(FrameStream::ended());
         };
-
-        // Registering ends the stream this one replaces now, before this
-        // one's open: its slot is this one's already.
-        let (lease, replaced) = env.instances.register(key, &stream_id, arrival);
         if let (Some(key), Some(replaced)) = (lease.key(), replaced) {
             log::info!(
                 "WatchPanes: instance {} reopened as stream {label} — replacing stream {}…",
                 key.redacted_instance_id(),
                 short_conn(&replaced)
             );
-        }
-        if lease.is_evicted() {
-            // A later-received stream of this instance already holds it.
-            log::info!("WatchPanes [{label}]: replaced before it opened");
-            return Ok(FrameStream::ended());
         }
 
         log::debug!("WatchPanes: session='{bare}' opening {tab:?}, up to {max_panes} pane(s)");
@@ -2206,6 +2282,53 @@ pub(in crate::grpc) mod tests {
             next_frame(&mut opened).await,
             pane_stream_frame::Kind::Layout(_)
         ));
+    }
+
+    /// A request received before the live stream holding its instance is
+    /// stale: it ends at once, and the live stream keeps its slot, so the
+    /// limit still counts it.
+    #[tokio::test]
+    async fn a_stale_request_leaves_the_live_streams_slot_counted() {
+        let rig = silent_rig();
+        let stale_arrival = next_attach_arrival();
+        let mut live = open_as(&rig, TOKEN_A, "view-1").await.expect("opens");
+        let mut others = Vec::new();
+        for _ in 1..PANE_STREAM_MAX_STREAMS_PER_TOKEN {
+            others.push(open_as(&rig, TOKEN_A, "").await.expect("under the limit"));
+        }
+
+        let mut stale = rig
+            .service
+            .open_pane_stream_at(
+                req(SESSION, 0, "", 0, "view-1", Some(TOKEN_A), false),
+                &rig.env,
+                stale_arrival,
+            )
+            .await
+            .expect("a stale request ends OK");
+        assert_ended(&mut stale).await;
+
+        // The live stream is still counted: the token stays at its limit.
+        assert_eq!(
+            rig.env.slots.in_use_by(TOKEN_A),
+            PANE_STREAM_MAX_STREAMS_PER_TOKEN
+        );
+        let Err(err) = open_as(&rig, TOKEN_A, "view-new").await else {
+            panic!("the stale request freed a live stream's slot");
+        };
+        assert_eq!(err.code(), Code::ResourceExhausted);
+        // And it still streams, then frees its slot when it ends.
+        let tx = rig.backend.sender(0);
+        for item in script() {
+            tx.try_send(item).unwrap();
+        }
+        assert!(matches!(
+            next_frame(&mut live).await,
+            pane_stream_frame::Kind::Layout(_)
+        ));
+        drop(live);
+        rig.slots_settle_at(PANE_STREAM_MAX_STREAMS_PER_TOKEN - 1)
+            .await;
     }
 
     // ── Token re-check ───────────────────────────────────────────────────────
