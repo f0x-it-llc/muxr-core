@@ -49,10 +49,15 @@ pub use tmux::backend::TmuxBackend;
 pub use tmux::watch::spawn_tmux_event_kernel;
 pub use types::{
     ActionAck, AgentMark, AgentSnapshot, AgentStatus, AgentSummary, BoundedPaneText,
-    FullscreenHint, LayoutSnapshot, MuxEvent, MuxMouseKind, MuxServerMsg, PANE_TEXT_UNSUPPORTED,
-    PaneFullscreenContext, PaneRef, PaneSnapshot, PaneTextRead, PaneTextSnapshot, ResizeDir,
-    ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot, SplitDirection, TabSnapshot,
-    UnknownSession, UnknownSpace, bound_pane_text, pane_text_line_limit, sort_agents,
+    ExcludedAttach, FullscreenHint, LayoutSnapshot, MirrorSelection, MuxEvent, MuxMouseKind,
+    MuxServerMsg, PANE_STREAM_BUDGET_WINDOW, PANE_STREAM_BYTE_BUDGET, PANE_STREAM_CHANNEL_BOUND,
+    PANE_STREAM_DEFAULT_PANES, PANE_STREAM_MAX_PANES, PANE_STREAM_MAX_STREAMS,
+    PANE_STREAM_MAX_STREAMS_PER_TOKEN, PANE_TEXT_UNSUPPORTED, PaneFullscreenContext, PaneGrid,
+    PaneRef, PaneSnapshot, PaneStream, PaneStreamError, PaneStreamItem, PaneStreamLayout,
+    PaneStreamRender, PaneStreamRequest, PaneStreamTab, PaneTextRead, PaneTextSnapshot,
+    ReseedRequests, ResizeDir, ResizeKind, ResumeTarget, ResumedView, ScrollDir, SpaceSnapshot,
+    SplitDirection, TabSnapshot, UnknownSession, UnknownSpace, bound_pane_text, pane_stream_cap,
+    pane_stream_channel, pane_text_line_limit, select_mirrored_panes, sort_agents,
 };
 pub use zellij::ZellijBackend;
 
@@ -557,6 +562,59 @@ pub trait MuxBackend: Send + Sync + std::fmt::Debug {
         self.open_attach(session, rows, cols, read_only)
     }
 
+    // ── Pane streams (`WatchPanes`; default: unsupported) ───────────────────
+
+    /// Whether this backend can serve [`Self::watch_panes`] at all. A cheap
+    /// predicate (no I/O). **Default `false`**; the `pane-streams` capability is
+    /// advertised when any served backend returns `true`, and the gRPC layer
+    /// answers `UNIMPLEMENTED` for a session whose backend returns `false`
+    /// without calling [`Self::watch_panes`]. A backend that answers `true` may
+    /// still refuse a particular peer at open time with
+    /// [`PaneStreamError::Unavailable`] (a run-time capability check, never a
+    /// version number).
+    fn supports_pane_streams(&self) -> bool {
+        false
+    }
+
+    /// Open a pane stream: read-only mirrors of the panes of one tab of
+    /// `req.session`, as [`PaneStreamItem`]s on the returned [`PaneStream`].
+    ///
+    /// Blocking like every other trait method (it may open observer
+    /// connections before it returns); call it on the blocking pool. An error
+    /// returned here is mapped to a status before the stream opens; once the
+    /// stream is open, a failure is its last item,
+    /// [`PaneStreamItem::Failed`].
+    ///
+    /// Contract for an implementation:
+    /// - the first item is a [`PaneStreamItem::Layout`], and every render
+    ///   follows a layout that lists its pane; a pane's first render after it
+    ///   becomes mirrored is a seed, and after a pane's grid size changes the
+    ///   next render for it is a seed at the new size;
+    /// - the excluded attach's pane ([`PaneStreamRequest::exclude`]) is listed
+    ///   but never mirrored, and a move of it re-sends the layout;
+    /// - a pane named by a reseed request ([`PaneStream::request_reseed`],
+    ///   taken from the [`ReseedRequests`] of [`pane_stream_channel`]) that is
+    ///   still mirrored gets a fresh seed before any further increment, quiet
+    ///   or not: the gRPC layer dropped a render of it;
+    /// - a [`PaneStreamTab::Fixed`] tab the session does not hold, or no
+    ///   longer holds, is refused at open with [`PaneStreamError::UnknownTab`];
+    /// - panes are chosen with [`select_mirrored_panes`] under
+    ///   `req.max_panes`, and every mirrored pane is held to
+    ///   [`PANE_STREAM_BYTE_BUDGET`];
+    /// - observers are read-only: the stream never takes ownership of a pane,
+    ///   resizes one or moves any focus;
+    /// - dropping the returned [`PaneStream`] is the cancel signal: every
+    ///   observer the stream opened is closed promptly.
+    ///
+    /// The **default refuses** with [`PaneStreamError::Unsupported`] (zellij,
+    /// tmux).
+    fn watch_panes(&self, req: PaneStreamRequest) -> Result<PaneStream, PaneStreamError> {
+        let _ = req;
+        Err(PaneStreamError::Unsupported(
+            "this backend does not serve pane streams".to_owned(),
+        ))
+    }
+
     // ── Backend identity ────────────────────────────────────────────────────
 
     /// Backend version string. For zellij: the installed zellij binary's
@@ -793,6 +851,19 @@ pub trait MuxSender: Send {
     /// ended itself needs no verdict, and teardown must cost no control round
     /// trip. The **default is `None`** (no receiver of this backend probes).
     fn relay_teardown_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    /// The pane this attach's stream shows right now, when the sender knows it
+    /// exactly (a single-pane attach: herdr, rex). A cheap read of the sender's
+    /// own state, no I/O.
+    ///
+    /// The relay publishes it after every routed control as the attach's pane
+    /// for `WatchPanes` ([`ExcludedAttach`]), so a pane stream follows the
+    /// attach across focus, tab and space moves. The **default is `None`**: the
+    /// relay then publishes its tracked focused pane, which is unknown after a
+    /// bare tab or space switch.
+    fn attached_pane(&self) -> Option<PaneRef> {
         None
     }
 

@@ -29,6 +29,10 @@ service Muxr {
 
   // The terminal stream; the first ClientFrame must be attach. See proto/README.md#attach.
   rpc AttachTerminal(stream ClientFrame) returns (stream ServerFrame);
+  // Read-only mirrors of a tab's other panes: layout, then render bytes per pane
+  // (capability pane-streams). Permitted for read-only tokens, limited to the tab
+  // their attach shows. See proto/README.md#pane-streams.
+  rpc WatchPanes(WatchPanesReq) returns (stream PaneStreamFrame);
 
   // Session: listing and layout.
 

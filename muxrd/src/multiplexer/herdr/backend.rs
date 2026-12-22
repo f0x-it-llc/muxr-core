@@ -46,6 +46,7 @@
 //! | `scroll_pane` | `ok:false` | scrollback is wire-socket only ([`relay`]) |
 //! | `focus_pane` | `ok:true` no-op | ephemeral path only; the relay's re-attach is the real focus |
 //! | `toggle_pane_floating` | `ok:true` no-op | herdr has no floating layer |
+//! | `watch_panes` | [`super::panes`] | one `ObserveTerminal` per mirrored pane; `Unavailable` when the peer lacks protocol 22, `pane.layout` or the layout subscription |
 //!
 //! The ephemeral `focus_pane`/`write`/`resize`/`scroll` paths are used **only when
 //! no relay is attached**; with a live attach the gRPC layer routes input, focus,
@@ -58,8 +59,9 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 
 use crate::multiplexer::types::{
-    ActionAck, AgentSnapshot, LayoutSnapshot, PaneRef, PaneTextRead, ResizeDir, ResizeKind,
-    ResumeTarget, ScrollDir, SpaceSnapshot, UnknownSession,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneRef, PaneStream, PaneStreamError,
+    PaneStreamRequest, PaneTextRead, ResizeDir, ResizeKind, ResumeTarget, ScrollDir, SpaceSnapshot,
+    UnknownSession,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
@@ -810,6 +812,19 @@ impl MuxBackend for HerdrBackend {
             read_only,
             resume,
         )
+    }
+
+    // ── Pane streams (`WatchPanes`) ─────────────────────────────────────────
+
+    /// herdr can: one `ObserveTerminal` observer per mirrored pane. Whether THIS
+    /// herdr can is checked when a stream opens (wire protocol 22, `pane.layout`,
+    /// the `layout.updated` subscription), never from a version number.
+    fn supports_pane_streams(&self) -> bool {
+        true
+    }
+
+    fn watch_panes(&self, req: PaneStreamRequest) -> Result<PaneStream, PaneStreamError> {
+        super::panes::open(Arc::clone(&self.control), self.paths.wire.clone(), req)
     }
 
     // ── Backend identity ────────────────────────────────────────────────────

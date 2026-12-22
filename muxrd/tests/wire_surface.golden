@@ -182,6 +182,14 @@ field muxr.v1.NewPaneReq.session = 1 optional string
 field muxr.v1.NewTabReq.connection_id = 3 optional string
 field muxr.v1.NewTabReq.session = 1 optional string
 field muxr.v1.NewTabReq.tab_name = 2 optional string
+field muxr.v1.PaneGone.pane_id = 1 optional uint32
+field muxr.v1.PaneLayoutEvent.area_cols = 2 optional uint32
+field muxr.v1.PaneLayoutEvent.area_rows = 3 optional uint32
+field muxr.v1.PaneLayoutEvent.focused_pane_id = 5 optional uint32
+field muxr.v1.PaneLayoutEvent.panes = 4 repeated message muxr.v1.PaneMsg
+field muxr.v1.PaneLayoutEvent.revision = 6 optional uint64
+field muxr.v1.PaneLayoutEvent.tab_id = 1 optional uint64
+field muxr.v1.PaneLayoutEvent.unmirrored_pane_ids = 7 repeated uint32
 field muxr.v1.PaneMsg.agent = 14 optional message muxr.v1.AgentMark
 field muxr.v1.PaneMsg.cols = 11 optional uint32
 field muxr.v1.PaneMsg.command = 6 optional string
@@ -196,6 +204,15 @@ field muxr.v1.PaneMsg.rows = 10 optional uint32
 field muxr.v1.PaneMsg.title = 2 optional string
 field muxr.v1.PaneMsg.x = 8 optional uint32
 field muxr.v1.PaneMsg.y = 9 optional uint32
+field muxr.v1.PaneRender.cols = 5 optional uint32
+field muxr.v1.PaneRender.data = 2 optional bytes
+field muxr.v1.PaneRender.pane_id = 1 optional uint32
+field muxr.v1.PaneRender.reset = 3 optional bool
+field muxr.v1.PaneRender.revision = 4 optional uint64
+field muxr.v1.PaneRender.rows = 6 optional uint32
+field muxr.v1.PaneStreamFrame.gone = 3 optional message muxr.v1.PaneGone oneof=kind
+field muxr.v1.PaneStreamFrame.layout = 1 optional message muxr.v1.PaneLayoutEvent oneof=kind
+field muxr.v1.PaneStreamFrame.render = 2 optional message muxr.v1.PaneRender oneof=kind
 field muxr.v1.PaneTarget.connection_id = 4 optional string
 field muxr.v1.PaneTarget.is_plugin = 3 optional bool
 field muxr.v1.PaneTarget.pane_id = 2 optional uint32
@@ -346,6 +363,11 @@ field muxr.v1.VitalsSample.swap_total_bytes = 11 optional uint64
 field muxr.v1.VitalsSample.swap_used_bytes = 10 optional uint64
 field muxr.v1.VitalsSample.temperatures = 16 repeated message muxr.v1.HostTemperature
 field muxr.v1.VitalsSample.unix_ms = 1 optional int64
+field muxr.v1.WatchPanesReq.client_instance_id = 5 optional string
+field muxr.v1.WatchPanesReq.exclude_connection_id = 3 optional string
+field muxr.v1.WatchPanesReq.max_panes = 4 optional uint32
+field muxr.v1.WatchPanesReq.session = 1 optional string
+field muxr.v1.WatchPanesReq.tab_id = 2 optional uint64
 field muxr.v1.WatchProcessesRequest.filter = 3 optional string
 field muxr.v1.WatchProcessesRequest.interval_ms = 7 optional uint32
 field muxr.v1.WatchProcessesRequest.limit = 4 optional uint32
@@ -396,6 +418,7 @@ rpc muxr.v1.Muxr/SwitchSpace (muxr.v1.SwitchSpaceReq) returns (muxr.v1.ActionAck
 rpc muxr.v1.Muxr/TogglePaneFloating (muxr.v1.PaneTarget) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/TogglePaneFullscreen (muxr.v1.ToggleFullscreenReq) returns (muxr.v1.ActionAck)
 rpc muxr.v1.Muxr/WatchAgents (muxr.v1.SessionRef) returns (stream muxr.v1.AgentEvent)
+rpc muxr.v1.Muxr/WatchPanes (muxr.v1.WatchPanesReq) returns (stream muxr.v1.PaneStreamFrame)
 rpc muxr.v1.Muxr/WatchProcesses (muxr.v1.WatchProcessesRequest) returns (stream muxr.v1.ProcessSnapshot)
 rpc muxr.v1.Muxr/WatchVitals (muxr.v1.WatchVitalsRequest) returns (stream muxr.v1.VitalsEvent)
 rpc muxr.v1.Muxr/WriteToPane (muxr.v1.WriteToPaneReq) returns (muxr.v1.ActionAck)

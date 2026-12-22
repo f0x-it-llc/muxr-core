@@ -110,6 +110,11 @@ impl MuxrService {
         capabilities.push("session-clients".to_owned());
         // Additive capability flag — AttachReq.view_only is honoured. Always on.
         capabilities.push("attach-view-only".to_owned());
+        // Additive capability flag — WatchPanes is served by at least one
+        // served backend; on the others it answers UNIMPLEMENTED.
+        if self.backends.iter().any(|(_, b)| b.supports_pane_streams()) {
+            capabilities.push("pane-streams".to_owned());
+        }
         // Additive capability flag — host monitoring is on. Read at call time:
         // the control socket can flip it while the server runs.
         if self.monitor.as_ref().is_some_and(|m| m.is_enabled()) {
@@ -539,6 +544,80 @@ mod tests {
         ]));
         let info = version(&one).await;
         assert!(has(&info, "pane-text"), "{:?}", info.capabilities);
+    }
+
+    // ── "pane-streams" capability ────────────────────────────────────────────
+
+    /// Advertised iff at least one served backend serves pane streams. The
+    /// stand-ins here keep the unsupported default, so a server made of them
+    /// hides it and a serving stand-in beside them shows it; the real backends
+    /// are checked in the test below.
+    #[tokio::test]
+    async fn pane_streams_is_advertised_iff_a_served_backend_serves_them() {
+        use crate::grpc::helpers::create_test_support::RecordingCreates;
+        use crate::grpc::pane_stream_ops::tests::StreamBackend;
+
+        let without = || Arc::new(RecordingCreates::default()) as _;
+        let none = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+            (BackendKind::Herdr, without()),
+            (BackendKind::Tmux, without()),
+            (BackendKind::Rex, without()),
+        ]));
+        let info = version(&none).await;
+        assert!(!has(&info, "pane-streams"), "{:?}", info.capabilities);
+
+        let one = MuxrService::with_backends(BackendSet::new(vec![
+            (BackendKind::Zellij, Arc::new(ZellijBackend) as _),
+            (BackendKind::Rex, Arc::new(StreamBackend::default()) as _),
+        ]));
+        let info = version(&one).await;
+        assert!(has(&info, "pane-streams"), "{:?}", info.capabilities);
+    }
+
+    /// The real backends: herdr and rex serve pane streams, zellij and tmux do
+    /// not, so the capability shows for either of the first two alone and stays
+    /// hidden on a zellij-and-tmux server. Constructing them opens nothing.
+    #[tokio::test]
+    async fn pane_streams_follows_the_real_backends() {
+        use crate::multiplexer::{HerdrBackend, RexBackend, TmuxBackend};
+
+        let herdr = || Arc::new(HerdrBackend::from_env()) as _;
+        let rex = || Arc::new(RexBackend::new("/nonexistent/rex.sock".into())) as _;
+        let zellij = || Arc::new(ZellijBackend) as _;
+
+        let mut neither = vec![(BackendKind::Zellij, zellij())];
+        if let Ok(tmux) = TmuxBackend::from_env() {
+            neither.push((BackendKind::Tmux, Arc::new(tmux) as _));
+        }
+        let cases = [
+            (neither, false),
+            (
+                vec![
+                    (BackendKind::Zellij, zellij()),
+                    (BackendKind::Herdr, herdr()),
+                ],
+                true,
+            ),
+            (
+                vec![(BackendKind::Zellij, zellij()), (BackendKind::Rex, rex())],
+                true,
+            ),
+            (
+                vec![(BackendKind::Herdr, herdr()), (BackendKind::Rex, rex())],
+                true,
+            ),
+        ];
+        for (backends, expected) in cases {
+            let service = MuxrService::with_backends(BackendSet::new(backends));
+            let info = version(&service).await;
+            assert_eq!(
+                has(&info, "pane-streams"),
+                expected,
+                "{:?}",
+                info.capabilities
+            );
+        }
     }
 
     // ── latest_version ───────────────────────────────────────────────────────

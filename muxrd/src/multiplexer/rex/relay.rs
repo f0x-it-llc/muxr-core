@@ -610,7 +610,7 @@ fn format_args(max_bytes: u64) -> Value {
 }
 
 /// A block call: the [`ControlClient`] call a seed and a layout make.
-trait BlockCalls {
+pub(super) trait BlockCalls {
     fn block_call(&self, method: &str, args: Value) -> Result<Value, RexError>;
 }
 
@@ -622,7 +622,20 @@ fn build_seed(
     cap: usize,
     at_snapshot: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    let first = calls.block_call(method::TERMINAL_FORMAT, format_args(MAX_PAGE_BYTES))?;
+    build_seed_paged(calls, cap, MAX_PAGE_BYTES, at_snapshot)
+}
+
+/// [`build_seed`] whose `format` call returns at most `first_page` bytes,
+/// the rest read through `blob_read`. A cap far below [`MAX_PAGE_BYTES`]
+/// (a pane stream's seed) then reads only about the tail it keeps, not a
+/// first page that is mostly cut away.
+pub(super) fn build_seed_paged(
+    calls: &dyn BlockCalls,
+    cap: usize,
+    first_page: u64,
+    at_snapshot: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let first = calls.block_call(method::TERMINAL_FORMAT, format_args(first_page))?;
     at_snapshot()?;
     let first: FormatResult = decode(first, method::TERMINAL_FORMAT)?;
     let content = first.content.into_bytes();
@@ -1908,6 +1921,16 @@ impl MuxSender for RexSender {
 
     fn relay_teardown_flag(&self) -> Option<Arc<AtomicBool>> {
         Some(Arc::clone(&self.core.relay_ending))
+    }
+
+    /// The block the stream shows now, as its pane id: it follows every
+    /// re-point (`focus_pane`, `go_to_tab`), so a pane stream that excludes
+    /// this attach follows it across panes and windows.
+    fn attached_pane(&self) -> Option<PaneRef> {
+        let block = self.core.current().block;
+        Some(PaneRef::terminal(
+            self.core.blocks.assign(&block, &self.core.session_id),
+        ))
     }
 
     fn toggle_fullscreen(&mut self, pane: PaneRef, hint: FullscreenHint) -> Result<()> {
@@ -3490,6 +3513,29 @@ mod tests {
         assert!(sender.focus_pane(PaneRef::terminal(9999)).is_err());
         assert!(sender.go_to_tab(regs.tab("window:x")).is_err());
         assert_eq!(fake.calls().len(), before);
+    }
+
+    /// What a pane stream excluding this attach follows: the block the
+    /// stream shows, across pane and window moves, read-only included.
+    #[test]
+    fn the_attached_pane_follows_every_re_point() {
+        let fake = Fake::start(standard);
+        let regs = Regs::new();
+        for read_only in [false, true] {
+            let (mut sender, receiver) =
+                open(&fake, &regs, read_only, &ResumeTarget::default(), tuning()).split();
+            let pump = pump(receiver);
+            pump.first_render();
+            let pane = |b: &str| Some(PaneRef::terminal(regs.pane(b)));
+            assert_eq!(sender.attached_pane(), pane("block:a1"));
+            sender
+                .focus_pane(PaneRef::terminal(regs.pane("block:a2")))
+                .unwrap();
+            assert_eq!(sender.attached_pane(), pane("block:a2"));
+            sender.go_to_tab(regs.tab("window:w2")).unwrap();
+            assert_eq!(sender.attached_pane(), pane("block:t3"));
+            sender.send_client_exited().unwrap();
+        }
     }
 
     #[test]

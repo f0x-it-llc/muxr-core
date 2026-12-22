@@ -134,7 +134,7 @@ set, then on macOS at `~/Library/Application Support/rex/server.sock`, then at
 `~/.local/state/rex/run/server.sock`. muxrd never starts a Rex server, and it
 drives Rex only over its socket, never through the `rex` CLI. Set `MUXRD_REX_SOCKET` to an absolute socket path when
 the socket is not at Rex's default location. Attaching on rex shows one pane at a
-time, like herdr. Rex has no spaces, and muxrd cannot scroll a rex pane over RPC.
+time, like herdr; on both, a client can also mirror the tab's other panes read-only (`WatchPanes`). Rex has no spaces, and muxrd cannot scroll a rex pane over RPC.
 
 ## Keys and copying
 

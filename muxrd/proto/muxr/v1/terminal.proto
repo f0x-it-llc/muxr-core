@@ -1,7 +1,10 @@
 // Frames of the AttachTerminal stream. See proto/README.md#attach.
+// The WatchPanes request and frames. See proto/README.md#pane-streams.
 syntax = "proto3";
 
 package muxr.v1;
+
+import "muxr/v1/layout.proto";
 
 // Client to server.
 message ClientFrame {
@@ -64,4 +67,72 @@ message MouseInput {
 message ControlEvent {
   string kind = 1;
   string payload = 2;
+}
+
+// Opens a WatchPanes stream. See proto/README.md#pane-streams.
+message WatchPanesReq {
+  // The session id ListSessions returns, as on every session RPC.
+  string session = 1;
+  // GetLayout's TabMsg.tab_id; 0 = the active tab (the tab the excluded attach
+  // shows, when one is named). A read-only token may name only that tab.
+  uint64 tab_id = 2;
+  // The caller's AttachTerminal connection_id: its pane is not mirrored, and the
+  // stream follows it across focus changes. Required for a read-only token;
+  // empty = no attach excluded.
+  string exclude_connection_id = 3;
+  // How many panes to mirror: 0 = the server default (8), clamped to 16.
+  uint32 max_panes = 4;
+  // Client-chosen per-view id; a later stream with the same id under the same
+  // token replaces this one. Empty = no replacement. See proto/README.md#pane-streams.
+  string client_instance_id = 5;
+}
+
+// Server to client on a WatchPanes stream.
+message PaneStreamFrame {
+  oneof kind {
+    // The tab's panes; sent first, and on every layout or focus change.
+    PaneLayoutEvent layout = 1;
+    // Render bytes of one mirrored pane.
+    PaneRender render = 2;
+    // A mirrored pane's render stream ended.
+    PaneGone gone = 3;
+  }
+}
+
+// The watched tab's layout. Precedes any render for the panes it lists.
+message PaneLayoutEvent {
+  // The tab shown; the id GetLayout's TabMsg.tab_id carries.
+  uint64 tab_id = 1;
+  // Size of the tab's area in cells, the space the pane rects divide.
+  uint32 area_cols = 2;
+  uint32 area_rows = 3;
+  // Every pane of the tab, the excluded one included, with its rect in cells.
+  repeated PaneMsg panes = 4;
+  // The tab's focused pane; 0 when the backend reports none.
+  uint32 focused_pane_id = 5;
+  // Increases with every layout event of this stream; starts at 1.
+  uint64 revision = 6;
+  // Panes listed above that get no render because they are over the cap.
+  repeated uint32 unmirrored_pane_ids = 7;
+}
+
+// Render bytes of one mirrored pane.
+message PaneRender {
+  // The id PaneMsg.id carries.
+  uint32 pane_id = 1;
+  // Raw ANSI bytes for this pane's own grid.
+  bytes data = 2;
+  // true = a full seed that replaces the pane's state; false = an increment.
+  bool reset = 3;
+  // The revision of the last layout event sent before this frame.
+  uint64 revision = 4;
+  // Grid size the seed was rendered for, set when reset is true; 0 on increments.
+  uint32 cols = 5;
+  uint32 rows = 6;
+}
+
+// A mirrored pane's render stream ended: the pane closed or left the mirror set.
+message PaneGone {
+  // The id PaneMsg.id carries.
+  uint32 pane_id = 1;
 }

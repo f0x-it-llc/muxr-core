@@ -157,6 +157,23 @@ impl HerdrPaneRegistry {
             .get(&id)
             .map(|e| e.terminal_id.clone())
     }
+
+    /// The `u32` of the pane whose recorded `terminal_id` is `terminal_id`, if
+    /// any — a read-only reverse lookup (a scan; the registry holds one entry per
+    /// pane ever seen). An empty `terminal_id` matches nothing.
+    ///
+    /// The wire relay tracks the terminal it is attached to, not the pane; this is
+    /// how it names that pane for `WatchPanes` (`MuxSender::attached_pane`).
+    pub fn id_for_terminal(&self, terminal_id: &str) -> Option<u32> {
+        if terminal_id.is_empty() {
+            return None;
+        }
+        lock(&self.inner)
+            .by_id
+            .iter()
+            .find(|(_, e)| e.terminal_id == terminal_id)
+            .map(|(&id, _)| id)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -297,6 +314,23 @@ mod tests {
         // A pure lookup must not have assigned a new id nor altered terminal_id.
         assert_eq!(reg.terminal_id(id).as_deref(), Some("term-a"));
         assert!(reg.id_for_herdr_pane("pane-unknown").is_none());
+    }
+
+    #[test]
+    fn id_for_terminal_finds_the_pane_holding_that_terminal() {
+        let reg = HerdrPaneRegistry::new();
+        let a = reg.assign_or_get("pane-a", "term-a");
+        let b = reg.assign_or_get("pane-b", "term-b");
+        assert_eq!(reg.id_for_terminal("term-a"), Some(a));
+        assert_eq!(reg.id_for_terminal("term-b"), Some(b));
+        assert!(reg.id_for_terminal("term-unknown").is_none());
+        // A pane recorded without a terminal is never matched by an empty id.
+        reg.assign_or_get_keep_terminal("pane-c", "");
+        assert!(reg.id_for_terminal("").is_none());
+        // A refreshed terminal moves with its pane.
+        reg.assign_or_get("pane-a", "term-a2");
+        assert_eq!(reg.id_for_terminal("term-a2"), Some(a));
+        assert!(reg.id_for_terminal("term-a").is_none());
     }
 
     #[test]

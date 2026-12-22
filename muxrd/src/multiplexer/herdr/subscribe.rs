@@ -194,8 +194,9 @@
 //!   `{"event":"pane_created","data":{"type":"pane_created","pane":{…,"pane_id":"w1:p2"}}}`;
 //!   `pane_closed` / `pane_exited` carry `pane_id` at the top of `data`.
 //! - **Pushed layout event** — the same envelope shape, carrying one whole-tab
-//!   `PaneLayoutSnapshot`:
-//!   `{"event":"layout.updated","data":{"type":"layout_updated","layout":{"workspace_id":…,"tab_id":…,…}}}`.
+//!   `PaneLayoutSnapshot`, subscribed as type `layout.updated` but pushed under
+//!   the snake_case envelope name `layout_updated` like every lifecycle event:
+//!   `{"event":"layout_updated","data":{"type":"layout_updated","layout":{"workspace_id":…,"tab_id":…,…}}}`.
 //!   Only the two ids are read; the neutral
 //!   [`LayoutChanged`](crate::multiplexer::events::LayoutChanged) it becomes is a
 //!   hint to re-query, never a carrier of geometry.
@@ -378,7 +379,7 @@ const SUBSCRIBE_PANE_EXITED_TYPE: &str = "pane.exited";
 /// ([`HERDR_MIN_PROTOCOL`](super::wire::HERDR_MIN_PROTOCOL)), on which every
 /// attach already fails against an older herdr.
 ///
-/// A `layout.updated` pushed while connection B is being (re)built is buffered
+/// A `layout_updated` pushed while connection B is being (re)built is buffered
 /// with the rest of A's traffic and then discarded by [`bootstrap_pane_set`],
 /// which extracts only pane-set changes. Losing a hint in that window is exactly
 /// what the lossy-bus contract on
@@ -1193,7 +1194,7 @@ fn forget_pane(
     }
 }
 
-/// Translate one `layout.updated` push into the neutral
+/// Translate one `layout_updated` push into the neutral
 /// [`LayoutChanged`](crate::multiplexer::events::LayoutChanged) hint and publish
 /// it.
 ///
@@ -1577,7 +1578,7 @@ enum Pushed {
         herdr_pane_id: Option<String>,
         pane: Option<u32>,
     },
-    /// A `layout.updated` push: herdr's own ids, translated by the caller (which
+    /// A `layout_updated` push: herdr's own ids, translated by the caller (which
     /// holds the tab registry) rather than here, keeping the parse pure and
     /// registry-free like [`lifecycle_change`].
     LayoutUpdated {
@@ -1733,11 +1734,13 @@ fn agent_kind(agent: Option<&str>, display_agent: Option<&str>) -> Option<String
         .map(str::to_string)
 }
 
-/// Parse a `layout.updated` payload into the ids the neutral event needs.
+/// Parse a `layout_updated` push (subscription type `layout.updated`) into the
+/// ids the neutral event needs.
 ///
 /// herdr's envelope is
-/// `{"event":"layout.updated","data":{"type":"layout_updated","layout":{…}}}`
-/// where `layout` is a full `PaneLayoutSnapshot` (v0.9.0
+/// `{"event":"layout_updated","data":{"type":"layout_updated","layout":{…}}}`
+/// — verified on 0.9.5; [`pushed_envelope`] also accepts a dotted name — where
+/// `layout` is a full `PaneLayoutSnapshot` (v0.9.0
 /// `src/api/schema/events.rs:553`, `src/api/schema/panes.rs:669`). Only its
 /// `workspace_id` / `tab_id` are read: the neutral event is a hint to re-query,
 /// so decoding the geometry here would be work whose result is thrown away —
@@ -3705,7 +3708,7 @@ pub(crate) mod tests {
         kernel.stop().await;
     }
 
-    /// End to end, through the real kernel: a `layout.updated` pushed on
+    /// End to end, through the real kernel: a `layout_updated` pushed on
     /// connection A becomes a neutral `MuxEvent::LayoutChanged` on the internal
     /// bus — the pump arm, the registry translation and the publish, in one
     /// piece. It does **not** cover the subscription entry itself (the fake
@@ -3726,7 +3729,7 @@ pub(crate) mod tests {
             .with(|s| s.lifecycle_tx.clone())
             .expect("connection A is up");
         let line = serde_json::json!({
-            "event": "layout.updated",
+            "event": "layout_updated",
             "data": { "type": "layout_updated", "layout": {
                 "workspace_id": "w1", "tab_id": "w1:t1", "zoomed": false,
                 "area": { "x": 0, "y": 0, "width": 80, "height": 24 },

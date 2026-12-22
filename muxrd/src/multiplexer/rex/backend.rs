@@ -71,6 +71,7 @@
 //! | `list_agents` | kernel rows + `session.view` (fallback: terminal `program_status` per block) |
 //! | `backend_version` | `server.version` |
 //! | `open_attach` / `open_attach_with_resume` | one block per attach: [`super::relay`] |
+//! | `watch_panes` | one control connection per stream, a read-only data connection per mirrored block: [`super::panes`] |
 
 use std::collections::HashMap;
 use std::fmt;
@@ -86,9 +87,9 @@ use serde_json::{Value, json};
 
 use crate::multiplexer::events::EventBus;
 use crate::multiplexer::types::{
-    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, PaneTextRead,
-    PaneTextSnapshot, ResizeDir, ResizeKind, ResumeTarget, ScrollDir, SplitDirection,
-    UnknownSession, sort_agents,
+    ActionAck, AgentSnapshot, LayoutSnapshot, PaneFullscreenContext, PaneRef, PaneStream,
+    PaneStreamError, PaneStreamRequest, PaneTextRead, PaneTextSnapshot, ResizeDir, ResizeKind,
+    ResumeTarget, ScrollDir, SplitDirection, UnknownSession, sort_agents,
 };
 use crate::multiplexer::{DualHandle, MuxBackend};
 
@@ -99,6 +100,7 @@ use super::api::{
 };
 use super::control::{ControlClient, DEFAULT_CALL_TIMEOUT, DEFAULT_CONNECT_TIMEOUT, RexError};
 use super::layout::{self, DEFAULT_GRID, Grid};
+use super::panes::{self, PaneStreamParams, StreamTuning};
 use super::paths::RexSocket;
 use super::registry::{BlockRegistry, WindowRegistry};
 use super::relay::{self, AttachParams, Tuning};
@@ -1071,6 +1073,30 @@ impl MuxBackend for RexBackend {
             agents: Arc::clone(&self.agents),
             tuning: self.attach_tuning,
         })
+    }
+
+    fn supports_pane_streams(&self) -> bool {
+        true
+    }
+
+    /// One control connection per stream and one data connection per
+    /// mirrored block ([`panes`]); whether the server can serve it is checked
+    /// as it opens, by the methods it answers.
+    fn watch_panes(&self, req: PaneStreamRequest) -> Result<PaneStream, PaneStreamError> {
+        let session_id =
+            into_result(session_id_of(&req.session)).map_err(PaneStreamError::Failed)?;
+        panes::open_pane_stream(
+            PaneStreamParams {
+                socket: self.socket.clone(),
+                bare: req.session.clone(),
+                session_id,
+                blocks: Arc::clone(&self.blocks),
+                windows: Arc::clone(&self.windows),
+                agents: Arc::clone(&self.agents),
+                tuning: StreamTuning::default(),
+            },
+            req,
+        )
     }
 
     fn session_display_name(&self, bare: &str) -> Option<String> {

@@ -840,6 +840,298 @@ pub fn bound_pane_text(snapshot: &PaneTextSnapshot, max_lines: u32) -> BoundedPa
     BoundedPaneText { lines, truncated }
 }
 
+// ─── Pane streams ───────────────────────────────────────────────────────────────
+//
+// The neutral side of `WatchPanes`: what the gRPC layer hands a backend
+// ([`PaneStreamRequest`]), what a backend yields ([`PaneStreamItem`] over a
+// [`PaneStream`]), and the limits every adapter applies. No gRPC type appears
+// here, so the herdr and rex adapters are written against this file alone.
+
+/// Panes mirrored when a `WatchPanes` request asks for 0.
+pub const PANE_STREAM_DEFAULT_PANES: usize = 8;
+/// The most panes one `WatchPanes` stream mirrors; a larger request is clamped.
+pub const PANE_STREAM_MAX_PANES: usize = 16;
+/// Increment bytes one mirrored pane may forward within one
+/// [`PANE_STREAM_BUDGET_WINDOW`] (128 KiB).
+///
+/// Applied by each adapter, per pane: once a pane's forwarded increments pass
+/// the budget inside a window, the adapter drops that pane's queued and further
+/// increments for the rest of the window and sends ONE fresh reset seed when the
+/// window ends. A [`PaneStream`] channel that is full counts as over budget for
+/// the pane whose frame did not fit. herdr's screen diffs stay far below it (the
+/// busiest measured pane sent about 14 KB/s); rex forwards every byte a program
+/// writes (about 7 MB/s per busy pane), so on rex it is what turns a flood into
+/// one seed per window.
+pub const PANE_STREAM_BYTE_BUDGET: usize = 128 * 1024;
+/// The window [`PANE_STREAM_BYTE_BUDGET`] is counted over.
+pub const PANE_STREAM_BUDGET_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// Bound on the channel between an adapter and the gRPC layer. An adapter sends
+/// with `try_send`; a full channel is the backpressure signal (see
+/// [`PANE_STREAM_BYTE_BUDGET`]).
+pub const PANE_STREAM_CHANNEL_BOUND: usize = 64;
+/// The most `WatchPanes` streams the server holds at once, opening ones
+/// included; the next open answers `RESOURCE_EXHAUSTED`. Each holds a backend
+/// thread plus one backend connection (and thread) per mirrored pane, and its
+/// open holds a blocking-pool thread, so this bounds all of them.
+pub const PANE_STREAM_MAX_STREAMS: usize = 16;
+/// The most of those [`PANE_STREAM_MAX_STREAMS`] one session token holds at
+/// once, so one token cannot take every slot.
+pub const PANE_STREAM_MAX_STREAMS_PER_TOKEN: usize = 4;
+
+/// The number of panes a request for `requested` mirrors: 0 means
+/// [`PANE_STREAM_DEFAULT_PANES`], anything else is clamped to
+/// `1..=`[`PANE_STREAM_MAX_PANES`].
+pub fn pane_stream_cap(requested: u32) -> usize {
+    if requested == 0 {
+        PANE_STREAM_DEFAULT_PANES
+    } else {
+        (requested as usize).min(PANE_STREAM_MAX_PANES)
+    }
+}
+
+/// Which tab a pane stream shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneStreamTab {
+    /// The tab holding the excluded attach's pane, followed as that pane moves
+    /// (`WatchPanesReq.tab_id` 0 with an excluded attach, and always for a
+    /// read-only credential). While the attach's pane is unknown the stream
+    /// mirrors nothing: it never guesses a tab for a viewer.
+    FollowAttach,
+    /// The session's active tab as the backend reports it, followed as it
+    /// changes (`tab_id` 0 with no excluded attach; read-write only).
+    Active,
+    /// This tab only (`tab_id` non-zero; read-write only). A tab id the session
+    /// does not hold, or a tab that has closed, is refused at open
+    /// ([`PaneStreamError::UnknownTab`]); a tab that closes later ends the
+    /// stream (the adapter drops its sender).
+    Fixed(u64),
+}
+
+/// The caller's own attach, whose pane a pane stream leaves out.
+///
+/// The gRPC layer resolved `WatchPanesReq.exclude_connection_id` to a live
+/// attach of the same credential on the same session. `pane` carries the pane
+/// that attach shows (`None` while unknown) and changes whenever the attach is
+/// re-pointed (a focus, tab or space move, or a create that followed the new
+/// pane). When the attach ends, the sender side is dropped: `changed()` then
+/// returns `Err`, and the gRPC layer ends the stream.
+#[derive(Debug, Clone)]
+pub struct ExcludedAttach {
+    /// The pane the attach shows; `None` while unknown.
+    pub pane: tokio::sync::watch::Receiver<Option<PaneRef>>,
+}
+
+/// Everything a backend is handed for one pane stream.
+#[derive(Debug, Clone)]
+pub struct PaneStreamRequest {
+    /// The bare session name (what every other backend method takes).
+    pub session: String,
+    /// Which tab to show.
+    pub tab: PaneStreamTab,
+    /// How many panes to mirror, already clamped by [`pane_stream_cap`].
+    pub max_panes: usize,
+    /// The caller's attach, whose pane is listed but never mirrored. `None`
+    /// for a read-write caller that named none.
+    pub exclude: Option<ExcludedAttach>,
+    /// The credential is read-only. The gRPC layer already pinned the tab
+    /// ([`PaneStreamTab::FollowAttach`]); an adapter opens every observer
+    /// read-only whatever this says, and never takes ownership, resizes or
+    /// moves focus.
+    pub read_only: bool,
+}
+
+/// A grid size in cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneGrid {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// The shown tab's layout. Revisions are stamped by the gRPC layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneStreamLayout {
+    /// The tab shown (the neutral id [`TabSnapshot::tab_id`] carries).
+    pub tab_id: u64,
+    /// The tab's area in cells, the space the pane rects divide.
+    pub area: Option<PaneGrid>,
+    /// Every pane of the tab, the excluded one included, in layout order.
+    pub panes: Vec<PaneSnapshot>,
+    /// The tab's focused pane, when the backend reports one.
+    pub focused_pane_id: Option<u32>,
+    /// Listed panes that get no render because they are over the cap.
+    pub unmirrored_pane_ids: Vec<u32>,
+}
+
+/// Render bytes of one mirrored pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneStreamRender {
+    /// The pane, as listed in the last [`PaneStreamItem::Layout`].
+    pub pane_id: u32,
+    /// Raw ANSI bytes for the pane's own grid.
+    pub data: Vec<u8>,
+    /// `Some(grid)`: a full seed replacing the pane's state, rendered for
+    /// `grid`. `None`: an increment on the last seed. Every seed is produced by
+    /// muxrd: after a pane's grid size changes the adapter sends a seed at the
+    /// new size, because neither backend reseeds an observer on its own.
+    pub seed: Option<PaneGrid>,
+}
+
+/// One item of a [`PaneStream`].
+#[derive(Debug)]
+pub enum PaneStreamItem {
+    /// The tab's layout: sent first, then on every layout or focus change and
+    /// whenever the excluded attach's pane moves. Precedes any render for the
+    /// panes it lists.
+    Layout(PaneStreamLayout),
+    /// Render bytes of one mirrored pane. A pane's first render after a layout
+    /// that newly mirrors it is a seed.
+    Render(PaneStreamRender),
+    /// A mirrored pane's render stream ended (the pane closed, or it left the
+    /// mirror set). Other panes keep streaming.
+    Gone { pane_id: u32 },
+    /// The stream cannot continue; nothing follows it.
+    Failed(PaneStreamError),
+}
+
+/// Why a pane stream cannot start or continue.
+#[derive(Debug)]
+pub enum PaneStreamError {
+    /// This backend has no pane streams (zellij, tmux): `UNIMPLEMENTED`.
+    Unsupported(String),
+    /// The backend could serve pane streams but this server's peer cannot (a
+    /// herdr without wire protocol 22 or `pane.layout`): `FAILED_PRECONDITION`
+    /// with the reason.
+    Unavailable(String),
+    /// The fixed tab asked for ([`PaneStreamTab::Fixed`]) is not one of the
+    /// session's, or has closed: `NOT_FOUND` naming the tab, so a client that
+    /// raced `GetLayout` against a closing tab can tell it from a failure.
+    UnknownTab(u64),
+    /// Anything else: an unknown session ([`UnknownSession`] in the chain →
+    /// `NOT_FOUND`) or a backend failure (`INTERNAL`, cause logged).
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for PaneStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(why) => write!(f, "pane streams unsupported: {why}"),
+            Self::Unavailable(why) => write!(f, "pane streams unavailable: {why}"),
+            Self::UnknownTab(tab_id) => write!(f, "no tab {tab_id} in this session"),
+            Self::Failed(e) => write!(f, "pane stream failed: {e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PaneStreamError {}
+
+/// The receiving end of a pane stream, held by the gRPC layer.
+///
+/// **Dropping it is the cancel signal.** The adapter's sender then reports
+/// closed (`is_closed()`, `closed().await`, or a failing `try_send`), and the
+/// adapter must close every observer it opened for the stream. An adapter whose
+/// panes are idle must still notice: it watches `closed()` rather than waiting
+/// for its next send to fail.
+#[derive(Debug)]
+pub struct PaneStream {
+    rx: tokio::sync::mpsc::Receiver<PaneStreamItem>,
+    reseeds: ReseedRequests,
+}
+
+impl PaneStream {
+    /// The next item; `None` once the adapter dropped its sender (the stream
+    /// ended without an error).
+    pub async fn recv(&mut self) -> Option<PaneStreamItem> {
+        self.rx.recv().await
+    }
+
+    /// Ask the adapter for a fresh seed of `pane_id`. The gRPC layer calls it
+    /// when it dropped a render of that pane (the pane was the excluded
+    /// attach's when the render was taken): the client is then missing bytes,
+    /// so no increment of the pane may reach it before a new seed, and the
+    /// adapter must send one even when the pane is quiet. Never blocks.
+    pub fn request_reseed(&self, pane_id: u32) {
+        self.reseeds.request(pane_id);
+    }
+}
+
+/// The adapter's end of [`PaneStream::request_reseed`]: the panes the gRPC
+/// layer wants a fresh seed for. An adapter takes them as it goes and, for
+/// each pane it still mirrors, sends a seed before any further increment.
+/// A pane it no longer mirrors needs nothing: its next mirror starts with a
+/// seed anyway.
+#[derive(Debug, Clone, Default)]
+pub struct ReseedRequests {
+    panes: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<u32>>>,
+}
+
+impl ReseedRequests {
+    fn request(&self, pane_id: u32) {
+        self.lock().insert(pane_id);
+    }
+
+    /// The panes asked for since the last call, in id order; clears them.
+    pub fn take(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.lock()).into_iter().collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<u32>> {
+        self.panes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A new pane-stream channel of [`PANE_STREAM_CHANNEL_BOUND`] items: the
+/// adapter keeps the sender and the [`ReseedRequests`], the backend entry
+/// returns the [`PaneStream`].
+pub fn pane_stream_channel() -> (
+    tokio::sync::mpsc::Sender<PaneStreamItem>,
+    PaneStream,
+    ReseedRequests,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(PANE_STREAM_CHANNEL_BOUND);
+    let reseeds = ReseedRequests::default();
+    (
+        tx,
+        PaneStream {
+            rx,
+            reseeds: reseeds.clone(),
+        },
+        reseeds,
+    )
+}
+
+/// Which listed panes a pane stream mirrors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MirrorSelection {
+    /// Panes that get renders, in layout order.
+    pub mirrored: Vec<u32>,
+    /// Panes over the cap ([`PaneStreamLayout::unmirrored_pane_ids`]).
+    pub unmirrored: Vec<u32>,
+}
+
+/// The one mirror policy both adapters apply: in layout order, plugin panes and
+/// the excluded pane are skipped, the first `cap` of the rest are mirrored and
+/// the others are listed as unmirrored.
+pub fn select_mirrored_panes(
+    panes: &[PaneSnapshot],
+    excluded: Option<PaneRef>,
+    cap: usize,
+) -> MirrorSelection {
+    let mut selection = MirrorSelection::default();
+    for pane in panes.iter().filter(|p| !p.is_plugin) {
+        if excluded.is_some_and(|e| !e.is_plugin && e.id == pane.id) {
+            continue;
+        }
+        if selection.mirrored.len() < cap {
+            selection.mirrored.push(pane.id);
+        } else {
+            selection.unmirrored.push(pane.id);
+        }
+    }
+    selection
+}
+
 // ─── Tests ──────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1060,5 +1352,76 @@ mod tests {
         let bounded = bound_pane_text(&text("\n\n  \n"), 0);
         assert!(bounded.lines.is_empty());
         assert!(!bounded.truncated);
+    }
+
+    // ── Pane streams ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn pane_stream_cap_defaults_to_8_and_clamps_to_16() {
+        assert_eq!(pane_stream_cap(0), 8);
+        assert_eq!(pane_stream_cap(1), 1);
+        assert_eq!(pane_stream_cap(16), 16);
+        assert_eq!(pane_stream_cap(17), 16);
+        assert_eq!(pane_stream_cap(u32::MAX), 16);
+    }
+
+    fn panes(ids: &[(u32, bool)]) -> Vec<PaneSnapshot> {
+        ids.iter()
+            .map(|&(id, is_plugin)| PaneSnapshot {
+                id,
+                is_plugin,
+                ..PaneSnapshot::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mirror_selection_skips_the_excluded_pane_and_plugins_then_caps_in_order() {
+        let listed = panes(&[(1, false), (2, false), (9, true), (3, false), (4, false)]);
+        let selection = select_mirrored_panes(&listed, Some(PaneRef::terminal(2)), 2);
+        assert_eq!(selection.mirrored, [1, 3]);
+        assert_eq!(selection.unmirrored, [4]);
+    }
+
+    #[test]
+    fn mirror_selection_without_an_exclusion_mirrors_up_to_the_cap() {
+        let listed = panes(&[(1, false), (2, false)]);
+        let selection = select_mirrored_panes(&listed, None, 8);
+        assert_eq!(selection.mirrored, [1, 2]);
+        assert!(selection.unmirrored.is_empty());
+        // A plugin ref with a terminal's id excludes nothing.
+        let selection = select_mirrored_panes(&listed, Some(PaneRef::plugin(1)), 8);
+        assert_eq!(selection.mirrored, [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_pane_stream_closes_the_adapter_side() {
+        let (tx, stream, _reseeds) = pane_stream_channel();
+        assert!(!tx.is_closed());
+        drop(stream);
+        assert!(tx.is_closed());
+        tx.closed().await;
+        assert!(tx.try_send(PaneStreamItem::Gone { pane_id: 1 }).is_err());
+    }
+
+    /// A reseed request reaches the adapter's end once per pane, in id order,
+    /// and is consumed by the take.
+    #[test]
+    fn reseed_requests_reach_the_adapter_once_per_pane() {
+        let (_tx, stream, reseeds) = pane_stream_channel();
+        assert!(reseeds.take().is_empty());
+        stream.request_reseed(7);
+        stream.request_reseed(3);
+        stream.request_reseed(7);
+        assert_eq!(reseeds.take(), [3, 7]);
+        assert!(reseeds.take().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_tab_names_the_tab() {
+        assert_eq!(
+            PaneStreamError::UnknownTab(42).to_string(),
+            "no tab 42 in this session"
+        );
     }
 }

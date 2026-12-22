@@ -54,7 +54,9 @@
 //! | `smoke_agent_status_from_osc_7501` | OSC 7501 -> `list_agents` and the event bus, `PaneClosed` |
 //! | `smoke_mouse_modes` | a wheel event is an SGR report only when the program asked for mouse modes |
 //! | `smoke_served_with_tmux` | rex and tmux served side by side, each id routes to its own backend |
+//! | `smoke_pane_streams_mirror_a_window` | `watch_panes`: unfocused blocks render, the owner attach is untouched, hand-over, a flood within the byte budget, a closed block is `Gone` |
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,9 +69,10 @@ use muxrd::cli::BackendKind;
 use muxrd::multiplexer::detect::{detect_backends, probe_rex};
 use muxrd::multiplexer::events::{self, EVENT_BUS_CAPACITY, EventScope};
 use muxrd::multiplexer::{
-    AgentStatus, BackendSet, LayoutSnapshot, MuxBackend, MuxEvent, MuxMouseKind, MuxReceiver,
-    MuxSender, MuxServerMsg, PANE_EXITED_REASON, PaneRef, PaneSnapshot, ResumeTarget, RexBackend,
-    SplitDirection, TabSnapshot, TmuxBackend,
+    AgentStatus, BackendSet, ExcludedAttach, LayoutSnapshot, MuxBackend, MuxEvent, MuxMouseKind,
+    MuxReceiver, MuxSender, MuxServerMsg, PANE_EXITED_REASON, PANE_STREAM_BUDGET_WINDOW,
+    PANE_STREAM_BYTE_BUDGET, PaneRef, PaneSnapshot, PaneStream, PaneStreamItem, PaneStreamRequest,
+    PaneStreamTab, ResumeTarget, RexBackend, SplitDirection, TabSnapshot, TmuxBackend,
 };
 use tokio::sync::{broadcast, watch};
 
@@ -1615,4 +1618,336 @@ fn smoke_served_with_tmux() {
     let ack = tmux_b.kill_session(&tmux_name).expect("tmux kill_session");
     assert!(ack.ok, "{ack:?}");
     drop(tmux);
+}
+
+// ─── pane streams ───────────────────────────────────────────────────────────────
+
+/// A pane stream read on a thread of its own, every item kept with the time it
+/// arrived. Dropping it cancels the stream.
+struct PaneFeed {
+    rx: mpsc::Receiver<(Instant, PaneStreamItem)>,
+    seen: Vec<(Instant, PaneStreamItem)>,
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    pump: Option<thread::JoinHandle<()>>,
+}
+
+impl PaneFeed {
+    fn new(mut stream: PaneStream) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (cancel, mut cancelled) = tokio::sync::oneshot::channel::<()>();
+        let pump = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the pane stream");
+            rt.block_on(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut cancelled => break,
+                        item = stream.recv() => match item {
+                            Some(item) => {
+                                if tx.send((Instant::now(), item)).is_err() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        },
+                    }
+                }
+            });
+        });
+        Self {
+            rx,
+            seen: Vec::new(),
+            cancel: Some(cancel),
+            pump: Some(pump),
+        }
+    }
+
+    /// Take items until `done` accepts one; its index in `seen`.
+    fn until(&mut self, what: &str, done: impl Fn(&PaneStreamItem) -> bool) -> usize {
+        let end = Instant::now() + WAIT;
+        loop {
+            let left = end
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out after {WAIT:?} waiting for {what}"));
+            match self.rx.recv_timeout(left) {
+                Ok(entry) => {
+                    let accepted = done(&entry.1);
+                    self.seen.push(entry);
+                    if accepted {
+                        return self.seen.len() - 1;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => panic!("timed out waiting for {what}"),
+                Err(RecvTimeoutError::Disconnected) => panic!("the stream ended before {what}"),
+            }
+        }
+    }
+
+    /// Everything that arrives within `within`.
+    fn take_for(&mut self, within: Duration) {
+        let end = Instant::now() + within;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            match self.rx.recv_timeout(left) {
+                Ok(entry) => self.seen.push(entry),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// The bytes `pane` rendered since its last seed, the seed included.
+    fn screen(&self, pane: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (_, item) in &self.seen {
+            if let PaneStreamItem::Render(r) = item
+                && r.pane_id == pane
+            {
+                if r.seed.is_some() {
+                    out.clear();
+                }
+                out.extend_from_slice(&r.data);
+            }
+        }
+        out
+    }
+}
+
+impl Drop for PaneFeed {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
+}
+
+fn is_seed_of(item: &PaneStreamItem, pane: u32) -> bool {
+    matches!(item, PaneStreamItem::Render(r) if r.pane_id == pane && r.seed.is_some())
+}
+
+/// The size `<tag>=RxC` that `text` prints, if a line holds one.
+fn printed_size(text: &str, tag: &str) -> Option<String> {
+    let needle = format!("{tag}=");
+    text.lines().rev().find_map(|line| {
+        let at = line.find(&needle)? + needle.len();
+        let size: String = line[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == 'x')
+            .collect();
+        let (rows, cols) = size.split_once('x')?;
+        (!rows.is_empty() && !cols.is_empty()).then_some(size)
+    })
+}
+
+/// The terminal size `stty` reports in the attach's pane, as `RxC`.
+fn stty_size(attach: &mut Attach, tag: &str) -> String {
+    let mark = attach.pump.buf.len();
+    attach
+        .tx
+        .send_input_chars(&format!("echo {tag}=$(stty size | tr ' ' x)\n"))
+        .unwrap();
+    assert!(
+        attach
+            .pump
+            .until(WAIT, mark, |b| printed_size(&plain(b), tag).is_some()),
+        "stty size did not print"
+    );
+    printed_size(&plain(&attach.pump.buf[mark..]), tag).unwrap()
+}
+
+/// Pane streams on a live server: a window of three blocks, muxrd's own
+/// read-write attach on one, a stream excluding it. Unfocused blocks render,
+/// the owner is neither evicted nor resized, a hand-over swaps the mirror, a
+/// flooding block stays within the byte budget, and a closed block is `Gone`
+/// and then gone from the layout.
+#[test]
+#[ignore = "requires a live rex server (set MUXRD_REX_SOCKET)"]
+fn smoke_pane_streams_mirror_a_window() {
+    let _serial = serial();
+    let rig = Rig::new();
+    assert!(rig.backend.supports_pane_streams());
+    let bare = rig.session();
+    let (tab, p1) = rig.first_pane(&bare);
+    let p2 = rig.new_pane(&bare, SplitDirection::Right);
+    let p3 = rig.new_pane(&bare, SplitDirection::Down);
+
+    // muxrd's own attach owns p1 at 30x100.
+    let mut owner = rig.attach(&bare, (30, 100), false, (tab, p1));
+    owner.pump.seed();
+    assert_eq!(stty_size(&mut owner, "before"), "30x100");
+    assert_eq!(owner.tx.attached_pane(), Some(PaneRef::terminal(p1)));
+
+    // The stream follows the owner: p1 is listed but never mirrored.
+    let (moves, pane) = watch::channel(owner.tx.attached_pane());
+    let opened = Instant::now();
+    let stream = rig
+        .backend
+        .watch_panes(PaneStreamRequest {
+            session: bare.clone(),
+            tab: PaneStreamTab::FollowAttach,
+            max_panes: 8,
+            exclude: Some(ExcludedAttach { pane }),
+            read_only: false,
+        })
+        .expect("watch_panes");
+    let open_ms = opened.elapsed().as_millis();
+    let mut feed = PaneFeed::new(stream);
+    let first = feed.until("the first layout", |_| true);
+    let PaneStreamItem::Layout(layout) = &feed.seen[first].1 else {
+        panic!("the first item is not a layout: {:?}", feed.seen[first].1)
+    };
+    let mut listed: Vec<u32> = layout.panes.iter().map(|p| p.id).collect();
+    listed.sort_unstable();
+    let mut want = vec![p1, p2, p3];
+    want.sort_unstable();
+    assert_eq!(listed, want, "{layout:?}");
+    assert_eq!(layout.tab_id, tab);
+    assert!(layout.unmirrored_pane_ids.is_empty());
+    println!(
+        "opened in {open_ms} ms; layout area {:?}, panes {:?}",
+        layout.area,
+        layout
+            .panes
+            .iter()
+            .map(|p| (p.id, p.x, p.y, p.cols, p.rows))
+            .collect::<Vec<_>>()
+    );
+    feed.until("p2's seed", |i| is_seed_of(i, p2));
+    feed.until("p3's seed", |i| is_seed_of(i, p3));
+
+    // Output of an unfocused block arrives on its render.
+    rig.run(&bare, p2, "echo mirror-two-$((6*7))");
+    let end = Instant::now() + WAIT;
+    while !contains(&feed.screen(p2), b"mirror-two-42") {
+        assert!(Instant::now() < end, "p2's output never reached its render");
+        feed.take_for(Duration::from_millis(100));
+    }
+    // The owner is neither evicted nor resized, and its block never rendered.
+    assert_eq!(stty_size(&mut owner, "during"), "30x100");
+    assert!(owner.pump.exits.is_empty(), "exits: {:?}", owner.pump.exits);
+    assert!(
+        !feed
+            .seen
+            .iter()
+            .any(|(_, i)| matches!(i, PaneStreamItem::Render(r) if r.pane_id == p1)),
+        "the excluded pane was mirrored"
+    );
+
+    // A flood in p3 is held to the budget, one seed per window.
+    let budget = PANE_STREAM_BYTE_BUDGET;
+    let window = PANE_STREAM_BUDGET_WINDOW;
+    rig.run(&bare, p3, "yes");
+    let flood_from = feed.seen.len();
+    let flooding = Instant::now();
+    feed.take_for(Duration::from_secs(4));
+    let ack = rig
+        .backend
+        .write_to_pane(&bare, PaneRef::terminal(p3), b"\x03".to_vec())
+        .expect("write_to_pane");
+    assert!(ack.ok, "{ack:?}");
+    feed.take_for(window * 2);
+    let flood_for = flooding.elapsed();
+    let (mut increments, mut seeds, mut biggest_second) = (0usize, 0usize, 0usize);
+    let mut per_second: HashMap<u64, usize> = HashMap::new();
+    for (at, item) in &feed.seen[flood_from..] {
+        if let PaneStreamItem::Render(r) = item
+            && r.pane_id == p3
+        {
+            if r.seed.is_some() {
+                seeds += 1;
+            } else {
+                increments += r.data.len();
+                *per_second
+                    .entry(at.duration_since(flooding).as_secs())
+                    .or_default() += r.data.len();
+            }
+        }
+    }
+    for bytes in per_second.values() {
+        biggest_second = biggest_second.max(*bytes);
+    }
+    let windows = (flood_for.as_millis() / window.as_millis()) as usize + 2;
+    println!(
+        "flood: `yes` in p3 for {flood_for:?}: {increments} increment bytes \
+         ({biggest_second} in the busiest second) and {seeds} seed(s) over {windows} \
+         budget windows of {budget} bytes"
+    );
+    assert!(
+        increments <= budget * windows,
+        "the flood passed the budget"
+    );
+    assert!(
+        biggest_second <= 2 * budget,
+        "a second carried {biggest_second} bytes"
+    );
+    assert!(seeds >= 2, "an over-budget pane is reseeded each window");
+    assert!(
+        seeds <= windows + 1,
+        "more than one seed per window: {seeds}"
+    );
+    // The owner kept working through the flood.
+    assert_eq!(stty_size(&mut owner, "flood"), "30x100");
+
+    // Hand-over: the owner moves to p2; p2's mirror goes, p1's comes. The
+    // focus move itself is a layout change, taken before the move is
+    // published (the relay publishes after the control is routed).
+    owner.tx.focus_pane(PaneRef::terminal(p2)).unwrap();
+    let now_at = owner.tx.attached_pane();
+    assert_eq!(now_at, Some(PaneRef::terminal(p2)));
+    feed.take_for(Duration::from_millis(500));
+    let moved = feed.seen.len();
+    moves.send(now_at).unwrap();
+    let seeded = feed.until("p1's seed after the hand-over", |i| is_seed_of(i, p1));
+    let swap = &feed.seen[moved..=seeded];
+    let gone = swap
+        .iter()
+        .position(|(_, i)| matches!(i, PaneStreamItem::Gone { pane_id } if *pane_id == p2))
+        .expect("p2 left the mirror set");
+    let relaid = swap[gone..]
+        .iter()
+        .position(|(_, i)| matches!(i, PaneStreamItem::Layout(_)))
+        .expect("a layout after the Gone announced the swap");
+    assert!(
+        !swap[gone..]
+            .iter()
+            .any(|(_, i)| matches!(i, PaneStreamItem::Render(r) if r.pane_id == p2)),
+        "p2 rendered after its Gone"
+    );
+    let _ = relaid;
+    println!(
+        "hand-over: p1 seeded {:?} after the move was published",
+        feed.seen[seeded].0.duration_since(feed.seen[moved].0)
+    );
+    assert!(owner.pump.exits.is_empty(), "exits: {:?}", owner.pump.exits);
+
+    // A closed block is Gone, then the layout loses it.
+    let ack = rig
+        .backend
+        .close_pane(&bare, PaneRef::terminal(p3))
+        .unwrap();
+    assert!(ack.ok, "{ack:?}");
+    let from = feed.seen.len();
+    let relaid = feed.until(
+        "a layout without p3",
+        |i| matches!(i, PaneStreamItem::Layout(l) if !l.panes.iter().any(|p| p.id == p3)),
+    );
+    assert!(
+        feed.seen[from..relaid]
+            .iter()
+            .any(|(_, i)| matches!(i, PaneStreamItem::Gone { pane_id } if *pane_id == p3)),
+        "p3 was not Gone before the layout"
+    );
+    assert!(
+        !feed
+            .seen
+            .iter()
+            .any(|(_, i)| matches!(i, PaneStreamItem::Failed(_))),
+        "the stream failed"
+    );
+
+    drop(feed);
+    owner.detach();
 }
